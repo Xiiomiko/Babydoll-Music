@@ -1084,56 +1084,139 @@ final class YouTubeMusicService: ObservableObject {
         isLoadingRecommendations = true
         defer { isLoadingRecommendations = false }
 
-        var newArtists: [YouTubeArtistRef] = []
-        var seenArtistKeys = Set<String>()
-        var newTracks: [PlayableTrack] = []
-        var seenTrackIDs = Set<String>(recentTracks.prefix(4).map { $0.id })
-        var newAlbums: [YouTubeCollectionItem] = []
-        var seenAlbumIDs = Set<String>(recentAlbums.map { $0.browseId })
+        let excludedArtistKeys = Set(
+            followedArtists.map { Self.normalizeArtistKey($0.name) } +
+            seedPairs.map { Self.normalizeArtistKey($0.name) }
+        )
+        let recentTrackIDs = Set(recentTracks.map { $0.id })
+        let excludedAlbumIDs = Set(
+            recentAlbums.map { $0.browseId } +
+            favoriteAlbums.map { $0.browseId }
+        )
 
-        func appendArtist(_ ref: YouTubeArtistRef) {
+        struct ScoredArtist {
+            var ref: YouTubeArtistRef
+            var score: Int
+            var hits: Int
+        }
+        var artistScores: [String: ScoredArtist] = [:]
+        var tracksBySeed: [[PlayableTrack]] = []
+        var albumsBySeed: [[YouTubeCollectionItem]] = []
+
+        func scoreArtist(_ ref: YouTubeArtistRef, points: Int, allowSeedOrFollowed: Bool = false) {
             let key = Self.normalizeArtistKey(ref.name)
-            guard !key.isEmpty, !Self.isGenericLabel(ref.name), seenArtistKeys.insert(key).inserted else { return }
-            newArtists.append(ref)
+            guard !key.isEmpty, !Self.isGenericLabel(ref.name) else { return }
+            if !allowSeedOrFollowed && excludedArtistKeys.contains(key) { return }
+            if var existing = artistScores[key] {
+                existing.score += points + 12 // Mutual similarity bonus when multiple seeds share this artist
+                existing.hits += 1
+                if existing.ref.avatarURL == nil, ref.avatarURL != nil {
+                    existing.ref = YouTubeArtistRef(
+                        id: existing.ref.id,
+                        name: existing.ref.name,
+                        browseId: existing.ref.browseId ?? ref.browseId,
+                        avatarURL: ref.avatarURL
+                    )
+                } else if existing.ref.browseId == nil, ref.browseId != nil {
+                    existing.ref = YouTubeArtistRef(
+                        id: existing.ref.id,
+                        name: existing.ref.name,
+                        browseId: ref.browseId,
+                        avatarURL: existing.ref.avatarURL
+                    )
+                }
+                artistScores[key] = existing
+            } else {
+                artistScores[key] = ScoredArtist(ref: ref, score: points, hits: 1)
+            }
         }
 
         for seed in seedPairs {
             if let page = try? await fetchArtist(name: seed.name, browseId: seed.browseId) {
-                for sim in page.similarArtists {
-                    appendArtist(sim)
+                for (idx, sim) in page.similarArtists.enumerated() {
+                    let rankWeight = max(1, 10 - idx)
+                    let avatarBonus = sim.avatarURL != nil ? 3 : 0
+                    scoreArtist(sim, points: rankWeight + avatarBonus)
                 }
-                for song in page.topSongs.prefix(6) {
-                    if seenTrackIDs.insert(song.id).inserted {
-                        newTracks.append(song)
+                let seedTracks = page.topSongs.filter { !recentTrackIDs.contains($0.id) }.prefix(8)
+                tracksBySeed.append(Array(seedTracks))
+                let seedAlbums = page.albums.filter { !excludedAlbumIDs.contains($0.browseId) }.prefix(6).map { alb -> YouTubeCollectionItem in
+                    var enriched = alb
+                    if enriched.artist == nil || enriched.artist?.isEmpty == true {
+                        enriched.artist = page.name
                     }
+                    return enriched
                 }
-                for alb in page.albums.prefix(4) {
-                    if seenAlbumIDs.insert(alb.browseId).inserted {
-                        var enriched = alb
-                        if enriched.artist == nil || enriched.artist?.isEmpty == true {
-                            enriched.artist = page.name
-                        }
-                        newAlbums.append(enriched)
-                    }
-                }
+                albumsBySeed.append(seedAlbums)
             }
         }
 
-        // Mix in followed artists & tracks discovered from recent history / home shelves so shelves feel full
-        for a in followedArtists {
-            appendArtist(a)
+        // Round-robin interleave tracks & albums across all seeds so recommendations feel diverse and balanced
+        var newTracks: [PlayableTrack] = []
+        var seenTrackIDs = Set<String>()
+        var trackIdx = 0
+        while newTracks.count < 18 {
+            var addedAny = false
+            for list in tracksBySeed {
+                if trackIdx < list.count {
+                    let song = list[trackIdx]
+                    if seenTrackIDs.insert(song.id).inserted {
+                        newTracks.append(song)
+                        addedAny = true
+                    }
+                }
+                if newTracks.count >= 18 { break }
+            }
+            if !addedAny { break }
+            trackIdx += 1
         }
-        for t in recentTracks + homeShelves.flatMap({ $0.tracks }) {
-            appendArtist(
-                YouTubeArtistRef(
-                    id: "sug_\(Self.normalizeArtistKey(t.artist))",
-                    name: t.artist,
-                    browseId: cachedArtistBrowseId(for: t),
-                    avatarURL: t.coverURL ?? t.thumbURL
-                )
-            )
-            if newTracks.count < 16 && seenTrackIDs.insert(t.id).inserted {
-                newTracks.append(t)
+
+        var newAlbums: [YouTubeCollectionItem] = []
+        var seenAlbumIDs = excludedAlbumIDs
+        var albumIdx = 0
+        while newAlbums.count < 12 {
+            var addedAny = false
+            for list in albumsBySeed {
+                if albumIdx < list.count {
+                    let alb = list[albumIdx]
+                    if seenAlbumIDs.insert(alb.browseId).inserted {
+                        newAlbums.append(alb)
+                        addedAny = true
+                    }
+                }
+                if newAlbums.count >= 12 { break }
+            }
+            if !addedAny { break }
+            albumIdx += 1
+        }
+
+        var newArtists = artistScores.values
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                if lhs.hits != rhs.hits { return lhs.hits > rhs.hits }
+                return (lhs.ref.avatarURL != nil) && (rhs.ref.avatarURL == nil)
+            }
+            .map { $0.ref }
+
+        // Only pad with followed/shelf artists if discovery results are too sparse
+        if newArtists.count < 6 {
+            var existingKeys = Set(newArtists.map { Self.normalizeArtistKey($0.name) })
+            for a in followedArtists {
+                let k = Self.normalizeArtistKey(a.name)
+                if !k.isEmpty, existingKeys.insert(k).inserted {
+                    newArtists.append(a)
+                }
+                if newArtists.count >= 12 { break }
+            }
+        }
+        if newTracks.count < 8 {
+            for t in homeShelves.flatMap({ $0.tracks }) + recentTracks {
+                if !recentTrackIDs.contains(t.id) || newTracks.count < 4 {
+                    if seenTrackIDs.insert(t.id).inserted {
+                        newTracks.append(t)
+                    }
+                }
+                if newTracks.count >= 16 { break }
             }
         }
 
@@ -1233,6 +1316,8 @@ final class YouTubeMusicService: ObservableObject {
 
     // MARK: - Album / Single / EP Tracklist
 
+    private var audioOnlyIdCache: [String: String] = [:]
+
     func fetchCollectionTracks(
         browseId: String,
         fallbackTitle: String,
@@ -1243,8 +1328,8 @@ final class YouTubeMusicService: ObservableObject {
         var trackToArtist: [String: String] = [:]
         var nameToBrowse: [String: String] = [:]
         let rawTracks = Self.extractTracks(from: json, artistByTrack: &trackToArtist, artistByName: &nameToBrowse)
-        recordArtistLinks(trackToArtist, byName: nameToBrowse)
-        return rawTracks.map { t in
+        let videoTypes = Self.extractVideoTypes(from: json)
+        let baseTracks = rawTracks.map { t in
             PlayableTrack(
                 id: t.id,
                 code: "yt",
@@ -1259,6 +1344,158 @@ final class YouTubeMusicService: ObservableObject {
                 thumbURL: fallbackCover ?? t.thumbURL
             )
         }
+
+        let isAlbum = browseId.hasPrefix("MPREb_") || browseId.hasPrefix("OLAK5uy_")
+        guard isAlbum else {
+            recordArtistLinks(trackToArtist, byName: nameToBrowse)
+            return baseTracks
+        }
+
+        var indexed = baseTracks
+        let toResolve: [(Int, PlayableTrack, String)] = baseTracks.enumerated().compactMap { idx, t in
+            let vType = videoTypes[t.msgID]
+            if vType == "MUSIC_VIDEO_TYPE_OMV" || vType == "MUSIC_VIDEO_TYPE_UGC" {
+                return (idx, t, vType ?? "")
+            }
+            return nil
+        }
+
+        if !toResolve.isEmpty {
+            await withTaskGroup(of: (Int, PlayableTrack, String?).self) { group in
+                for (idx, t, vType) in toResolve {
+                    let origArtistBid = trackToArtist[t.id]
+                    group.addTask {
+                        let resolved = await self.resolveAudioTrackVersion(for: t, videoType: vType)
+                        return (idx, resolved, origArtistBid)
+                    }
+                }
+                for await (idx, resolved, origArtistBid) in group {
+                    indexed[idx] = resolved
+                    if let bid = origArtistBid {
+                        trackToArtist[resolved.id] = bid
+                    }
+                }
+            }
+        }
+
+        recordArtistLinks(trackToArtist, byName: nameToBrowse)
+        return indexed
+    }
+
+    private func resolveAudioTrackVersion(for track: PlayableTrack, videoType: String) async -> PlayableTrack {
+        if let cachedId = audioOnlyIdCache[track.msgID], !cachedId.isEmpty {
+            return Self.replacingVideoId(cachedId, on: track)
+        }
+
+        // 1. Official YouTube Music counterpart from the `next` endpoint (instant ATV studio audio)
+        if let nextJson = try? await postWebRemix(
+            endpoint: "next",
+            body: ["videoId": track.msgID, "enablePersistentPlaylistPanel": true]
+        ), let atvId = Self.extractCounterpartAudioVideoId(from: nextJson), !atvId.isEmpty {
+            audioOnlyIdCache[track.msgID] = atvId
+            return Self.replacingVideoId(atvId, on: track)
+        }
+
+        // 2. Fallback: filtered Songs search matching exact title & artist with ATV type
+        let query = "\(track.title) \(track.artist)"
+        if let searchJson = try? await postWebRemix(
+            endpoint: "search",
+            body: ["query": query, "params": Self.songsSearchParams]
+        ) {
+            var tmpA: [String: String] = [:]
+            var tmpN: [String: String] = [:]
+            let candidates = Self.extractTracks(from: searchJson, artistByTrack: &tmpA, artistByName: &tmpN)
+            let candTypes = Self.extractVideoTypes(from: searchJson)
+            let targetTitle = Self.normalizeArtistKey(track.title)
+            let targetArtist = Self.normalizeArtistKey(track.artist)
+            if let match = candidates.first(where: { cand in
+                guard candTypes[cand.msgID] == "MUSIC_VIDEO_TYPE_ATV" else { return false }
+                let candTitle = Self.normalizeArtistKey(cand.title)
+                let candArtist = Self.normalizeArtistKey(cand.artist)
+                let titleOk = candTitle == targetTitle || candTitle.contains(targetTitle) || targetTitle.contains(candTitle)
+                let artistOk = targetArtist.isEmpty || candArtist.contains(targetArtist) || targetArtist.contains(candArtist)
+                return titleOk && artistOk
+            }) {
+                audioOnlyIdCache[track.msgID] = match.msgID
+                return Self.replacingVideoId(match.msgID, on: track)
+            }
+        }
+
+        return track
+    }
+
+    private static func replacingVideoId(_ newVideoId: String, on track: PlayableTrack) -> PlayableTrack {
+        PlayableTrack(
+            id: "yt_\(newVideoId)",
+            code: track.code,
+            rawPos: track.rawPos,
+            msgID: newVideoId,
+            title: track.title,
+            artist: track.artist,
+            collectionTitle: track.collectionTitle,
+            year: track.year,
+            duration: track.duration,
+            coverURL: track.coverURL,
+            thumbURL: track.thumbURL
+        )
+    }
+
+    private static func extractVideoTypes(from root: Any) -> [String: String] {
+        var map: [String: String] = [:]
+        func walk(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let watch = dict["watchEndpoint"] as? [String: Any],
+                   let vid = watch["videoId"] as? String, !vid.isEmpty,
+                   let supported = watch["watchEndpointMusicSupportedConfigs"] as? [String: Any],
+                   let cfg = supported["watchEndpointMusicConfig"] as? [String: Any],
+                   let mType = cfg["musicVideoType"] as? String, !mType.isEmpty {
+                    if map[vid] == nil || mType == "MUSIC_VIDEO_TYPE_ATV" {
+                        map[vid] = mType
+                    }
+                }
+                for v in dict.values {
+                    walk(v)
+                }
+            } else if let arr = node as? [Any] {
+                for item in arr {
+                    walk(item)
+                }
+            }
+        }
+        walk(root)
+        return map
+    }
+
+    private static func extractCounterpartAudioVideoId(from root: Any) -> String? {
+        func walk(_ node: Any) -> String? {
+            if let dict = node as? [String: Any] {
+                if let wrapper = dict["playlistPanelVideoWrapperRenderer"] as? [String: Any],
+                   let counterparts = wrapper["counterpart"] as? [[String: Any]] {
+                    for cp in counterparts {
+                        if let cr = cp["counterpartRenderer"] as? [String: Any],
+                           let ppv = cr["playlistPanelVideoRenderer"] as? [String: Any],
+                           let nav = ppv["navigationEndpoint"] as? [String: Any],
+                           let watch = nav["watchEndpoint"] as? [String: Any],
+                           let vid = watch["videoId"] as? String, !vid.isEmpty,
+                           let supported = watch["watchEndpointMusicSupportedConfigs"] as? [String: Any],
+                           let cfg = supported["watchEndpointMusicConfig"] as? [String: Any],
+                           let mType = cfg["musicVideoType"] as? String,
+                           mType == "MUSIC_VIDEO_TYPE_ATV" {
+                            return vid
+                        }
+                    }
+                }
+                for v in dict.values {
+                    if let found = walk(v) { return found }
+                }
+            } else if let arr = node as? [Any] {
+                for item in arr {
+                    if let found = walk(item) { return found }
+                }
+            }
+            return nil
+        }
+        return walk(root)
     }
 
     // MARK: - Stream Resolution (VISIONOS + 1-byte Range anti-403)
@@ -1833,9 +2070,14 @@ final class YouTubeMusicService: ObservableObject {
                             }
                         }
                     } else if title.contains("también") || title.contains("similar") || title.contains("fan") {
+                        let selfKey = Self.normalizeArtistKey(name)
                         for entry in items {
-                            if let a = parseArtistTwoRowItem(entry), seenSimilar.insert(a.id).inserted {
-                                similarArtists.append(a)
+                            if let a = parseArtistTwoRowItem(entry) {
+                                let simKey = Self.normalizeArtistKey(a.name)
+                                guard !simKey.isEmpty, simKey != selfKey, !Self.isGenericLabel(a.name) else { continue }
+                                if seenSimilar.insert(simKey).inserted {
+                                    similarArtists.append(a)
+                                }
                             }
                         }
                     }

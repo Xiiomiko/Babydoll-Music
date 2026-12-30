@@ -2,6 +2,28 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+// MARK: - Native iOS 18+ Album Zoom Transition Helpers
+
+extension View {
+    @ViewBuilder
+    func albumZoomSource(id: some Hashable, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 18.0, *) {
+            self.matchedTransitionSource(id: id, in: namespace)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func albumZoomDestination(sourceID: some Hashable, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 18.0, *) {
+            self.navigationTransition(.zoom(sourceID: sourceID, in: namespace))
+        } else {
+            self
+        }
+    }
+}
+
 // MARK: - YouTube Music Home View (exact Babydoll HomeView layout & design)
 
 struct YouTubeHomeView: View {
@@ -9,6 +31,8 @@ struct YouTubeHomeView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var yt = YouTubeMusicService.shared
     @ObservedObject private var router = AppNavigationRouter.shared
+    @Namespace private var albumZoomNS
+    @State private var displayedRecentTracks: [PlayableTrack] = []
 
     var onOpenSettings: () -> Void
     var onOpenSearch: () -> Void
@@ -117,11 +141,12 @@ struct YouTubeHomeView: View {
                             )
                         }
 
-                        // 2. Escuchado recientemente
-                        if !yt.recentTracks.isEmpty {
+                        // 2. Escuchado recientemente (snapshot estable estilo Apple Music)
+                        let visibleRecent = displayedRecentTracks.isEmpty ? yt.recentTracks : displayedRecentTracks
+                        if !visibleRecent.isEmpty {
                             compactSection(
                                 title: userStore.t("Escuchado recientemente", "Recently Played", "Ouvido recentemente"),
-                                tracks: yt.recentTracks
+                                tracks: visibleRecent
                             )
                         }
 
@@ -138,7 +163,7 @@ struct YouTubeHomeView: View {
                             albumCompactSection(
                                 title: userStore.t("Mis álbumes favoritos", "Favorite Albums", "Meus álbuns favoritos"),
                                 items: yt.favoriteAlbums,
-                                showFavoriteBadge: true
+                                showFavoriteBadge: false
                             )
                         }
 
@@ -163,8 +188,16 @@ struct YouTubeHomeView: View {
                 .padding(.bottom, 30)
             }
             .trackDockScroll()
-            .refreshable {
-                await yt.fetchHomeShelves(forceRefresh: true)
+            .onAppear {
+                displayedRecentTracks = yt.recentTracks
+                Task {
+                    await yt.fetchHomeShelves()
+                }
+            }
+            .onChange(of: yt.recentTracks.isEmpty) { _, isEmpty in
+                if !isEmpty && displayedRecentTracks.isEmpty {
+                    displayedRecentTracks = yt.recentTracks
+                }
             }
             .task {
                 await yt.fetchHomeShelves()
@@ -221,6 +254,7 @@ struct YouTubeHomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(items) { item in
+                        let zoomID = "yt_hero_\(title)_\(item.browseId)"
                         NavigationLink {
                             YouTubeCollectionView(
                                 title: item.title,
@@ -229,10 +263,12 @@ struct YouTubeHomeView: View {
                                 browseId: item.browseId,
                                 coverURL: item.coverURL
                             )
+                            .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             heroAlbumCard(item: item, width: 236)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -247,6 +283,7 @@ struct YouTubeHomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 13) {
                     ForEach(items) { item in
+                        let zoomID = "yt_compact_\(title)_\(item.browseId)"
                         NavigationLink {
                             YouTubeCollectionView(
                                 title: item.title,
@@ -255,46 +292,39 @@ struct YouTubeHomeView: View {
                                 browseId: item.browseId,
                                 coverURL: item.coverURL
                             )
+                            .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
-                            VStack(alignment: .leading, spacing: 7) {
-                                ZStack(alignment: .topTrailing) {
-                                    CachedCoverImage(url: item.coverURL, cornerRadius: 14)
-                                        .frame(width: 158, height: 158)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
-                                        )
-                                        .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
+                            VStack(alignment: .leading, spacing: 6) {
+                                CachedCoverImage(url: item.coverURL, cornerRadius: 14)
+                                    .frame(width: 158, height: 158)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
+                                    )
+                                    .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
 
-                                    if showFavoriteBadge {
-                                        Image(systemName: "star.fill")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(.white)
-                                            .padding(6)
-                                            .background(.ultraThinMaterial, in: Circle())
-                                            .padding(8)
-                                    }
-                                }
-
-                                Text(item.title)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .lineLimit(1)
-                                    .foregroundStyle(.primary)
-
-                                let sub = [item.artist, item.subtitle]
-                                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                    .filter { !$0.isEmpty }
-                                    .first ?? ""
-                                if !sub.isEmpty {
-                                    Text(sub)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(item.title)
+                                        .font(.system(size: 13.5, weight: .semibold))
                                         .lineLimit(1)
+                                        .foregroundStyle(.primary)
+
+                                    let sub = [item.artist, item.subtitle]
+                                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        .filter { !$0.isEmpty }
+                                        .first ?? ""
+                                    if !sub.isEmpty {
+                                        Text(sub)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             .frame(width: 158, alignment: .leading)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -462,7 +492,7 @@ struct YouTubeHomeView: View {
 
     /// Matches CollectionCardView geometry & visual treatment from Babydoll's original HomeView
     private func compactCard(track: PlayableTrack, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 14)
                 .frame(width: width, height: width)
                 .overlay(
@@ -471,15 +501,17 @@ struct YouTubeHomeView: View {
                 )
                 .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
 
-            Text(track.title)
-                .font(.system(size: 13.5, weight: .semibold))
-                .lineLimit(1)
-                .foregroundStyle(.primary)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(track.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(.primary)
 
-            Text(track.artist)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                Text(track.artist)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .frame(width: width, alignment: .leading)
     }
@@ -913,6 +945,7 @@ struct YouTubeArtistView: View {
     var isSheet: Bool = false
 
     @Environment(\.dismiss) private var dismiss
+    @Namespace private var albumZoomNS
     @State private var page: YouTubeArtistPage?
     @State private var isLoading: Bool
     @State private var loadError: String?
@@ -1049,7 +1082,7 @@ struct YouTubeArtistView: View {
                             }
                             .buttonStyle(.plain)
 
-                            collectionShelf(page.albums, artistName: page.name)
+                            collectionShelf(page.albums, artistName: page.name, sectionID: "albums")
                         }
                     }
 
@@ -1066,7 +1099,7 @@ struct YouTubeArtistView: View {
                             }
                             .buttonStyle(.plain)
 
-                            collectionShelf(page.singlesAndEPs, artistName: page.name)
+                            collectionShelf(page.singlesAndEPs, artistName: page.name, sectionID: "singles")
                         }
                     }
 
@@ -1346,7 +1379,8 @@ struct YouTubeArtistView: View {
     }
 
     private func latestReleaseCard(_ release: YouTubeCollectionItem) -> some View {
-        NavigationLink {
+        let zoomID = "yt_latest_\(release.browseId)"
+        return NavigationLink {
             YouTubeCollectionView(
                 title: release.title,
                 artist: resolvedName,
@@ -1354,6 +1388,7 @@ struct YouTubeArtistView: View {
                 browseId: release.browseId,
                 coverURL: release.coverURL
             )
+            .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
         } label: {
             HStack(spacing: 16) {
                 CachedCoverImage(url: release.coverURL, cornerRadius: 12)
@@ -1389,6 +1424,7 @@ struct YouTubeArtistView: View {
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 0.6))
         }
         .buttonStyle(.plain)
+        .albumZoomSource(id: zoomID, in: albumZoomNS)
     }
 
     private func artistSectionHeader(_ title: String, showChevron: Bool = true) -> some View {
@@ -1409,10 +1445,11 @@ struct YouTubeArtistView: View {
         .contentShape(Rectangle())
     }
 
-    private func collectionShelf(_ items: [YouTubeCollectionItem], artistName: String) -> some View {
+    private func collectionShelf(_ items: [YouTubeCollectionItem], artistName: String, sectionID: String = "shelf") -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 14) {
                 ForEach(items) { item in
+                    let zoomID = "yt_\(sectionID)_\(item.browseId)"
                     NavigationLink {
                         YouTubeCollectionView(
                             title: item.title,
@@ -1421,6 +1458,7 @@ struct YouTubeArtistView: View {
                             browseId: item.browseId,
                             coverURL: item.coverURL
                         )
+                        .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             CachedCoverImage(url: item.coverURL, cornerRadius: 12)
@@ -1444,6 +1482,7 @@ struct YouTubeArtistView: View {
                         .frame(width: 156, alignment: .leading)
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    .albumZoomSource(id: zoomID, in: albumZoomNS)
                 }
             }
             .padding(.horizontal, 18)
@@ -1642,9 +1681,8 @@ struct YouTubeCollectionView: View {
                             VStack(spacing: 4) {
                                 Text(title)
                                     .font(.system(size: 26, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.84))
+                                    .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(heroTuning.textShadowOpacity), radius: CGFloat(heroTuning.textShadowRadius), x: 0, y: 2)
-                                    .blendMode(.plusLighter)
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal, 20)
 
@@ -1703,9 +1741,8 @@ struct YouTubeCollectionView: View {
                     VStack(spacing: 4) {
                         Text(title)
                             .font(.system(size: 23, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.84))
+                            .foregroundStyle(.white)
                             .shadow(color: .black.opacity(0.26), radius: 10, x: 0, y: 2)
-                            .blendMode(.plusLighter)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 20)
 
@@ -1805,9 +1842,8 @@ struct YouTubeCollectionView: View {
                         VStack(spacing: 12) {
                             ZStack(alignment: .bottomTrailing) {
                                 Text(desc)
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.white.opacity(0.62))
-                                    .blendMode(.plusLighter)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.56))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1826,6 +1862,7 @@ struct YouTubeCollectionView: View {
                                             )
                                         }
                                     )
+                                    .blendMode(.plusLighter)
 
                                 Text(userStore.t("MÁS", "MORE", "MAIS"))
                                     .font(.system(size: 13, weight: .bold))
@@ -2218,14 +2255,8 @@ struct AlbumDescriptionSheet: View {
                 .padding(.bottom, 36)
             }
 
-            Button {
+            GlassCloseButton {
                 dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(.ultraThinMaterial, in: Circle())
             }
             .padding(.top, 16)
             .padding(.leading, 18)
@@ -2237,6 +2268,42 @@ struct AlbumDescriptionSheet: View {
 }
 
 // MARK: - Shared Helpers
+
+private struct GlassCloseButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        #if compiler(>=6.2)
+        .modifier(NativeGlassCircleModifier())
+        #else
+        .background(.ultraThinMaterial, in: Circle())
+        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
+        #endif
+        .accessibilityLabel("Cerrar")
+    }
+}
+
+#if compiler(>=6.2)
+private struct NativeGlassCircleModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
+        }
+    }
+}
+#endif
 
 private func artistHorizontalShelf(_ artists: [YouTubeArtistRef], useVibrancy: Bool = false) -> some View {
     ScrollView(.horizontal, showsIndicators: false) {
@@ -2718,6 +2785,7 @@ struct BabydollArtistDetailView: View {
 
     let entry: BabydollArtistEntry
 
+    @Namespace private var albumZoomNS
     @State private var trackForPlaylist: PlayableTrack?
     @State private var artistLogoURL: URL? = nil
     @State private var animatedHeroURL: URL? = nil
@@ -2983,8 +3051,10 @@ struct BabydollArtistDetailView: View {
     }
 
     private func latestReleaseCard(_ node: CatalogNode) -> some View {
-        NavigationLink {
+        let zoomID = "bd_latest_\(node.id)"
+        return NavigationLink {
             DetailView(node: node)
+                .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
         } label: {
             HStack(spacing: 16) {
                 CachedCoverImage(url: node.cardCoverURL, cornerRadius: 12)
@@ -3021,6 +3091,7 @@ struct BabydollArtistDetailView: View {
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 0.6))
         }
         .buttonStyle(.plain)
+        .albumZoomSource(id: zoomID, in: albumZoomNS)
     }
 
     private var artistTitle: some View {
@@ -3061,12 +3132,15 @@ struct BabydollArtistDetailView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 13) {
                     ForEach(items) { node in
+                        let zoomID = "bd_shelf_\(title)_\(node.id)"
                         NavigationLink {
                             DetailView(node: node)
+                                .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             CollectionCardView(node: node, useVibrancy: true)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -3082,6 +3156,7 @@ private struct YouTubeArtistCollectionGridView: View {
     let title: String
     let artistName: String
     let items: [YouTubeCollectionItem]
+    @Namespace private var albumZoomNS
 
     private let columns = [
         GridItem(.flexible(), spacing: 14),
@@ -3092,6 +3167,7 @@ private struct YouTubeArtistCollectionGridView: View {
         ScrollView(showsIndicators: false) {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
                 ForEach(items) { item in
+                    let zoomID = "yt_grid_\(item.browseId)"
                     NavigationLink {
                         YouTubeCollectionView(
                             title: item.title,
@@ -3100,6 +3176,7 @@ private struct YouTubeArtistCollectionGridView: View {
                             browseId: item.browseId,
                             coverURL: item.coverURL
                         )
+                        .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             CachedCoverImage(url: item.coverURL, cornerRadius: 12)
@@ -3120,6 +3197,7 @@ private struct YouTubeArtistCollectionGridView: View {
                         }
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    .albumZoomSource(id: zoomID, in: albumZoomNS)
                 }
             }
             .padding(.horizontal, 18)
@@ -3229,6 +3307,7 @@ private struct YouTubeArtistSimilarGridView: View {
 private struct BabydollArtistCollectionGridView: View {
     let title: String
     let items: [CatalogNode]
+    @Namespace private var albumZoomNS
 
     private let columns = [
         GridItem(.flexible(), spacing: 14),
@@ -3239,8 +3318,10 @@ private struct BabydollArtistCollectionGridView: View {
         ScrollView(showsIndicators: false) {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
                 ForEach(items) { node in
+                    let zoomID = "bd_grid_\(node.id)"
                     NavigationLink {
                         DetailView(node: node)
+                            .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             CachedCoverImage(url: node.cardCoverURL, cornerRadius: 12)
@@ -3261,6 +3342,7 @@ private struct BabydollArtistCollectionGridView: View {
                         }
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    .albumZoomSource(id: zoomID, in: albumZoomNS)
                 }
             }
             .padding(.horizontal, 18)
@@ -3313,9 +3395,22 @@ private struct ArtistInfoSheet: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ZStack(alignment: .bottomLeading) {
                         GeometryReader { geo in
-                            let minY = geo.frame(in: .global).minY
-                            let pullDown = max(0, minY)
-                            let stretchH = 390 + pullDown
+                            let minY = geo.frame(in: .named("artistInfoScroll")).minY
+                            let scrollUp = max(0, -minY)
+                            let heroHeight: CGFloat = 390
+                            // Exact same scroll-up parallax, blur, and fade as InlineArtistHeroArtwork
+                            // while staying static on pull-down so the sheet dismiss gesture never stretches the image.
+                            let parallaxOffsetY = scrollUp * 0.42
+                            let blurStart: CGFloat = 45
+                            let blurRange: CGFloat = 170
+                            let blurT = min(1.0, max(0.0, (scrollUp - blurStart) / blurRange))
+                            let smoothBlurT = blurT * blurT * (3.0 - 2.0 * blurT)
+                            let scrollBlurRadius: CGFloat = smoothBlurT * 24.0
+
+                            let fadeStart: CGFloat = 220
+                            let fadeRange: CGFloat = 190
+                            let rawT = min(1.0, max(0.0, (scrollUp - fadeStart) / fadeRange))
+                            let fadeOpacity = 1.0 - (rawT * rawT * (3.0 - 2.0 * rawT))
 
                             // Static Apple Music artist profile photo (auto-cropped to remove white circular padding/corners)
                             let activeHeaderURL = headerProfileURL ?? imageURL
@@ -3325,7 +3420,7 @@ private struct ArtistInfoSheet: View {
                                         Image(uiImage: display)
                                             .resizable()
                                             .scaledToFill()
-                                            .frame(width: geo.size.width, height: stretchH, alignment: .center)
+                                            .frame(width: geo.size.width, height: heroHeight, alignment: .center)
                                             .clipped()
                                     } else if let activeHeaderURL {
                                         CachedCoverImage(
@@ -3334,7 +3429,7 @@ private struct ArtistInfoSheet: View {
                                             placeholderIcon: "person.fill"
                                         )
                                         .scaledToFill()
-                                        .frame(width: geo.size.width, height: stretchH, alignment: .top)
+                                        .frame(width: geo.size.width, height: heroHeight, alignment: .top)
                                         .clipped()
                                     }
 
@@ -3343,7 +3438,7 @@ private struct ArtistInfoSheet: View {
                                         direction: .blurredBottomClearTop,
                                         startOffset: 0.62
                                     )
-                                    .frame(width: geo.size.width, height: stretchH)
+                                    .frame(width: geo.size.width, height: heroHeight)
                                     .allowsHitTesting(false)
                                 }
                                 .mask(
@@ -3354,7 +3449,10 @@ private struct ArtistInfoSheet: View {
                                         steps: 28
                                     )
                                 )
-                                .offset(y: -pullDown)
+                                .blur(radius: scrollBlurRadius)
+                                .opacity(fadeOpacity)
+                                .frame(width: geo.size.width, height: heroHeight, alignment: .top)
+                                .offset(y: parallaxOffsetY)
                             } else {
                                 bottomColor
                                     .frame(width: geo.size.width, height: 140)
@@ -3426,22 +3524,15 @@ private struct ArtistInfoSheet: View {
                     .padding(.bottom, 52)
                 }
             }
+            .coordinateSpace(name: "artistInfoScroll")
             .ignoresSafeArea(edges: .top)
 
-            // Top-left frosted circular close button matching Apple Music reference
-            Button {
+            // Top-left native Liquid Glass close button
+            GlassCloseButton {
                 dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
             }
             .padding(.top, 18)
             .padding(.leading, 18)
-            .accessibilityLabel("Cerrar")
         }
         .preferredColorScheme(.dark)
         .presentationDetents([.large])

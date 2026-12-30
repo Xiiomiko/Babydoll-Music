@@ -13,6 +13,7 @@ struct HomeView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var router = AppNavigationRouter.shared
+    @Namespace private var albumZoomNS
     @Environment(\.openURL) private var openURL
 
     var onOpenSettings: () -> Void
@@ -212,12 +213,15 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(items) { node in
+                        let zoomID = "home_hero_\(title)_\(node.id)"
                         NavigationLink {
                             DetailView(node: node)
+                                .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             HeroAlbumCardView(node: node)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -239,22 +243,15 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 13) {
                     ForEach(items) { node in
+                        let zoomID = "home_compact_\(title)_\(node.id)"
                         NavigationLink {
                             DetailView(node: node)
+                                .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
-                            ZStack(alignment: .topTrailing) {
-                                CollectionCardView(node: node)
-                                if showFavoriteBadge {
-                                    Image(systemName: "star.fill")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(6)
-                                        .background(.ultraThinMaterial, in: Circle())
-                                        .padding(8)
-                                }
-                            }
+                            CollectionCardView(node: node)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -367,12 +364,15 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 13) {
                     ForEach(items) { node in
+                        let zoomID = "home_shelf_\(title)_\(node.id)"
                         NavigationLink {
                             DetailView(node: node)
+                                .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             CollectionCardView(node: node)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                     }
                 }
                 .padding(.horizontal, 18)

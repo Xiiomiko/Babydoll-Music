@@ -377,6 +377,7 @@ struct AllSongsListView: View {
 struct CollectionGridView: View {
     let title: String
     let items: [CatalogNode]
+    @Namespace private var albumZoomNS
 
     private let columns = [
         GridItem(.flexible(), spacing: 14),
@@ -387,8 +388,10 @@ struct CollectionGridView: View {
         ScrollView {
             LazyVGrid(columns: columns, spacing: 18) {
                 ForEach(items) { node in
+                    let zoomID = "lib_bd_\(node.id)"
                     NavigationLink {
                         DetailView(node: node)
+                            .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             Color.clear
@@ -416,6 +419,7 @@ struct CollectionGridView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .albumZoomSource(id: zoomID, in: albumZoomNS)
                 }
             }
             .padding(.horizontal, 16)
@@ -518,6 +522,7 @@ struct VideosListView: View {
 struct YouTubeLibraryAlbumsView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var yt = YouTubeMusicService.shared
+    @Namespace private var albumZoomNS
     @State private var query = ""
 
     private var savedAlbums: [YouTubeCollectionItem] {
@@ -587,6 +592,7 @@ struct YouTubeLibraryAlbumsView: View {
                 .foregroundStyle(.white)
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(items) { item in
+                    let zoomID = "lib_yt_\(title)_\(item.browseId)"
                     NavigationLink {
                         YouTubeCollectionView(
                             title: item.title,
@@ -595,6 +601,7 @@ struct YouTubeLibraryAlbumsView: View {
                             browseId: item.browseId,
                             coverURL: item.coverURL
                         )
+                        .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             CachedCoverImage(url: item.coverURL, cornerRadius: 12)
@@ -612,6 +619,7 @@ struct YouTubeLibraryAlbumsView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .albumZoomSource(id: zoomID, in: albumZoomNS)
                 }
             }
         }

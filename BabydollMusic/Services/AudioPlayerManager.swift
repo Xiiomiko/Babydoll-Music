@@ -1541,17 +1541,19 @@ final class AudioPlayerManager: ObservableObject {
             let artwork = MPMediaItemArtwork(boundsSize: artworkImage.size) { _ in artworkImage }
             info[MPMediaItemPropertyArtwork] = artwork
         }
-        if #available(iOS 26.0, *), (userStore?.animatedArtworkMode ?? .availableOnly) != .off {
+        if #available(iOS 26.0, *),
+           let previewSnapshot = artworkImage,
+           (userStore?.animatedArtworkMode ?? .availableOnly) != .off {
             let availableKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
-            let previewSnapshot = artworkImage
             let artistName = track.artist
             let albumName = track.collectionTitle
             let trackTitle = track.title
             let coverHint = (track.coverURL ?? track.thumbURL)?.absoluteString
             let trackID = track.id
+            let albumKey = albumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trackID : albumName.lowercased()
 
             if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
-                let artID = "sq|\(artistName.lowercased())|\(albumName.lowercased())"
+                let artID = "sq|\(artistName.lowercased())|\(albumKey)"
                 info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = MPMediaItemAnimatedArtwork(
                     artworkID: artID,
                     previewImageRequestHandler: { _ in
@@ -1573,7 +1575,7 @@ final class AudioPlayerManager: ObservableObject {
             }
 
             if availableKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
-                let artID = "tall|\(artistName.lowercased())|\(albumName.lowercased())"
+                let artID = "tall|\(artistName.lowercased())|\(albumKey)"
                 info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = MPMediaItemAnimatedArtwork(
                     artworkID: artID,
                     previewImageRequestHandler: { _ in
@@ -1786,11 +1788,24 @@ actor LockScreenAnimatedArtworkCache {
                 }
                 try handle.write(contentsOf: initData)
             }
-            for segURL in segmentURLs {
-                let (segData, segResp) = try await URLSession.shared.data(from: segURL)
-                guard let sHTTP = segResp as? HTTPURLResponse, (200...299).contains(sHTTP.statusCode) else {
-                    return nil
+            let downloadedSegments: [Data?] = await withTaskGroup(of: (Int, Data?).self) { group in
+                for (index, segURL) in segmentURLs.enumerated() {
+                    group.addTask {
+                        guard let (segData, segResp) = try? await URLSession.shared.data(from: segURL),
+                              let sHTTP = segResp as? HTTPURLResponse, (200...299).contains(sHTTP.statusCode) else {
+                            return (index, nil)
+                        }
+                        return (index, segData)
+                    }
                 }
+                var ordered = Array<Data?>(repeating: nil, count: segmentURLs.count)
+                for await (index, data) in group {
+                    ordered[index] = data
+                }
+                return ordered
+            }
+            for segData in downloadedSegments {
+                guard let segData else { return nil }
                 try handle.write(contentsOf: segData)
             }
             try handle.close()
@@ -1814,7 +1829,7 @@ actor LockScreenAnimatedArtworkCache {
 
     private static func remuxLocalMP4(source: URL, destination: URL) async -> Bool {
         let asset = AVURLAsset(url: source)
-        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPreset1280x720]
         for preset in presets {
             guard let session = AVAssetExportSession(asset: asset, presetName: preset) else { continue }
             session.shouldOptimizeForNetworkUse = true
@@ -1848,24 +1863,36 @@ actor LockScreenAnimatedArtworkCache {
     }
 
     private static func pickVariantPlaylistURL(from masterText: String, baseURL: URL) -> URL? {
-        var variants: [(bandwidth: Int, url: URL)] = []
+        var variants: [(bandwidth: Int, isH264: Bool, url: URL)] = []
         var pendingBandwidth: Int?
+        var pendingIsH264 = false
         for rawLine in masterText.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 pendingBandwidth = extractIntAttribute("BANDWIDTH", from: line) ?? 0
+                let codecs = (extractQuotedAttribute("CODECS", from: line) ?? "").lowercased()
+                pendingIsH264 = codecs.contains("avc1")
                 continue
             }
             if line.hasPrefix("#") { continue }
             if let bw = pendingBandwidth, let url = URL(string: line, relativeTo: baseURL)?.absoluteURL {
-                variants.append((bandwidth: bw, url: url))
+                variants.append((bandwidth: bw, isH264: pendingIsH264, url: url))
             }
             pendingBandwidth = nil
+            pendingIsH264 = false
         }
         guard !variants.isEmpty else { return nil }
-        // Prefer the best variant <= 4 Mbps for fast Lock Screen loading (< 30s timeout).
-        let underCap = variants.filter { $0.bandwidth <= 4_000_000 }
+        // Prefer H.264 (avc1) variants <= 2.5 Mbps for fast Lock Screen loading (< 30s timeout) and reliable hardware decode.
+        let h264UnderCap = variants.filter { $0.isH264 && $0.bandwidth <= 2_500_000 }
+        if let best = h264UnderCap.max(by: { $0.bandwidth < $1.bandwidth }) {
+            return best.url
+        }
+        let h264Any = variants.filter { $0.isH264 }
+        if let best = h264Any.min(by: { $0.bandwidth < $1.bandwidth }) {
+            return best.url
+        }
+        let underCap = variants.filter { $0.bandwidth <= 2_500_000 }
         if let best = underCap.max(by: { $0.bandwidth < $1.bandwidth }) {
             return best.url
         }

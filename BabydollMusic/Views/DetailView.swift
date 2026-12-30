@@ -80,9 +80,8 @@ struct DetailView: View {
                             Text(node.displayTitle)
                                 .font(.system(size: 28, weight: .bold))
                                 .multilineTextAlignment(.center)
-                                .foregroundStyle(.white.opacity(0.84))
+                                .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(heroTuning.textShadowOpacity), radius: CGFloat(heroTuning.textShadowRadius), x: 0, y: 2)
-                                .blendMode(.plusLighter)
                                 .padding(.horizontal, 20)
 
                             Text("Ariana Grande")
@@ -132,9 +131,8 @@ struct DetailView: View {
                             Text(node.displayTitle)
                                 .font(.system(size: 23, weight: .bold))
                                 .multilineTextAlignment(.center)
-                                .foregroundStyle(.white.opacity(0.84))
+                                .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.26), radius: 10, x: 0, y: 2)
-                                .blendMode(.plusLighter)
                                 .padding(.horizontal, 20)
 
                             Text("Ariana Grande")
@@ -199,9 +197,8 @@ struct DetailView: View {
                         VStack(spacing: 12) {
                             ZStack(alignment: .bottomTrailing) {
                                 Text(descriptionText)
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.white.opacity(0.62))
-                                    .blendMode(.plusLighter)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.56))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -220,6 +217,7 @@ struct DetailView: View {
                                             )
                                         }
                                     )
+                                    .blendMode(.plusLighter)
 
                                 Text(userStore.t("MÁS", "MORE", "MAIS"))
                                     .font(.system(size: 13, weight: .bold))

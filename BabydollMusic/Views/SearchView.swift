@@ -13,6 +13,7 @@ struct SearchView: View {
         case library
     }
 
+    @Namespace private var albumZoomNS
     @State private var query = ""
     @State private var searching = false
     @StateObject private var voice = VoiceSearch()
@@ -385,9 +386,11 @@ struct SearchView: View {
             if !matchingCollections.isEmpty {
                 Section(header: searchSectionHeader(userStore.t("Colecciones", "Collections", "Coleções"))) {
                     ForEach(matchingCollections) { node in
+                        let zoomID = "search_bd_\(node.id)"
                         NavigationLink {
                             DetailView(node: node)
                                 .onAppear { saveRecent(trimmedQuery) }
+                                .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             HStack(spacing: 12) {
                                 CachedCoverImage(url: node.thumbCoverURL ?? node.cardCoverURL, cornerRadius: 8)
@@ -404,6 +407,7 @@ struct SearchView: View {
                                 }
                             }
                         }
+                        .albumZoomSource(id: zoomID, in: albumZoomNS)
                         .listRowBackground(Color.clear)
                     }
                 }
@@ -504,6 +508,7 @@ struct SearchView: View {
                     if !ytLibraryAlbums.isEmpty {
                         Section(header: searchSectionHeader(userStore.t("Álbumes guardados", "Saved Albums", "Álbuns salvos"))) {
                             ForEach(ytLibraryAlbums) { album in
+                                let zoomID = "search_yt_lib_\(album.browseId)"
                                 NavigationLink {
                                     YouTubeCollectionView(
                                         title: album.title,
@@ -512,6 +517,7 @@ struct SearchView: View {
                                         browseId: album.browseId,
                                         coverURL: album.coverURL
                                     )
+                                    .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                                 } label: {
                                     HStack(spacing: 12) {
                                         CachedCoverImage(url: album.coverURL, cornerRadius: 8)
@@ -529,6 +535,7 @@ struct SearchView: View {
                                         }
                                     }
                                 }
+                                .albumZoomSource(id: zoomID, in: albumZoomNS)
                                 .listRowBackground(Color.clear)
                                 .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
                             }
@@ -572,8 +579,10 @@ struct SearchView: View {
                     if !babydollLibraryCollections.isEmpty {
                         Section(header: searchSectionHeader(userStore.t("Álbumes favoritos", "Favorite Albums", "Álbuns favoritos"))) {
                             ForEach(babydollLibraryCollections) { node in
+                                let zoomID = "search_bd_lib_\(node.id)"
                                 NavigationLink {
                                     DetailView(node: node)
+                                        .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                                 } label: {
                                     HStack(spacing: 12) {
                                         CachedCoverImage(url: node.thumbCoverURL ?? node.cardCoverURL, cornerRadius: 8)
@@ -590,6 +599,7 @@ struct SearchView: View {
                                         }
                                     }
                                 }
+                                .albumZoomSource(id: zoomID, in: albumZoomNS)
                                 .listRowBackground(Color.clear)
                                 .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
                             }
