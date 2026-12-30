@@ -1,0 +1,200 @@
+name: Build iOS IPA (LiveContainer)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'incoming/*.zip'
+      - 'BabydollMusic/**'
+      - 'project.yml'
+      - '.github/workflows/build-ipa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare project directory (supports incoming/*.zip)
+        id: prep
+        run: |
+          if [ -d "incoming" ] && ls incoming/*.zip >/dev/null 2>&1; then
+            LATEST_ZIP=$(ls -1 incoming/*.zip | sort | tail -n 1)
+            echo "Found incoming zip: $LATEST_ZIP"
+            rm -rf "$PWD/_extracted"
+            mkdir -p "$PWD/_extracted"
+            unzip -q -o "$LATEST_ZIP" -d "$PWD/_extracted"
+            PROJ_YML=$(find "$PWD/_extracted" -maxdepth 3 -name "project.yml" | head -n 1)
+            if [ -z "$PROJ_YML" ]; then
+              echo "ERROR: project.yml not found inside $LATEST_ZIP"
+              exit 1
+            fi
+            PROJ_DIR=$(dirname "$PROJ_YML")
+            echo "project_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+            echo "zip_name=$(basename "$LATEST_ZIP")" >> "$GITHUB_OUTPUT"
+            echo "has_zip=true" >> "$GITHUB_OUTPUT"
+            echo "Using extracted project directory: $PROJ_DIR"
+          else
+            echo "project_dir=$PWD" >> "$GITHUB_OUTPUT"
+            echo "zip_name=repository" >> "$GITHUB_OUTPUT"
+            echo "has_zip=false" >> "$GITHUB_OUTPUT"
+            echo "Using repository root: $PWD"
+          fi
+
+      - name: Sync clean source files from ZIP to repository root
+        if: steps.prep.outputs.has_zip == 'true'
+        run: |
+          PROJ_DIR="${{ steps.prep.outputs.project_dir }}"
+          ZIP_NAME="${{ steps.prep.outputs.zip_name }}"
+          rm -rf BabydollMusic
+          cp -R "$PROJ_DIR/BabydollMusic" ./BabydollMusic
+          [ -f "$PROJ_DIR/project.yml" ] && cp "$PROJ_DIR/project.yml" ./project.yml
+          [ -f "$PROJ_DIR/README.md" ] && cp "$PROJ_DIR/README.md" ./README.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add BabydollMusic project.yml README.md
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync source files from ${ZIP_NAME} [skip ci]"
+            git push
+            echo "Synced clean files to repo root."
+          else
+            echo "No changes to sync."
+          fi
+
+      - name: Comprobar que sea Xcode 27
+        run: |
+          xcodebuild -version
+          if ! xcodebuild -version | head -n 1 | grep -qE "Xcode 2[7-9]"; then
+            echo "ERROR: se necesita Xcode 27 (runs-on: xcode-27)"
+            exit 1
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Inject private backend & R2 URLs (GitHub Secrets)
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        env:
+          R2_BASE_URL: ${{ secrets.R2_BASE_URL }}
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+        run: |
+          if [ -n "$R2_BASE_URL" ]; then
+            CLEAN_R2="${R2_BASE_URL%/}"
+            sed -i '' "s|https://YOUR-R2-BUCKET.r2.dev|${CLEAN_R2}|g" BabydollMusic/Models/CatalogModels.swift
+            echo "Injected R2_BASE_URL from GitHub Secrets."
+          else
+            echo "R2_BASE_URL secret not set; keeping placeholder."
+          fi
+          if [ -n "$API_BASE_URL" ]; then
+            CLEAN_API="${API_BASE_URL%/}"
+            sed -i '' "s|https://YOUR-API-BACKEND.onrender.com|${CLEAN_API}|g" BabydollMusic/Models/CatalogModels.swift
+            echo "Injected API_BASE_URL from GitHub Secrets."
+          else
+            echo "API_BASE_URL secret not set; keeping placeholder."
+          fi
+
+      - name: Generate Xcode project
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: xcodegen generate
+
+      - name: Build unsigned Release archive
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project BabydollMusic.xcodeproj \
+            -scheme BabydollMusic \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/build/BabydollMusic.xcarchive" \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO | tee "$RUNNER_TEMP/build.log"
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf "$RUNNER_TEMP/build/Payload" "$RUNNER_TEMP/build/BabydollMusic.ipa"
+          mkdir -p "$RUNNER_TEMP/build/Payload"
+          cp -R "$RUNNER_TEMP/build/BabydollMusic.xcarchive/Products/Applications/BabydollMusic.app" "$RUNNER_TEMP/build/Payload/"
+          cd "$RUNNER_TEMP/build"
+          zip -r -9 BabydollMusic.ipa Payload
+          ls -lh BabydollMusic.ipa
+
+      - name: Upload IPA artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: BabydollMusic-IPA-${{ github.run_number }}
+          path: ${{ runner.temp }}/build/BabydollMusic.ipa
+          retention-days: 30
+
+      - name: Publish IPA to GitHub Releases
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          TITLE="BabydollMusic Build #${{ github.run_number }}"
+          NOTES="Compilado automáticamente desde ${{ steps.prep.outputs.zip_name }}."
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/build/BabydollMusic.ipa" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ipa_url=https://github.com/${{ github.repository }}/releases/download/$TAG/BabydollMusic.ipa" >> "$GITHUB_OUTPUT"
+          echo "release_url=https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Notify iPhone via ntfy (success)
+        if: success()
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -z "$NTFY_TOPIC" ]; then
+            echo "NTFY_TOPIC secret not set; skipping push notification."
+            exit 0
+          fi
+          curl -fsSL \
+            -H "Title: BabydollMusic #${{ github.run_number }} listo" \
+            -H "Priority: high" \
+            -H "Tags: white_check_mark,musical_note" \
+            -H "Click: ${{ steps.release.outputs.ipa_url }}" \
+            -H "Actions: view, Descargar IPA, ${{ steps.release.outputs.ipa_url }}; view, Ver Release, ${{ steps.release.outputs.release_url }}" \
+            -d "Compilado desde ${{ steps.prep.outputs.zip_name }}. Toca para descargar BabydollMusic.ipa e importarlo en LiveContainer." \
+            "https://ntfy.sh/${NTFY_TOPIC}"
+
+      - name: Notify iPhone via ntfy (failure)
+        if: failure()
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -z "$NTFY_TOPIC" ]; then
+            echo "NTFY_TOPIC secret not set; skipping push notification."
+            exit 0
+          fi
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ERRORS=""
+          if [ -f "$RUNNER_TEMP/build.log" ]; then
+            ERRORS=$(grep -E "error:|ARCHIVE FAILED|BUILD FAILED|fatal:" "$RUNNER_TEMP/build.log" | head -n 40 | cut -c1-200)
+          fi
+          if [ -z "$ERRORS" ] && [ -f "$RUNNER_TEMP/build.log" ]; then
+            ERRORS=$(tail -n 25 "$RUNNER_TEMP/build.log" | cut -c1-200)
+          fi
+          if [ -z "$ERRORS" ]; then
+            ERRORS="Falló antes de iniciar xcodebuild. Revisa el registro de GitHub Actions."
+          fi
+          curl -fsSL \
+            -H "Title: Error compilando BabydollMusic #${{ github.run_number }}" \
+            -H "Priority: urgent" \
+            -H "Tags: x,warning" \
+            -H "Click: $RUN_URL" \
+            -H "Actions: view, Ver log completo, $RUN_URL" \
+            --data-binary "$ERRORS" \
+            "https://ntfy.sh/${NTFY_TOPIC}"
