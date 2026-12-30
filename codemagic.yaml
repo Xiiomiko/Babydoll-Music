@@ -1,0 +1,81 @@
+workflows:
+  babydoll-ios-ipa:
+    name: Build iOS IPA (LiveContainer)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Check Xcode and install XcodeGen
+        script: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          brew install xcodegen
+      - name: Extract zip, inject secrets, generate project and build unsigned IPA
+        script: |
+          set -euo pipefail
+          if [ -d "incoming" ] && ls incoming/*.zip >/dev/null 2>&1; then
+            LATEST_ZIP=$(ls -1 incoming/*.zip | sort | tail -n 1)
+            echo "Found incoming zip: $LATEST_ZIP"
+            rm -rf "$CM_BUILD_DIR/_extracted"
+            mkdir -p "$CM_BUILD_DIR/_extracted"
+            unzip -q -o "$LATEST_ZIP" -d "$CM_BUILD_DIR/_extracted"
+            PROJ_YML=$(find "$CM_BUILD_DIR/_extracted" -maxdepth 3 -name "project.yml" | head -n 1)
+            if [ -z "$PROJ_YML" ]; then
+              echo "ERROR: project.yml not found inside $LATEST_ZIP"
+              exit 1
+            fi
+            PROJ_DIR=$(dirname "$PROJ_YML")
+          else
+            PROJ_DIR="$CM_BUILD_DIR"
+          fi
+
+          echo "Using project directory: $PROJ_DIR"
+          cd "$PROJ_DIR"
+
+          if [ -n "${R2_BASE_URL:-}" ]; then
+            CLEAN_R2="${R2_BASE_URL%/}"
+            sed -i '' "s|https://YOUR-R2-BUCKET.r2.dev|${CLEAN_R2}|g" BabydollMusic/Models/CatalogModels.swift
+            echo "Injected R2_BASE_URL."
+          else
+            echo "WARNING: R2_BASE_URL not set; keeping placeholder."
+          fi
+          if [ -n "${API_BASE_URL:-}" ]; then
+            CLEAN_API="${API_BASE_URL%/}"
+            sed -i '' "s|https://YOUR-API-BACKEND.onrender.com|${CLEAN_API}|g" BabydollMusic/Models/CatalogModels.swift
+            echo "Injected API_BASE_URL."
+          else
+            echo "WARNING: API_BASE_URL not set; keeping placeholder."
+          fi
+
+          xcodegen generate
+
+          mkdir -p "$CM_BUILD_DIR/build" "$CM_BUILD_DIR/output"
+          xcodebuild \
+            -project BabydollMusic.xcodeproj \
+            -scheme BabydollMusic \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/build/BabydollMusic.xcarchive" \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+          rm -rf "$CM_BUILD_DIR/build/Payload" "$CM_BUILD_DIR/output/BabydollMusic.ipa"
+          mkdir -p "$CM_BUILD_DIR/build/Payload"
+          cp -R "$CM_BUILD_DIR/build/BabydollMusic.xcarchive/Products/Applications/BabydollMusic.app" "$CM_BUILD_DIR/build/Payload/"
+          cd "$CM_BUILD_DIR/build"
+          zip -r -9 "$CM_BUILD_DIR/output/BabydollMusic.ipa" Payload
+          ls -lh "$CM_BUILD_DIR/output/BabydollMusic.ipa"
+    artifacts:
+      - output/BabydollMusic.ipa
