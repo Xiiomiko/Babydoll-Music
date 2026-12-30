@@ -1,0 +1,1890 @@
+import AVFoundation
+import CryptoKit
+import MediaPlayer
+import SwiftUI
+import UIKit
+
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published fileprivate(set) var currentTime: Double = 0
+}
+
+@MainActor
+final class AudioPlayerManager: ObservableObject {
+    let clock = PlaybackClock()
+    @Published private(set) var currentTrack: PlayableTrack?
+    @Published private(set) var queue: [PlayableTrack] = []
+    @Published private(set) var currentIndex: Int = 0
+
+    // Prefetched next track for instant skipping
+    private var preloadedNextTrackID: String?
+    private var preloadedNextItem: AVPlayerItem?
+    private var preloadArtworkTask: Task<Void, Never>?
+    private var preloadStatusObserver: NSKeyValueObservation?
+    private var preloadDownloadTask: Task<Void, Never>?
+    private var ytResolveTask: Task<Void, Never>?
+    private var authoritativeYTDuration: Double?
+    private var preloadedNextYTDuration: Double?
+    /// Últimas canciones que sonaron (la actual primero): se quedan en caché para volver sin esperar.
+    private var recentTrackIDs: [String] = []
+    @Published private(set) var isPlaying = false
+    @Published private(set) var isBuffering = false
+    @Published private(set) var playbackError: String?
+    @Published private(set) var isCrossfading = false
+    var currentTime: Double {
+        get { clock.currentTime }
+        set {
+            if abs(clock.currentTime - newValue) > 0.001 || newValue == 0 {
+                clock.currentTime = newValue
+            }
+        }
+    }
+
+    /// Reads AVPlayer's exact clock directly without waiting for the 0.25s periodic observer.
+    func exactPlaybackTime() -> Double {
+        if let seekTarget = activeSeekTarget {
+            return seekTarget
+        }
+        let secs = CMTimeGetSeconds(player.currentTime())
+        if secs.isFinite && secs >= 0 {
+            return secs
+        }
+        return clock.currentTime
+    }
+    @Published private(set) var duration: Double = 0
+    @Published var isShuffleEnabled = false
+    @Published var repeatMode: RepeatMode = .off
+    @Published var isNowPlayingPresented = false
+    @Published private(set) var sleepTimerMinutes: Int = 0
+    @Published private(set) var sleepTimerEndDate: Date?
+    @Published private(set) var audioOutputIcon: String = "airplayaudio"
+    @Published private(set) var audioOutputName: String = ""
+    @Published var systemVolume: Float = AVAudioSession.sharedInstance().outputVolume
+    var isUserDraggingVolume = false
+    private var seekGeneration: Int = 0
+    private var activeSeekTarget: Double?
+    private var activeSeekStartedAt: TimeInterval = 0
+
+    private let playerA = AVPlayer()
+    private let playerB = AVPlayer()
+    private var activeIsA = true
+    private var player: AVPlayer { activeIsA ? playerA : playerB }
+    private var standbyPlayer: AVPlayer { activeIsA ? playerB : playerA }
+
+    private var timeObserver: Any?
+    private weak var observedPlayer: AVPlayer?
+    private var endObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private var itemStatusObserver: NSKeyValueObservation?
+    private var volumeObserver: NSKeyValueObservation?
+    private var lastNowPlayingSync: TimeInterval = 0
+    /// Real accumulated listening seconds for the current play session (immune to scrubbing/skips).
+    private var trackedPlayTrackID: String?
+    private var playAccumulatedSeconds: Double = 0
+    private var playCountedForCurrentRun: Bool = false
+    private var lastPlaySampleSeconds: Double?
+    private var lastPlaySampleUptime: TimeInterval?
+    private var resumeAfterInterruption = false
+    private var mimeRetryIndex = 0
+    private var workingMime: [String: String] =
+        (UserDefaults.standard.dictionary(forKey: "bm.workingMime.v1") as? [String: String]) ?? [:] {
+        didSet { UserDefaults.standard.set(workingMime, forKey: "bm.workingMime.v1") }
+    }
+    private var needsReload = false
+    private var failObserver: NSObjectProtocol?
+    private var controlStatusObservers: [NSKeyValueObservation] = []
+    private let mimeFallbacks: [String] = ["audio/mpeg", "audio/mp4", "audio/x-m4a"]
+    private var fadeTask: Task<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
+    private var crossfadeTriggeredForTrackID: String?
+
+    private var originalQueue: [PlayableTrack] = []
+    private weak var userStore: UserStore?
+    private var remoteConfigured = false
+    private var artworkImage: UIImage?
+    private var artworkTrackID: String?
+
+    private let lastTrackDefaultsKey = "bm.lastTrack.v1"
+    private let lastQueueDefaultsKey = "bm.lastQueue.v1"
+    private let lastIndexDefaultsKey = "bm.lastIndex.v1"
+
+    init() {
+        configureAudioSession()
+        configureAudioNotifications()
+        configureRemoteCommands()
+        attachTimeObserver()
+        observeBuffering()
+        updateAudioOutputRoute()
+        observeSystemVolume()
+        restoreLastPlaybackState()
+    }
+
+    private func saveLastPlaybackState() {
+        guard let track = currentTrack else { return }
+        let encoder = JSONEncoder()
+        if let trackData = try? encoder.encode(track) {
+            UserDefaults.standard.set(trackData, forKey: lastTrackDefaultsKey)
+        }
+        // Save a compact slice of the queue around currentIndex so Next/Prev work immediately after launch
+        let maxSaved = 60
+        let half = maxSaved / 2
+        let start = max(0, currentIndex - half)
+        let end = min(queue.count, start + maxSaved)
+        if start < end {
+            let slice = Array(queue[start..<end])
+            let adjustedIndex = currentIndex - start
+            if let queueData = try? encoder.encode(slice) {
+                UserDefaults.standard.set(queueData, forKey: lastQueueDefaultsKey)
+                UserDefaults.standard.set(adjustedIndex, forKey: lastIndexDefaultsKey)
+            }
+        }
+    }
+
+    private func restoreLastPlaybackState() {
+        let decoder = JSONDecoder()
+        guard let trackData = UserDefaults.standard.data(forKey: lastTrackDefaultsKey),
+              let savedTrack = try? decoder.decode(PlayableTrack.self, from: trackData) else {
+            return
+        }
+        currentTrack = savedTrack
+        duration = savedTrack.duration
+        artworkTrackID = savedTrack.id
+
+        if let queueData = UserDefaults.standard.data(forKey: lastQueueDefaultsKey),
+           let savedQueue = try? decoder.decode([PlayableTrack].self, from: queueData),
+           !savedQueue.isEmpty {
+            let savedIndex = UserDefaults.standard.integer(forKey: lastIndexDefaultsKey)
+            if savedQueue.indices.contains(savedIndex), savedQueue[savedIndex].id == savedTrack.id {
+                queue = savedQueue
+                originalQueue = savedQueue
+                currentIndex = savedIndex
+            } else if let matchedIndex = savedQueue.firstIndex(where: { $0.id == savedTrack.id }) {
+                queue = savedQueue
+                originalQueue = savedQueue
+                currentIndex = matchedIndex
+            } else {
+                var repaired = savedQueue
+                repaired.insert(savedTrack, at: 0)
+                queue = repaired
+                originalQueue = repaired
+                currentIndex = 0
+            }
+        } else {
+            queue = [savedTrack]
+            originalQueue = [savedTrack]
+            currentIndex = 0
+        }
+    }
+
+    func configure(userStore: UserStore) {
+        self.userStore = userStore
+    }
+
+    func setSleepTimer(minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerMinutes = minutes
+        sleepTimerEndDate = nil
+
+        guard minutes > 0 else { return }
+        let targetDate = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        sleepTimerEndDate = targetDate
+        let nanos = UInt64(minutes) * 60 * 1_000_000_000
+        sleepTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let self, !Task.isCancelled else { return }
+            self.sleepTimerMinutes = 0
+            self.sleepTimerEndDate = nil
+            self.sleepTimerTask = nil
+            if self.isPlaying {
+                self.togglePlayPause()
+            }
+        }
+    }
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {
+            // Audio session activation will retry on playback start.
+        }
+    }
+
+    private func attachTimeObserver() {
+        if let timeObserver, let observedPlayer {
+            observedPlayer.removeTimeObserver(timeObserver)
+        }
+        let target = player
+        observedPlayer = target
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = target.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self, self.observedPlayer === target else { return }
+                let secs = CMTimeGetSeconds(time)
+                if secs.isFinite && secs >= 0 {
+                    if let seekTarget = self.activeSeekTarget {
+                        let age = Date().timeIntervalSinceReferenceDate - self.activeSeekStartedAt
+                        let ready = target.currentItem?.status == .readyToPlay
+                        if (ready && abs(secs - seekTarget) < 0.65) || age > 2.5 {
+                            self.activeSeekTarget = nil
+                            self.currentTime = secs
+                        }
+                    } else {
+                        self.currentTime = secs
+                    }
+                }
+                if let item = target.currentItem {
+                    let d = CMTimeGetSeconds(item.duration)
+                    if self.currentTrack?.code == "yt",
+                       let authYT = self.authoritativeYTDuration, authYT > 0 {
+                        if abs(self.duration - authYT) > 0.05 {
+                            self.duration = authYT
+                        }
+                        if d.isFinite && d > authYT + 5.0 && !item.forwardPlaybackEndTime.isValid {
+                            item.forwardPlaybackEndTime = CMTime(seconds: authYT + 0.5, preferredTimescale: 600)
+                        }
+                    } else {
+                        let catalog = self.currentTrack?.duration ?? 0
+                        if d.isFinite && d > 0 && abs(self.duration - d) > 0.05
+                            && (catalog <= 0 || secs > self.duration + 1) {
+                            self.duration = d
+                        }
+                    }
+                }
+                let now = Date().timeIntervalSinceReferenceDate
+                if self.isPlaying && (now - self.lastNowPlayingSync) >= 5.0 {
+                    self.updateNowPlayingElapsedOnly()
+                }
+                if secs.isFinite && secs >= 0 {
+                    self.updatePlayStats(currentSeconds: secs, nowUptime: ProcessInfo.processInfo.systemUptime)
+                }
+                self.preloadWhenCurrentIsReady()
+                self.checkAutoCrossfade()
+            }
+        }
+    }
+
+    /// Muestra el indicador de carga también si la red se corta a mitad de canción.
+    private func observeBuffering() {
+        controlStatusObservers = [playerA, playerB].map { deck in
+            deck.observe(\.timeControlStatus, options: [.new]) { [weak self] deck, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, deck === self.player else { return }
+                    self.refreshBuffering()
+                }
+            }
+        }
+    }
+
+    private func refreshBuffering() {
+        let waiting = isPlaying && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if isBuffering != waiting { isBuffering = waiting }
+    }
+
+    /// Threshold matching standard music streaming apps (Apple Music / Spotify):
+    /// - Unknown duration: 30s of real listening
+    /// - Tracks < 60s: 50% of duration (minimum 5s if duration >= 5s)
+    /// - Tracks >= 60s: 30s of real listening
+    private func requiredPlayThreshold(for trackDuration: Double) -> Double {
+        guard trackDuration.isFinite && trackDuration > 0 else { return 30.0 }
+        if trackDuration < 60.0 {
+            return max(min(5.0, trackDuration), trackDuration * 0.5)
+        }
+        return 30.0
+    }
+
+    private func resetPlayStatsTracker(for trackID: String) {
+        trackedPlayTrackID = trackID
+        playAccumulatedSeconds = 0
+        playCountedForCurrentRun = false
+        lastPlaySampleSeconds = nil
+        lastPlaySampleUptime = nil
+    }
+
+    private func updatePlayStats(currentSeconds secs: Double, nowUptime: TimeInterval) {
+        guard let track = currentTrack else { return }
+        if trackedPlayTrackID != track.id {
+            resetPlayStatsTracker(for: track.id)
+        }
+        guard !playCountedForCurrentRun else { return }
+        guard isPlaying,
+              player.timeControlStatus == .playing,
+              activeSeekTarget == nil,
+              !isBuffering else {
+            // Break the sample chain while paused, buffering, or seeking so jumps never count.
+            lastPlaySampleSeconds = nil
+            lastPlaySampleUptime = nil
+            return
+        }
+
+        if let prevSecs = lastPlaySampleSeconds, let prevUptime = lastPlaySampleUptime {
+            let deltaPlay = secs - prevSecs
+            let deltaWall = nowUptime - prevUptime
+            // Only accumulate forward real-time listening (reject seeks/skips/stalls).
+            if deltaPlay > 0 && deltaPlay <= 1.25 && deltaWall > 0 {
+                playAccumulatedSeconds += min(deltaPlay, deltaWall + 0.15)
+            }
+        }
+        lastPlaySampleSeconds = secs
+        lastPlaySampleUptime = nowUptime
+
+        let threshold = requiredPlayThreshold(for: max(duration, track.duration))
+        if playAccumulatedSeconds >= threshold {
+            playCountedForCurrentRun = true
+            userStore?.recordPlay(for: track.id)
+        }
+    }
+
+    private func checkAutoCrossfade() {
+        guard let store = userStore,
+              store.crossfadeEnabled,
+              isPlaying,
+              !isCrossfading,
+              sleepTimerMinutes != -1,
+              repeatMode != .one,
+              let cur = currentTrack,
+              crossfadeTriggeredForTrackID != cur.id else { return }
+
+        guard player.currentItem?.status == .readyToPlay else { return }
+        let cf = max(1.0, min(store.crossfadeDuration, 12.0))
+        guard duration > cf + 2.0 else { return }
+        let remaining = duration - currentTime
+        guard remaining <= cf && remaining > 0.2 else { return }
+
+        syncCurrentIndex()
+        guard let nextIdx = nextAutoIndex(),
+              queue.indices.contains(nextIdx) else { return }
+
+        // Solo se mezcla si la siguiente ya está descargada; si no, se reintenta en el próximo aviso
+        guard preloadedNextTrackID == queue[nextIdx].id,
+              let nextItem = preloadedNextItem,
+              isBuffered(nextItem, seconds: cf + 2.0),
+              let readyItem = takePreload(for: queue[nextIdx].id) else { return }
+
+        crossfadeTriggeredForTrackID = cur.id
+        startCrossfade(toIndex: nextIdx, item: readyItem, fadeSeconds: max(0.2, min(cf, remaining - 0.15)))
+    }
+
+    /// Ventana de caché: las 3 últimas que sonaron, la anterior de la cola y las 2 que siguen.
+    private func refreshAudioCache() {
+        guard let current = currentTrack else { return }
+        recentTrackIDs.removeAll { $0 == current.id }
+        recentTrackIDs.insert(current.id, at: 0)
+        recentTrackIDs = Array(recentTrackIDs.prefix(8))
+        var keep = Set(recentTrackIDs)
+        for index in (currentIndex - 2)...(currentIndex + 3) where queue.indices.contains(index) {
+            keep.insert(queue[index].id)
+        }
+        if let next = nextAutoIndex(), queue.indices.contains(next) {
+            keep.insert(queue[next].id)
+        }
+        AudioCache.shared.trim(keeping: keep)
+    }
+
+    private func preloadWhenCurrentIsReady() {
+        // Precargar en cuanto la actual esté lista (sin esperar 2 segundos)
+        guard isPlaying,
+              let item = player.currentItem,
+              item.status == .readyToPlay else { return }
+        preloadNextTrack()
+
+        // Si la descarga va lenta y quedan < 40s, preparar streaming en paralelo para transición fluida
+        if preloadedNextItem == nil, !isCrossfading, duration > 0, duration - currentTime < 40,
+           let id = preloadedNextTrackID,
+           let next = queue.first(where: { $0.id == id }), next.code != "yt", let url = next.streamURL {
+            loadStandbyItem(url: url, mimeIndex: -1)
+        }
+    }
+
+    private func isBuffered(_ item: AVPlayerItem, seconds: Double) -> Bool {
+        guard item.status == .readyToPlay else { return false }
+        if item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull { return true }
+        guard let range = item.loadedTimeRanges.first?.timeRangeValue else { return false }
+        return CMTimeGetSeconds(range.duration) >= seconds
+    }
+
+    /// La siguiente canción se carga en el segundo reproductor (en pausa) para que se descargue de verdad.
+    private func preloadNextTrack() {
+        guard !isCrossfading else { return } // el segundo reproductor aún suena
+        guard let nextIdx = nextAutoIndex(),
+              queue.indices.contains(nextIdx) else {
+            discardPreload()
+            return
+        }
+        let nextTrack = queue[nextIdx]
+        if nextTrack.code == "yt" {
+            // Isolated YouTube Music preload so crossfade works seamlessly without touching Babydoll (R2)
+            guard preloadedNextTrackID != nextTrack.id else { return }
+            discardPreload()
+            preloadedNextTrackID = nextTrack.id
+            preloadedNextYTDuration = YouTubeMusicService.shared.cachedDuration(for: nextTrack.msgID)
+                ?? (nextTrack.duration > 0 ? nextTrack.duration : nil)
+
+            if let cachedLocal = AudioCache.shared.localURL(for: nextTrack.id), !isCrossfading {
+                loadStandbyItem(url: cachedLocal, mimeIndex: -1)
+                if preloadedNextYTDuration == nil {
+                    let videoId = nextTrack.msgID
+                    preloadDownloadTask = Task { @MainActor [weak self] in
+                        let realDur = await YouTubeMusicService.shared.resolveDuration(videoId: videoId)
+                        guard let self, !Task.isCancelled, self.preloadedNextTrackID == nextTrack.id else { return }
+                        if let realDur, realDur.isFinite, realDur > 0 {
+                            self.preloadedNextYTDuration = realDur
+                        }
+                    }
+                }
+            } else {
+                let videoId = nextTrack.msgID
+                let trackID = nextTrack.id
+                preloadDownloadTask = Task { @MainActor [weak self] in
+                    guard let stream = try? await YouTubeMusicService.shared.resolveStream(videoId: videoId),
+                          let self, !Task.isCancelled, self.preloadedNextTrackID == trackID else { return }
+                    if let d = stream.duration, d.isFinite, d > 0 {
+                        self.preloadedNextYTDuration = d
+                    }
+                    guard self.preloadedNextItem == nil, !self.isCrossfading else { return }
+                    self.loadStandbyYouTubeItem(
+                        trackID: trackID,
+                        remoteURL: stream.url,
+                        headers: ["User-Agent": stream.userAgent],
+                        mimeHint: stream.mimeType
+                    )
+                }
+            }
+
+            preloadArtworkTask?.cancel()
+            let animMode = userStore?.animatedArtworkMode ?? .off
+            preloadArtworkTask = Task {
+                if let coverURL = nextTrack.coverURL ?? nextTrack.thumbURL {
+                    _ = await ImageCache.shared.load(url: coverURL)
+                }
+                if animMode != .off {
+                    _ = await AnimatedArtworkService.shared.resolveTallURL(
+                        artist: nextTrack.artist,
+                        album: nextTrack.collectionTitle,
+                        track: nextTrack.title,
+                        coverHint: (nextTrack.coverURL ?? nextTrack.thumbURL)?.absoluteString,
+                        trackID: nextTrack.id
+                    )
+                }
+            }
+            return
+        }
+
+        guard let nextURL = nextTrack.streamURL else {
+            discardPreload()
+            return
+        }
+        guard preloadedNextTrackID != nextTrack.id else { return }
+        discardPreload()
+        preloadedNextTrackID = nextTrack.id
+
+        // Si ya está en caché local, se monta al instante en standby (0 ms)
+        if let cachedLocal = AudioCache.shared.localURL(for: nextTrack.id),
+           !isCrossfading {
+            loadStandbyItem(url: cachedLocal, mimeIndex: -1)
+        }
+
+        // Prefetch en paralelo: actual (si falta), siguiente (+1) y la que sigue (+2)
+        var lookahead: [PlayableTrack] = []
+        if queue.indices.contains(nextIdx + 1) { lookahead.append(queue[nextIdx + 1]) }
+        if queue.indices.contains(nextIdx + 2) { lookahead.append(queue[nextIdx + 2]) }
+        let currentRef = currentTrack
+        preloadDownloadTask = Task { @MainActor [weak self] in
+            // Guardar la actual en segundo plano para replays instantáneos
+            if let currentRef,
+               currentRef.code != "yt",
+               AudioCache.shared.localURL(for: currentRef.id) == nil,
+               let curURL = currentRef.streamURL {
+                Task { _ = await AudioCache.shared.fetch(id: currentRef.id, url: curURL, highPriority: true) }
+            }
+            // Descargar siguiente (prioridad alta)
+            let local = await AudioCache.shared.fetch(id: nextTrack.id, url: nextURL, highPriority: true)
+            guard let self, !Task.isCancelled, self.preloadedNextTrackID == nextTrack.id else { return }
+            if self.preloadedNextItem == nil, !self.isCrossfading {
+                self.loadStandbyItem(url: local ?? nextURL, mimeIndex: -1)
+            }
+            // Descargar +2 y +3 en paralelo para saltos instantáneos
+            for track in lookahead {
+                guard !Task.isCancelled, let url = track.streamURL else { return }
+                Task { _ = await AudioCache.shared.fetch(id: track.id, url: url, highPriority: false) }
+            }
+        }
+
+        preloadArtworkTask?.cancel()
+        let animMode = userStore?.animatedArtworkMode ?? .off
+        preloadArtworkTask = Task {
+            if let coverURL = nextTrack.coverURL ?? nextTrack.thumbURL {
+                _ = await ImageCache.shared.load(url: coverURL)
+            }
+            if animMode != .off {
+                _ = await AnimatedArtworkService.shared.resolveTallURL(
+                    artist: nextTrack.artist,
+                    album: nextTrack.collectionTitle,
+                    track: nextTrack.title,
+                    coverHint: (nextTrack.coverURL ?? nextTrack.thumbURL)?.absoluteString,
+                    trackID: nextTrack.id
+                )
+            }
+        }
+    }
+
+    private func nextAutoIndex() -> Int? {
+        if currentIndex + 1 < queue.count {
+            return currentIndex + 1
+        }
+        if repeatMode == .all && queue.count > 1 {
+            return 0
+        }
+        if (userStore?.autoplayEnabled ?? true) && queue.count > 1 {
+            return 0
+        }
+        return nil
+    }
+
+    private func loadStandbyItem(url: URL, mimeIndex: Int) {
+        // Local: timing exacto (0 ms). Remoto: false para empezar a reproducir al primer byte sin escaneos HTTP lentos.
+        var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL]
+        let trackID = preloadedNextTrackID
+        let mime: String? = url.isFileURL ? nil : (mimeIndex >= 0 ? mimeFallbacks[mimeIndex] : trackID.flatMap { workingMime[$0] })
+        if let mime {
+            options[AVURLAssetOverrideMIMETypeKey] = mime
+        }
+        let item = AVPlayerItem(asset: AVURLAsset(url: url, options: options))
+        item.preferredPeakBitRate = 0 // calidad original sin límite
+        item.preferredForwardBufferDuration = url.isFileURL ? 0 : 20.0
+        EqualizerManager.shared.attachTap(to: item)
+        preloadedNextItem = item
+        standbyPlayer.pause()
+        standbyPlayer.volume = 0
+        standbyPlayer.replaceCurrentItem(with: item)
+
+        preloadStatusObserver?.invalidate()
+        preloadStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.preloadedNextItem === item else { return }
+                if item.status == .readyToPlay, let trackID, let mime {
+                    self.workingMime[trackID] = mime
+                }
+                guard item.status == .failed else { return }
+                if url.isFileURL {
+                    // Archivo dañado: se borra y se vuelve a pedir por internet
+                    if let trackID {
+                        AudioCache.shared.remove(trackID)
+                        if let remote = self.queue.first(where: { $0.id == trackID })?.streamURL {
+                            self.loadStandbyItem(url: remote, mimeIndex: -1)
+                        }
+                    }
+                } else if mimeIndex + 1 < self.mimeFallbacks.count {
+                    // Mismos reintentos por tipo de archivo que la canción actual
+                    self.loadStandbyItem(url: url, mimeIndex: mimeIndex + 1)
+                }
+            }
+        }
+    }
+
+    private func loadStandbyYouTubeItem(
+        trackID: String,
+        remoteURL: URL,
+        headers: [String: String],
+        mimeHint: String?
+    ) {
+        let loader = ProgressiveAudioLoader(
+            trackID: trackID,
+            remoteURL: remoteURL,
+            cacheDirectory: AudioCache.shared.directory,
+            headers: headers,
+            mimeHint: mimeHint ?? workingMime[trackID]
+        )
+        let item = AVPlayerItem(asset: loader.makeAsset(fileExtension: "m4a"))
+        item.preferredPeakBitRate = 0
+        item.preferredForwardBufferDuration = 20.0
+        EqualizerManager.shared.attachTap(to: item)
+        preloadedNextItem = item
+        standbyPlayer.pause()
+        standbyPlayer.volume = 0
+        standbyPlayer.replaceCurrentItem(with: item)
+
+        preloadStatusObserver?.invalidate()
+        preloadStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.preloadedNextItem === item else { return }
+                if item.status == .readyToPlay,
+                   let authYT = self.preloadedNextYTDuration, authYT > 0 {
+                    let d = CMTimeGetSeconds(item.duration)
+                    if d.isFinite && d > authYT + 5.0 {
+                        item.forwardPlaybackEndTime = CMTime(seconds: authYT + 0.5, preferredTimescale: 600)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Entrega la canción precargada (sigue en el segundo reproductor).
+    private func takePreload(for trackID: String) -> AVPlayerItem? {
+        guard preloadedNextTrackID == trackID,
+              let item = preloadedNextItem,
+              item.status != .failed,
+              standbyPlayer.currentItem === item else { return nil }
+        preloadStatusObserver?.invalidate()
+        preloadStatusObserver = nil
+        preloadedNextTrackID = nil
+        preloadedNextItem = nil
+        return item
+    }
+
+    private func discardPreload() {
+        preloadDownloadTask?.cancel()
+        preloadDownloadTask = nil
+        preloadStatusObserver?.invalidate()
+        preloadStatusObserver = nil
+        if let item = preloadedNextItem, standbyPlayer.currentItem === item {
+            standbyPlayer.replaceCurrentItem(with: nil)
+        }
+        preloadedNextTrackID = nil
+        preloadedNextItem = nil
+        preloadedNextYTDuration = nil
+    }
+
+    private func cancelCrossfade() {
+        fadeTask?.cancel()
+        fadeTask = nil
+        // Sin mezcla en curso, el segundo reproductor conserva la siguiente precargada
+        if isCrossfading {
+            isCrossfading = false
+            standbyPlayer.pause()
+            standbyPlayer.replaceCurrentItem(with: nil)
+            standbyPlayer.volume = 0
+        }
+        player.volume = 1.0
+    }
+
+    private func startCrossfade(toIndex nextIdx: Int, item nextItem: AVPlayerItem, fadeSeconds: Double) {
+        let outgoing = player
+        let incoming = standbyPlayer
+        let nextTrack = queue[nextIdx]
+
+        isCrossfading = true
+        incoming.volume = 0.0
+        incoming.playImmediately(atRate: 1.0) // ya está en búfer: sin hueco
+
+        // Switch logical active deck immediately so UI shows the incoming song smoothly
+        activeIsA.toggle()
+        if nextTrack.code == "yt" {
+            let ytDur = preloadedNextYTDuration
+                ?? YouTubeMusicService.shared.cachedDuration(for: nextTrack.msgID)
+                ?? (nextTrack.duration > 0 ? nextTrack.duration : nil)
+            authoritativeYTDuration = ytDur
+            preloadedNextYTDuration = nil
+            needsReload = false
+            seekGeneration += 1
+            activeSeekTarget = nil
+            crossfadeTriggeredForTrackID = nil
+            mimeRetryIndex = 0
+            playbackError = nil
+            currentIndex = nextIdx
+            currentTrack = nextTrack
+            saveLastPlaybackState()
+            currentTime = 0
+            duration = ytDur ?? 0
+            if let ytDur, ytDur > 0 {
+                let d = CMTimeGetSeconds(nextItem.duration)
+                if d.isFinite && d > ytDur + 5.0 {
+                    nextItem.forwardPlaybackEndTime = CMTime(seconds: ytDur + 0.5, preferredTimescale: 600)
+                }
+            }
+        } else {
+            authoritativeYTDuration = nil
+            preloadedNextYTDuration = nil
+            needsReload = false
+            seekGeneration += 1
+            activeSeekTarget = nil
+            crossfadeTriggeredForTrackID = nil
+            mimeRetryIndex = 0
+            playbackError = nil
+            currentIndex = nextIdx
+            currentTrack = nextTrack
+            saveLastPlaybackState()
+            currentTime = 0
+            duration = nextTrack.duration
+        }
+        isBuffering = false
+        artworkImage = nil
+        artworkTrackID = nextTrack.id
+        refreshAudioCache()
+
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        itemStatusObserver?.invalidate()
+        attachItemObservers(for: nextItem)
+        attachTimeObserver()
+        resetPlayStatsTracker(for: nextTrack.id)
+        loadArtwork(for: nextTrack)
+        updateNowPlayingInfo()
+
+        fadeTask?.cancel()
+        fadeTask = Task { @MainActor [weak self] in
+            // Se mide el tiempo real: contar pasos alargaba la mezcla y la canción saliente se cortaba
+            var elapsed = 0.0
+            var last = ProcessInfo.processInfo.systemUptime
+            while elapsed < fadeSeconds {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                if self.isPlaying { elapsed += now - last }
+                last = now
+                let t = Float(min(1.0, elapsed / fadeSeconds))
+                // Crossfade de potencia constante (X real): ambas se cruzan sin bajar el volumen en el centro
+                let angle = Double(t) * (.pi / 2.0)
+                incoming.volume = Float(sin(angle))
+                outgoing.volume = Float(cos(angle))
+            }
+            guard let self, !Task.isCancelled else { return }
+            outgoing.pause()
+            outgoing.replaceCurrentItem(with: nil)
+            outgoing.volume = 0.0
+            incoming.volume = 1.0
+            self.isCrossfading = false
+            self.fadeTask = nil
+        }
+    }
+
+    func play(track: PlayableTrack, in list: [PlayableTrack]? = nil, startShuffled: Bool = false) {
+        let baseList = (list?.isEmpty == false ? list! : [track])
+        originalQueue = baseList
+
+        if startShuffled {
+            isShuffleEnabled = true
+            let filtered = userStore?.filterForShuffle(baseList) ?? baseList
+            var shuffled = filtered.filter { $0.id != track.id }.shuffled()
+            shuffled.insert(track, at: 0)
+            queue = shuffled
+            currentIndex = 0
+        } else {
+            isShuffleEnabled = false
+            if let found = baseList.firstIndex(where: { $0.id == track.id }) {
+                queue = baseList
+                currentIndex = found
+            } else {
+                var next = baseList
+                next.insert(track, at: 0)
+                queue = next
+                currentIndex = 0
+            }
+        }
+
+        loadAndPlayCurrent()
+    }
+
+    func playShuffled(list: [PlayableTrack], applyShuffleFilter: Bool = true) {
+        guard !list.isEmpty else { return }
+        originalQueue = list
+        isShuffleEnabled = true
+        let filtered = applyShuffleFilter ? (userStore?.filterForShuffle(list) ?? list) : list
+        queue = filtered.shuffled()
+        currentIndex = 0
+        loadAndPlayCurrent()
+    }
+
+    private func syncCurrentIndex() {
+        guard let curID = currentTrack?.id else { return }
+        if queue.indices.contains(currentIndex), queue[currentIndex].id == curID {
+            return
+        }
+        if let found = queue.firstIndex(where: { $0.id == curID }) {
+            currentIndex = found
+        } else if let cur = currentTrack {
+            queue.insert(cur, at: 0)
+            currentIndex = 0
+        }
+    }
+
+    func playNextInQueue(_ track: PlayableTrack) {
+        if queue.isEmpty {
+            play(track: track, in: [track])
+            return
+        }
+        syncCurrentIndex()
+        let insertIndex = min(currentIndex + 1, queue.count)
+        queue.insert(track, at: insertIndex)
+        if !isShuffleEnabled {
+            originalQueue = queue
+        } else if let curID = currentTrack?.id, let origIdx = originalQueue.firstIndex(where: { $0.id == curID }) {
+            originalQueue.insert(track, at: min(origIdx + 1, originalQueue.count))
+        } else {
+            originalQueue.append(track)
+        }
+        saveLastPlaybackState()
+    }
+
+    func appendToQueue(_ track: PlayableTrack) {
+        if queue.isEmpty {
+            play(track: track, in: [track])
+            return
+        }
+        queue.append(track)
+        if !isShuffleEnabled {
+            originalQueue = queue
+        } else {
+            originalQueue.append(track)
+        }
+        saveLastPlaybackState()
+    }
+
+    func removeFromQueue(at offsets: IndexSet) {
+        syncCurrentIndex()
+        for index in offsets.sorted(by: >) {
+            guard queue.indices.contains(index) else { continue }
+            if index == currentIndex { continue }
+            let removed = queue.remove(at: index)
+            if index < currentIndex { currentIndex -= 1 }
+            if !isShuffleEnabled {
+                originalQueue = queue
+            } else if let origIdx = originalQueue.firstIndex(where: { $0.id == removed.id }) {
+                originalQueue.remove(at: origIdx)
+            }
+        }
+        syncCurrentIndex()
+        saveLastPlaybackState()
+    }
+
+    func removeQueueItem(at index: Int) {
+        syncCurrentIndex()
+        guard queue.indices.contains(index), index != currentIndex else { return }
+        let removed = queue.remove(at: index)
+        if index < currentIndex {
+            currentIndex -= 1
+        }
+        if !isShuffleEnabled {
+            originalQueue = queue
+        } else if let origIdx = originalQueue.firstIndex(where: { $0.id == removed.id }) {
+            originalQueue.remove(at: origIdx)
+        }
+        syncCurrentIndex()
+        saveLastPlaybackState()
+    }
+
+    func moveQueueItem(from source: Int, to destination: Int) {
+        syncCurrentIndex()
+        guard queue.indices.contains(source),
+              queue.indices.contains(destination),
+              source != destination else { return }
+        let item = queue.remove(at: source)
+        queue.insert(item, at: destination)
+        if source == currentIndex {
+            currentIndex = destination
+        } else if source < currentIndex && destination >= currentIndex {
+            currentIndex -= 1
+        } else if source > currentIndex && destination <= currentIndex {
+            currentIndex += 1
+        }
+        if !isShuffleEnabled {
+            originalQueue = queue
+        }
+        syncCurrentIndex()
+        saveLastPlaybackState()
+        preloadNextTrack()
+    }
+
+    func clearUpcomingQueue() {
+        syncCurrentIndex()
+        guard currentIndex + 1 < queue.count else { return }
+        queue.removeSubrange((currentIndex + 1)..<queue.count)
+        if !isShuffleEnabled {
+            originalQueue = queue
+        }
+        saveLastPlaybackState()
+    }
+
+    func jumpToQueueIndex(_ index: Int) {
+        guard queue.indices.contains(index) else { return }
+        currentIndex = index
+        loadAndPlayCurrent()
+    }
+
+    func togglePlayPause() {
+        guard currentTrack != nil else { return }
+        if isPlaying {
+            player.pause()
+            if isCrossfading { standbyPlayer.pause() }
+            isPlaying = false
+            updateNowPlayingInfo()
+        } else {
+            if player.currentItem == nil || needsReload || player.currentItem?.status == .failed {
+                // Conserva la posición elegida antes de darle play
+                let resumeAt = currentTime
+                syncCurrentIndex()
+                // Un reintento tras un error no cuenta como otra reproducción
+                let isRetry = needsReload || player.currentItem?.status == .failed
+                loadAndPlayCurrent(recordPlay: !isRetry)
+                if resumeAt > 0.5 { seek(to: resumeAt) }
+                return
+            }
+            configureAudioSession()
+            if currentTime >= duration && duration > 0 {
+                seek(to: 0)
+            }
+            player.play()
+            if isCrossfading { standbyPlayer.play() }
+            isPlaying = true
+            updateNowPlayingInfo()
+        }
+    }
+
+    func nextTrack(userInitiated: Bool = true) {
+        guard !queue.isEmpty else { return }
+        syncCurrentIndex()
+        if !userInitiated && repeatMode == .one {
+            if let track = currentTrack {
+                resetPlayStatsTracker(for: track.id)
+            }
+            seek(to: 0)
+            player.play()
+            isPlaying = true
+            return
+        }
+        if currentIndex + 1 < queue.count {
+            currentIndex += 1
+            loadAndPlayCurrent()
+        } else if repeatMode == .all || (userInitiated && queue.count > 1) {
+            currentIndex = 0
+            loadAndPlayCurrent()
+        } else {
+            player.pause()
+            isPlaying = false
+            seek(to: 0)
+            updateNowPlayingInfo()
+        }
+    }
+
+    func previousTrack() {
+        guard !queue.isEmpty else { return }
+        syncCurrentIndex()
+        if currentTime > 3.0 {
+            seek(to: 0)
+            return
+        }
+        if currentIndex > 0 {
+            currentIndex -= 1
+            loadAndPlayCurrent()
+        } else if repeatMode == .all {
+            currentIndex = queue.count - 1
+            loadAndPlayCurrent()
+        } else {
+            seek(to: 0)
+        }
+    }
+
+    func seek(to seconds: Double) {
+        guard seconds.isFinite else { return }
+        cancelCrossfade()
+        crossfadeTriggeredForTrackID = nil
+        let itemDur = player.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
+        let effectiveDuration = duration > 0 ? duration : (itemDur.isFinite && itemDur > 0 ? itemDur : 0)
+        let clamped = max(0, effectiveDuration > 0 ? min(seconds, effectiveDuration) : seconds)
+        guard player.currentItem != nil else {
+            activeSeekTarget = nil
+            currentTime = clamped
+            updateNowPlayingInfo()
+            return
+        }
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        seekGeneration += 1
+        let gen = seekGeneration
+        activeSeekTarget = clamped
+        activeSeekStartedAt = Date().timeIntervalSinceReferenceDate
+        currentTime = clamped
+        updateNowPlayingInfo()
+        let isReady = player.currentItem?.status == .readyToPlay
+        let tol: CMTime = isReady ? .zero : CMTime(seconds: 0.25, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, self.seekGeneration == gen else { return }
+                if finished {
+                    let actual = CMTimeGetSeconds(self.player.currentTime())
+                    let settled = (actual.isFinite && actual >= 0 && abs(actual - clamped) < 1.0) ? actual : clamped
+                    self.activeSeekTarget = nil
+                    self.currentTime = settled
+                    self.updateNowPlayingInfo()
+                } else {
+                    // No borrar activeSeekTarget si fue cancelado por otro seek más nuevo;
+                    // seekGeneration ya protege contra callbacks viejos.
+                    self.activeSeekTarget = nil
+                }
+            }
+        }
+    }
+
+    func toggleShuffle() {
+        guard !queue.isEmpty else {
+            isShuffleEnabled.toggle()
+            return
+        }
+        isShuffleEnabled.toggle()
+        guard let current = currentTrack else { return }
+
+        if isShuffleEnabled {
+            let pool = originalQueue.isEmpty ? queue : originalQueue
+            let filtered = userStore?.filterForShuffle(pool) ?? pool
+            var rest = filtered.filter { $0.id != current.id }.shuffled()
+            rest.insert(current, at: 0)
+            queue = rest
+            currentIndex = 0
+        } else {
+            let base = originalQueue.isEmpty ? queue : originalQueue
+            if let found = base.firstIndex(where: { $0.id == current.id }) {
+                queue = base
+                currentIndex = found
+            } else {
+                var next = base
+                next.insert(current, at: 0)
+                queue = next
+                currentIndex = 0
+            }
+        }
+        saveLastPlaybackState()
+    }
+
+    func cycleRepeatMode() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
+    }
+
+    private func loadAndPlayCurrent(recordPlay: Bool = true) {
+        guard queue.indices.contains(currentIndex) else { return }
+        let track = queue[currentIndex]
+
+        ytResolveTask?.cancel()
+        ytResolveTask = nil
+        authoritativeYTDuration = nil
+        cancelCrossfade()
+        seekGeneration += 1
+        activeSeekTarget = nil
+        crossfadeTriggeredForTrackID = nil
+        mimeRetryIndex = 0
+        playbackError = nil
+        currentTrack = track
+        currentTime = 0
+        duration = track.duration
+        isBuffering = true
+        artworkImage = nil
+        artworkTrackID = track.id
+        saveLastPlaybackState()
+        refreshAudioCache()
+
+        if track.code == "yt" {
+            // Isolated YouTube Music path (InnerTube VISIONOS stream)
+            let knownYTDuration = YouTubeMusicService.shared.cachedDuration(for: track.msgID)
+                ?? (track.duration > 0 ? track.duration : nil)
+            if let knownYTDuration {
+                authoritativeYTDuration = knownYTDuration
+                duration = knownYTDuration
+            }
+            if let cached = AudioCache.shared.localURL(for: track.id) {
+                startItem(url: cached, mimeOverride: nil, recordPlay: recordPlay, track: track)
+                if knownYTDuration == nil {
+                    let expectedID = track.id
+                    let videoId = track.msgID
+                    ytResolveTask = Task { @MainActor [weak self] in
+                        let realDur = await YouTubeMusicService.shared.resolveDuration(videoId: videoId)
+                        guard let self, !Task.isCancelled, self.currentTrack?.id == expectedID,
+                              let realDur, realDur.isFinite, realDur > 0 else { return }
+                        self.authoritativeYTDuration = realDur
+                        self.duration = realDur
+                        if let item = self.player.currentItem {
+                            let d = CMTimeGetSeconds(item.duration)
+                            if d.isFinite && d > realDur + 5.0 {
+                                item.forwardPlaybackEndTime = CMTime(seconds: realDur + 0.5, preferredTimescale: 600)
+                            }
+                        }
+                        self.updateNowPlayingInfo()
+                    }
+                }
+                return
+            }
+            updateNowPlayingInfo()
+            loadArtwork(for: track)
+            let expectedID = track.id
+            ytResolveTask = Task { @MainActor [weak self] in
+                do {
+                    let stream = try await YouTubeMusicService.shared.resolveStream(videoId: track.msgID)
+                    guard let self, !Task.isCancelled, self.currentTrack?.id == expectedID else { return }
+                    if let resolvedDur = stream.duration, resolvedDur.isFinite, resolvedDur > 0 {
+                        self.authoritativeYTDuration = resolvedDur
+                        self.duration = resolvedDur
+                    }
+                    self.startItem(
+                        url: stream.url,
+                        mimeOverride: nil,
+                        recordPlay: recordPlay,
+                        track: track,
+                        httpHeaders: ["User-Agent": stream.userAgent],
+                        mimeHint: stream.mimeType
+                    )
+                } catch {
+                    guard let self, !Task.isCancelled, self.currentTrack?.id == expectedID else { return }
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.needsReload = true
+                    self.playbackError = error.localizedDescription
+                    self.updateNowPlayingInfo()
+                }
+            }
+            return
+        }
+
+        guard let streamURL = track.streamURL else {
+            playbackError = "URL de audio inválida."
+            isPlaying = false
+            isBuffering = false
+            return
+        }
+        startItem(url: streamURL, mimeOverride: nil, recordPlay: recordPlay, track: track)
+    }
+
+    private func startItem(
+        url: URL,
+        mimeOverride: String?,
+        recordPlay: Bool,
+        track: PlayableTrack,
+        httpHeaders: [String: String] = [:],
+        mimeHint: String? = nil
+    ) {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        itemStatusObserver?.invalidate()
+        needsReload = false
+
+        configureAudioSession()
+        // Si ya está en caché se abre del teléfono, al instante
+        let cached = mimeOverride == nil ? AudioCache.shared.localURL(for: track.id) : nil
+        var options: [String: Any] = [
+            // Local: timing exacto. Remoto: arranca de inmediato sin esperar escaneos HTTP extra.
+            AVURLAssetPreferPreciseDurationAndTimingKey: cached != nil
+        ]
+        if cached == nil, let mime = mimeOverride ?? workingMime[track.id] {
+            options[AVURLAssetOverrideMIMETypeKey] = mime
+        }
+        if cached == nil, !httpHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
+        }
+        let item: AVPlayerItem
+        if mimeOverride == nil, let readyItem = takePreload(for: track.id) {
+            // Ya está descargada/precargada: cambio instantáneo de reproductor
+            let old = player
+            activeIsA.toggle()
+            old.pause()
+            old.replaceCurrentItem(with: nil)
+            old.volume = 0
+            item = readyItem
+        } else {
+            discardPreload()
+            let asset: AVURLAsset
+            if let cached {
+                asset = AVURLAsset(url: cached, options: options)
+            } else if track.code == "yt", mimeOverride == nil && !url.isFileURL {
+                // Isolated progressive loader for YouTube Music only; Babydoll streams directly like v283
+                let loader = ProgressiveAudioLoader(
+                    trackID: track.id,
+                    remoteURL: url,
+                    cacheDirectory: AudioCache.shared.directory,
+                    headers: httpHeaders,
+                    mimeHint: mimeHint ?? workingMime[track.id]
+                )
+                asset = loader.makeAsset(fileExtension: "m4a")
+            } else {
+                asset = AVURLAsset(url: url, options: options)
+            }
+            item = AVPlayerItem(asset: asset)
+            item.preferredPeakBitRate = 0 // máxima calidad original
+            item.preferredForwardBufferDuration = cached != nil ? 0 : 18.0
+            EqualizerManager.shared.attachTap(to: item)
+            player.replaceCurrentItem(with: item)
+        }
+        // En archivo local, reproducir sin esperar buffer artificial
+        player.automaticallyWaitsToMinimizeStalling = (cached == nil)
+        player.volume = 1.0
+        attachItemObservers(for: item)
+        attachTimeObserver()
+
+        player.play()
+        isPlaying = true
+        if recordPlay {
+            resetPlayStatsTracker(for: track.id)
+        }
+        updateNowPlayingInfo()
+        loadArtwork(for: track)
+    }
+
+    private func attachItemObservers(for item: AVPlayerItem) {
+        itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.isBuffering = false
+                    self.playbackError = nil
+                    if self.mimeRetryIndex > 0, let id = self.currentTrack?.id {
+                        self.workingMime[id] = self.mimeFallbacks[self.mimeRetryIndex - 1]
+                    }
+                    let d = CMTimeGetSeconds(item.duration)
+                    if self.currentTrack?.code == "yt",
+                       let authYT = self.authoritativeYTDuration, authYT > 0 {
+                        self.duration = authYT
+                        if d.isFinite && d > authYT + 5.0 {
+                            item.forwardPlaybackEndTime = CMTime(seconds: authYT + 0.5, preferredTimescale: 600)
+                        }
+                    } else if self.currentTrack?.code != "yt",
+                              d.isFinite && d > 0 && (self.currentTrack?.duration ?? 0) <= 0 {
+                        self.duration = d
+                    }
+                    // For YouTube Music tracks without an authoritative duration yet, never flash the
+                    // broken/doubled AVPlayerItem.duration; wait for YouTube's videoDetails.lengthSeconds.
+                    self.updateNowPlayingInfo()
+                case .failed:
+                    self.cancelCrossfade()
+                    // Si falló una copia en caché, se borra para que el reintento vaya por internet
+                    if (item.asset as? AVURLAsset)?.url.isFileURL == true, let id = self.currentTrack?.id {
+                        AudioCache.shared.remove(id)
+                    }
+                    // Automatically retry extension-less Cloudflare R2 files with explicit audio MIME types
+                    if let track = self.currentTrack,
+                       track.code != "yt",
+                       let url = track.streamURL,
+                       self.mimeRetryIndex < self.mimeFallbacks.count {
+                        let nextMime = self.mimeFallbacks[self.mimeRetryIndex]
+                        self.mimeRetryIndex += 1
+                        self.isBuffering = true
+                        let resumeAt = self.currentTime
+                        let wasPlaying = self.isPlaying
+                        self.startItem(url: url, mimeOverride: nextMime, recordPlay: false, track: track)
+                        if !wasPlaying {
+                            self.player.pause()
+                            self.isPlaying = false
+                            self.isBuffering = false
+                            self.updateNowPlayingInfo()
+                        }
+                        if resumeAt > 0.5 { self.seek(to: resumeAt) }
+                        return
+                    }
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.needsReload = true
+                    self.playbackError = item.error?.localizedDescription ?? "No se pudo reproducir esta canción."
+                    self.updateNowPlayingInfo()
+                default:
+                    break
+                }
+            }
+        }
+
+        if let failObserver {
+            NotificationCenter.default.removeObserver(failObserver)
+        }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                self.cancelCrossfade()
+                self.player.pause()
+                self.isPlaying = false
+                self.isBuffering = false
+                self.needsReload = true
+                self.playbackError = "Se perdió la conexión. Toca play para reintentar."
+                self.updateNowPlayingInfo()
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                if self.sleepTimerMinutes == -1 {
+                    self.sleepTimerMinutes = 0
+                    self.sleepTimerEndDate = nil
+                    self.isPlaying = false
+                    self.seek(to: 0)
+                    self.updateNowPlayingInfo()
+                    return
+                }
+                if self.repeatMode == .one {
+                    self.nextTrack(userInitiated: false)
+                } else {
+                    self.advanceAfterTrackEnd()
+                }
+            }
+        }
+    }
+
+    /// Al terminar una canción sigue la cola; al final solo vuelve a empezar con repetir o ∞.
+    private func advanceAfterTrackEnd() {
+        syncCurrentIndex()
+        if currentIndex + 1 < queue.count {
+            currentIndex += 1
+            loadAndPlayCurrent()
+        } else if repeatMode == .all || ((userStore?.autoplayEnabled ?? true) && queue.count > 1) {
+            currentIndex = 0
+            loadAndPlayCurrent()
+        } else {
+            isPlaying = false
+            seek(to: 0)
+            updateNowPlayingInfo()
+        }
+    }
+
+    private func loadArtwork(for track: PlayableTrack) {
+        if let artURL = track.coverURL ?? track.thumbURL {
+            let expectedID = track.id
+            Task {
+                if let img = await ImageCache.shared.load(url: artURL) {
+                    await MainActor.run {
+                        guard self.artworkTrackID == expectedID else { return }
+                        self.artworkImage = img
+                        self.updateNowPlayingInfo()
+                    }
+                }
+            }
+        }
+    }
+
+    private func configureAudioNotifications() {
+        let nc = NotificationCenter.default
+
+        interruptionObserver = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            guard let info = note.userInfo,
+                  let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+            let optVal = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optVal)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.resumeAfterInterruption = self.isPlaying
+                    if self.isPlaying {
+                        self.player.pause()
+                        if self.isCrossfading { self.standbyPlayer.pause() }
+                        self.isPlaying = false
+                        self.updateNowPlayingInfo()
+                    }
+                case .ended:
+                    if options.contains(.shouldResume) && self.resumeAfterInterruption {
+                        self.resumeAfterInterruption = false
+                        self.configureAudioSession()
+                        self.player.play()
+                        if self.isCrossfading { self.standbyPlayer.play() }
+                        self.isPlaying = true
+                        self.updateNowPlayingInfo()
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        // Pause immediately when headphones / Bluetooth output disconnects (native iOS behavior)
+        routeChangeObserver = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let reasonVal = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = reasonVal.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateAudioOutputRoute()
+                if reason == .oldDeviceUnavailable && self.isPlaying {
+                    self.player.pause()
+                    if self.isCrossfading { self.standbyPlayer.pause() }
+                    self.isPlaying = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+
+    private func observeSystemVolume() {
+        let session = AVAudioSession.sharedInstance()
+        systemVolume = session.outputVolume
+        volumeObserver = session.observe(\.outputVolume, options: [.new]) { [weak self] sess, _ in
+            let vol = sess.outputVolume
+            Task { @MainActor [weak self] in
+                guard let self, !self.isUserDraggingVolume else { return }
+                self.systemVolume = vol
+            }
+        }
+    }
+
+    func updateAudioOutputRoute() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard let first = outputs.first else {
+            audioOutputIcon = "airplayaudio"
+            audioOutputName = ""
+            return
+        }
+        let lower = first.portName.lowercased()
+        switch first.portType {
+        case .builtInSpeaker, .builtInReceiver:
+            audioOutputIcon = "airplayaudio"
+            audioOutputName = ""
+        case .airPlay:
+            audioOutputIcon = "airplayaudio"
+            audioOutputName = first.portName
+        case .headphones:
+            audioOutputIcon = "headphones"
+            audioOutputName = first.portName
+        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
+            if lower.contains("airpods pro") {
+                audioOutputIcon = "airpodspro"
+            } else if lower.contains("airpods max") {
+                audioOutputIcon = "airpodsmax"
+            } else if lower.contains("airpods") {
+                audioOutputIcon = "airpods"
+            } else if lower.contains("headphone") || lower.contains("headset") || lower.contains("auricular") || lower.contains("audifono") || lower.contains("audífono") || lower.contains("earbud") || lower.contains("buds") || lower.contains("beats") || lower.contains("wh-") || lower.contains("wf-") {
+                audioOutputIcon = "headphones"
+            } else {
+                // Speakers and generic unknown Bluetooth devices use native SF Symbol hifispeaker.fill
+                audioOutputIcon = "hifispeaker.fill"
+            }
+            audioOutputName = first.portName
+        default:
+            audioOutputIcon = "airplayaudio"
+            audioOutputName = first.portName
+        }
+    }
+
+    private func configureRemoteCommands() {
+        guard !remoteConfigured else { return }
+        remoteConfigured = true
+        let center = MPRemoteCommandCenter.shared()
+
+        // Explicit Apple Music controls on Lock Screen & Control Center
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isPlaying else { return }
+                self.togglePlayPause()
+            }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isPlaying else { return }
+                self.togglePlayPause()
+            }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.nextTrack(userInitiated: true) }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previousTrack() }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            Task { @MainActor in self?.seek(to: posEvent.positionTime) }
+            return .success
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        guard let track = currentTrack else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
+            return
+        }
+        let effectiveDuration = max(duration > 0 ? duration : track.duration, 0)
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.collectionTitle,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPMediaItemPropertyPlaybackDuration: effectiveDuration,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
+        ]
+        if let artworkImage {
+            let artwork = MPMediaItemArtwork(boundsSize: artworkImage.size) { _ in artworkImage }
+            info[MPMediaItemPropertyArtwork] = artwork
+        }
+        if #available(iOS 26.0, *), (userStore?.animatedArtworkMode ?? .availableOnly) != .off {
+            let availableKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+            let previewSnapshot = artworkImage
+            let artistName = track.artist
+            let albumName = track.collectionTitle
+            let trackTitle = track.title
+            let coverHint = (track.coverURL ?? track.thumbURL)?.absoluteString
+            let trackID = track.id
+
+            if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+                let artID = "sq|\(artistName.lowercased())|\(albumName.lowercased())"
+                info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = MPMediaItemAnimatedArtwork(
+                    artworkID: artID,
+                    previewImageRequestHandler: { _ in
+                        previewSnapshot
+                    },
+                    videoAssetFileURLRequestHandler: { _ in
+                        guard let m3u8URL = await AnimatedArtworkService.shared.resolveSquareURL(
+                            artist: artistName,
+                            album: albumName,
+                            track: trackTitle,
+                            coverHint: coverHint,
+                            trackID: trackID
+                        ) else {
+                            return nil
+                        }
+                        return await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: m3u8URL)
+                    }
+                )
+            }
+
+            if availableKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+                let artID = "tall|\(artistName.lowercased())|\(albumName.lowercased())"
+                info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = MPMediaItemAnimatedArtwork(
+                    artworkID: artID,
+                    previewImageRequestHandler: { _ in
+                        previewSnapshot
+                    },
+                    videoAssetFileURLRequestHandler: { _ in
+                        guard let m3u8URL = await AnimatedArtworkService.shared.resolveTallURL(
+                            artist: artistName,
+                            album: albumName,
+                            track: trackTitle,
+                            coverHint: coverHint,
+                            trackID: trackID
+                        ) else {
+                            return nil
+                        }
+                        return await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: m3u8URL)
+                    }
+                )
+            }
+        }
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
+        lastNowPlayingSync = Date().timeIntervalSinceReferenceDate
+    }
+
+    private func updateNowPlayingElapsedOnly() {
+        let center = MPNowPlayingInfoCenter.default()
+        guard var info = center.nowPlayingInfo else {
+            updateNowPlayingInfo()
+            return
+        }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
+        info[MPNowPlayingInfoPropertyIsLiveStream] = false
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
+        lastNowPlayingSync = Date().timeIntervalSinceReferenceDate
+    }
+}
+
+
+// MARK: - iOS 26+ Lock Screen Animated Artwork Local MP4 Cache
+
+/// Exports and caches Apple Music HLS (`.m3u8`) animated covers as local `.mp4` files
+/// under `Caches/BMLockScreenVideos` so `MPMediaItemAnimatedArtwork` can display them
+/// natively on the iOS Lock Screen. Uses an `actor` for full Swift 6 / Xcode 27 safety.
+actor LockScreenAnimatedArtworkCache {
+    static let shared = LockScreenAnimatedArtworkCache()
+
+    private let diskURL: URL
+    private var inFlight: [String: Task<URL?, Never>] = [:]
+
+    private init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        diskURL = caches.appendingPathComponent("BMLockScreenVideos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
+    }
+
+    private func cacheKey(for url: URL) -> String {
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func fileURL(for key: String) -> URL {
+        diskURL.appendingPathComponent(key).appendingPathExtension("mp4")
+    }
+
+    /// Synchronous disk lookup for an already-cached local MP4 (0 ms latency on revisit).
+    nonisolated static func cachedMP4URLSync(for remoteURL: URL) -> URL? {
+        if remoteURL.isFileURL && FileManager.default.fileExists(atPath: remoteURL.path) {
+            return remoteURL
+        }
+        let digest = SHA256.hash(data: Data(remoteURL.absoluteString.utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined()
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dest = caches
+            .appendingPathComponent("BMLockScreenVideos", isDirectory: true)
+            .appendingPathComponent(key)
+            .appendingPathExtension("mp4")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+              let size = attrs[.size] as? Int64,
+              size > 10_000 else {
+            return nil
+        }
+        return dest
+    }
+
+    private func finishInFlight(key: String) {
+        inFlight.removeValue(forKey: key)
+    }
+
+    func localMP4URL(for remoteURL: URL) async -> URL? {
+        if remoteURL.isFileURL && FileManager.default.fileExists(atPath: remoteURL.path) {
+            return remoteURL
+        }
+        let key = cacheKey(for: remoteURL)
+        let dest = fileURL(for: key)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+           let size = attrs[.size] as? Int64,
+           size > 10_000 {
+            return dest
+        }
+
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+
+        let task = Task<URL?, Never>(priority: .utility) {
+            if remoteURL.pathExtension.lowercased() == "m3u8" || remoteURL.absoluteString.lowercased().contains(".m3u8") {
+                return await Self.downloadHLSAsMP4(from: remoteURL, key: key, destination: dest)
+            }
+            return await Self.downloadDirectMP4(from: remoteURL, destination: dest)
+        }
+        inFlight[key] = task
+        let result = await task.value
+        finishInFlight(key: key)
+        return result
+    }
+
+    private static func downloadDirectMP4(from remoteURL: URL, destination dest: URL) async -> URL? {
+        do {
+            let (tmpURL, response) = try await URLSession.shared.download(from: remoteURL)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmpURL, to: dest)
+            return dest
+        } catch {
+            return nil
+        }
+    }
+
+    /// Downloads an Apple Music HLS (.m3u8) fMP4 stream directly via URLSession and remuxes
+    /// it locally into a standard .mp4 file. Unlike AVAssetExportSession on remote .m3u8 URLs
+    /// (which iOS rejects), reading the segments directly works reliably within the 30s Lock Screen timeout.
+    private static func downloadHLSAsMP4(from masterURL: URL, key: String, destination dest: URL) async -> URL? {
+        do {
+            let (masterData, masterResp) = try await URLSession.shared.data(from: masterURL)
+            guard let http = masterResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let masterText = String(data: masterData, encoding: .utf8) else {
+                return nil
+            }
+
+            // 1. If master playlist, pick best variant playlist under ~4 Mbps (or highest available).
+            let variantURL: URL
+            let variantText: String
+            if masterText.contains("#EXT-X-STREAM-INF") {
+                guard let picked = pickVariantPlaylistURL(from: masterText, baseURL: masterURL) else {
+                    return nil
+                }
+                let (vData, vResp) = try await URLSession.shared.data(from: picked)
+                guard let vHTTP = vResp as? HTTPURLResponse, (200...299).contains(vHTTP.statusCode),
+                      let vText = String(data: vData, encoding: .utf8) else {
+                    return nil
+                }
+                variantURL = picked
+                variantText = vText
+            } else {
+                variantURL = masterURL
+                variantText = masterText
+            }
+
+            // 2. Parse optional #EXT-X-MAP init segment and media segment URLs.
+            var initURL: URL?
+            var segmentURLs: [URL] = []
+            for rawLine in variantText.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                if line.hasPrefix("#EXT-X-MAP:") {
+                    if let uri = extractQuotedAttribute("URI", from: line) {
+                        initURL = URL(string: uri, relativeTo: variantURL)?.absoluteURL
+                    }
+                    continue
+                }
+                if line.hasPrefix("#") { continue }
+                if let segURL = URL(string: line, relativeTo: variantURL)?.absoluteURL {
+                    segmentURLs.append(segURL)
+                }
+            }
+
+            guard !segmentURLs.isEmpty else { return nil }
+            // Skip raw MPEG-TS playlists if we have no fMP4 init segment.
+            let firstExt = segmentURLs[0].pathExtension.lowercased()
+            if initURL == nil && firstExt == "ts" {
+                return nil
+            }
+
+            // 3. Concatenate init + segments into a local fragmented MP4 file.
+            let rawTempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bm_ls_raw_\(key)_\(UUID().uuidString)")
+                .appendingPathExtension("mp4")
+            defer { try? FileManager.default.removeItem(at: rawTempURL) }
+
+            FileManager.default.createFile(atPath: rawTempURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: rawTempURL)
+            defer { try? handle.close() }
+
+            if let initURL {
+                let (initData, initResp) = try await URLSession.shared.data(from: initURL)
+                guard let iHTTP = initResp as? HTTPURLResponse, (200...299).contains(iHTTP.statusCode) else {
+                    return nil
+                }
+                try handle.write(contentsOf: initData)
+            }
+            for segURL in segmentURLs {
+                let (segData, segResp) = try await URLSession.shared.data(from: segURL)
+                guard let sHTTP = segResp as? HTTPURLResponse, (200...299).contains(sHTTP.statusCode) else {
+                    return nil
+                }
+                try handle.write(contentsOf: segData)
+            }
+            try handle.close()
+
+            // 4. Remux locally to a clean progressive .mp4 if possible; otherwise keep the valid local fMP4.
+            let remuxTempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bm_ls_\(key)_\(UUID().uuidString)")
+                .appendingPathExtension("mp4")
+            defer { try? FileManager.default.removeItem(at: remuxTempURL) }
+
+            let remuxed = await remuxLocalMP4(source: rawTempURL, destination: remuxTempURL)
+            let finalTemp = remuxed ? remuxTempURL : rawTempURL
+
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: finalTemp, to: dest)
+            return dest
+        } catch {
+            return nil
+        }
+    }
+
+    private static func remuxLocalMP4(source: URL, destination: URL) async -> Bool {
+        let asset = AVURLAsset(url: source)
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+        for preset in presets {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else { continue }
+            session.shouldOptimizeForNetworkUse = true
+            try? FileManager.default.removeItem(at: destination)
+            if #available(iOS 18.0, *) {
+                do {
+                    try await session.export(to: destination, as: .mp4)
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+                       let size = attrs[.size] as? Int64, size > 10_000 {
+                        return true
+                    }
+                } catch {
+                    continue
+                }
+            } else {
+                session.outputURL = destination
+                session.outputFileType = .mp4
+                await withCheckedContinuation { continuation in
+                    session.exportAsynchronously {
+                        continuation.resume()
+                    }
+                }
+                if session.status == .completed,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+                   let size = attrs[.size] as? Int64, size > 10_000 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func pickVariantPlaylistURL(from masterText: String, baseURL: URL) -> URL? {
+        var variants: [(bandwidth: Int, url: URL)] = []
+        var pendingBandwidth: Int?
+        for rawLine in masterText.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                pendingBandwidth = extractIntAttribute("BANDWIDTH", from: line) ?? 0
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+            if let bw = pendingBandwidth, let url = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                variants.append((bandwidth: bw, url: url))
+            }
+            pendingBandwidth = nil
+        }
+        guard !variants.isEmpty else { return nil }
+        // Prefer the best variant <= 4 Mbps for fast Lock Screen loading (< 30s timeout).
+        let underCap = variants.filter { $0.bandwidth <= 4_000_000 }
+        if let best = underCap.max(by: { $0.bandwidth < $1.bandwidth }) {
+            return best.url
+        }
+        return variants.min(by: { $0.bandwidth < $1.bandwidth })?.url
+    }
+
+    private static func extractQuotedAttribute(_ name: String, from line: String) -> String? {
+        let key = "\(name)=\""
+        guard let range = line.range(of: key) else { return nil }
+        let rest = line[range.upperBound...]
+        guard let endQuote = rest.firstIndex(of: "\"") else { return nil }
+        return String(rest[..<endQuote])
+    }
+
+    private static func extractIntAttribute(_ name: String, from line: String) -> Int? {
+        let key = "\(name)="
+        guard let range = line.range(of: key) else { return nil }
+        let rest = line[range.upperBound...]
+        let digits = rest.prefix(while: { $0.isNumber })
+        return Int(digits)
+    }
+}

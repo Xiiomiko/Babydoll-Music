@@ -1,0 +1,3725 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+
+// MARK: - YouTube Music Home View (exact Babydoll HomeView layout & design)
+
+struct YouTubeHomeView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var yt = YouTubeMusicService.shared
+    @ObservedObject private var router = AppNavigationRouter.shared
+
+    var onOpenSettings: () -> Void
+    var onOpenSearch: () -> Void
+
+    /// Always provides suggested artists right at the top using API recommendations, followed artists, or history.
+    private var displaySuggestedArtists: [YouTubeArtistRef] {
+        var seen = Set<String>()
+        var list: [YouTubeArtistRef] = []
+
+        func append(_ artist: YouTubeArtistRef) {
+            let key = artist.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty,
+                  key != "youtube music",
+                  key != "canción",
+                  key != "cancion",
+                  key != "song",
+                  key != "video",
+                  seen.insert(key).inserted else { return }
+            list.append(artist)
+        }
+
+        for a in yt.suggestedArtists { append(a) }
+        for a in yt.followedArtists { append(a) }
+        let hasPersonalHistory = !yt.suggestedArtists.isEmpty || !yt.followedArtists.isEmpty || !yt.recentTracks.isEmpty || !yt.favoriteAlbums.isEmpty
+        let artistSourceTracks = hasPersonalHistory ? yt.recentTracks : (yt.recentTracks + yt.homeShelves.flatMap({ $0.tracks }))
+        for track in artistSourceTracks {
+            append(
+                YouTubeArtistRef(
+                    id: "rec_art_\(track.artist.lowercased())",
+                    name: track.artist,
+                    browseId: yt.cachedArtistBrowseId(for: track),
+                    avatarURL: track.coverURL ?? track.thumbURL
+                )
+            )
+            if list.count >= 16 { break }
+        }
+        return list
+    }
+
+    private var displaySuggestedTracks: [PlayableTrack] {
+        if !yt.suggestedTracks.isEmpty {
+            return yt.suggestedTracks
+        }
+        var seen = Set<String>()
+        var list: [PlayableTrack] = []
+        let source = !yt.recentTracks.isEmpty ? yt.recentTracks : yt.homeShelves.flatMap({ $0.tracks })
+        for track in source {
+            if seen.insert(track.id).inserted {
+                list.append(track)
+            }
+            if list.count >= 12 { break }
+        }
+        return list
+    }
+
+    private var displayRecentAlbums: [YouTubeCollectionItem] {
+        yt.recentAlbums
+    }
+
+    private var displaySuggestedAlbums: [YouTubeCollectionItem] {
+        let recentIDs = Set(yt.recentAlbums.map(\.browseId))
+        return yt.suggestedAlbums.filter { !recentIDs.contains($0.browseId) }
+    }
+
+    private var hasAnyContent: Bool {
+        !displaySuggestedArtists.isEmpty ||
+        !displayRecentAlbums.isEmpty ||
+        !yt.favoriteAlbums.isEmpty ||
+        !displaySuggestedTracks.isEmpty ||
+        !yt.recentTracks.isEmpty ||
+        !yt.homeShelves.isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 26) {
+                    if yt.isLoadingHome && !hasAnyContent {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.large)
+                            Text(userStore.t("Cargando recomendaciones...", "Loading recommendations...", "Carregando recomendações..."))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 90)
+                    } else if let error = yt.homeError, !hasAnyContent {
+                        ContentUnavailableView {
+                            Label(userStore.t("Sin conexión", "No Connection", "Sem conexão"), systemImage: "wifi.exclamationmark")
+                        } description: {
+                            Text(error)
+                        } actions: {
+                            Button(userStore.t("Reintentar", "Retry", "Tentar novamente")) {
+                                Task { await yt.fetchHomeShelves(forceRefresh: true) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 60)
+                    } else {
+                        // 1. Canciones sugeridas (primero siempre en Inicio)
+                        if !displaySuggestedTracks.isEmpty {
+                            suggestedTracksColumnsSection(
+                                title: userStore.t("Canciones sugeridas", "Suggested Songs", "Músicas sugeridas"),
+                                tracks: displaySuggestedTracks
+                            )
+                        }
+
+                        // 2. Escuchado recientemente
+                        if !yt.recentTracks.isEmpty {
+                            compactSection(
+                                title: userStore.t("Escuchado recientemente", "Recently Played", "Ouvido recentemente"),
+                                tracks: yt.recentTracks
+                            )
+                        }
+
+                        // 2. Álbumes recomendados (Hero visual Apple Music)
+                        if !displaySuggestedAlbums.isEmpty {
+                            albumHeroSection(
+                                title: userStore.t("Álbumes recomendados", "Recommended Albums", "Álbuns recomendados"),
+                                items: displaySuggestedAlbums
+                            )
+                        }
+
+                        // 3. Mis álbumes favoritos
+                        if !yt.favoriteAlbums.isEmpty {
+                            albumCompactSection(
+                                title: userStore.t("Mis álbumes favoritos", "Favorite Albums", "Meus álbuns favoritos"),
+                                items: yt.favoriteAlbums,
+                                showFavoriteBadge: true
+                            )
+                        }
+
+                        // 5. Estantes anónimos regionales de YouTube Music solo si el usuario aún no tiene historial propio
+                        let hasPersonalData = !yt.recentTracks.isEmpty || !yt.followedArtists.isEmpty || !yt.favoriteAlbums.isEmpty || !yt.suggestedTracks.isEmpty
+                        if !hasPersonalData {
+                            ForEach(yt.homeShelves.filter { !$0.tracks.isEmpty }) { shelf in
+                                compactSection(title: shelf.title, tracks: shelf.tracks)
+                            }
+                        }
+
+                        // 6. Artistas sugeridos al final de la pantalla de inicio
+                        if !displaySuggestedArtists.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                sectionHeader(userStore.t("Artistas sugeridos", "Suggested Artists", "Artistas sugeridos"), showChevron: false)
+                                artistHorizontalShelf(displaySuggestedArtists)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 30)
+            }
+            .trackDockScroll()
+            .refreshable {
+                await yt.fetchHomeShelves(forceRefresh: true)
+            }
+            .task {
+                await yt.fetchHomeShelves()
+            }
+            .navigationDestination(item: $router.pendingYTArtist) { ref in
+                YouTubeArtistView(
+                    artistName: ref.name,
+                    browseId: ref.browseId,
+                    fallbackAvatarURL: ref.avatarURL
+                )
+            }
+            .navigationDestination(item: $router.pendingYTAlbum) { album in
+                YouTubeCollectionView(
+                    title: album.title,
+                    artist: album.artist,
+                    subtitle: album.subtitle,
+                    browseId: album.browseId,
+                    coverURL: album.coverURL
+                )
+            }
+            .barHeader(userStore.t("Inicio", "Home", "Início"), hidesOnScroll: true)
+            .toolbar {
+                ProfileToolbarItem(
+                    image: userStore.profileImage,
+                    label: userStore.t("Perfil y ajustes", "Profile and settings", "Perfil e ajustes"),
+                    action: onOpenSettings
+                )
+            }
+        }
+        .tint(.primary)
+    }
+
+    private func sectionHeader(_ title: String, showChevron: Bool = true) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .contentShape(Rectangle())
+    }
+
+    private func albumHeroSection(title: String, items: [YouTubeCollectionItem]) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            sectionHeader(title, showChevron: false)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(items) { item in
+                        NavigationLink {
+                            YouTubeCollectionView(
+                                title: item.title,
+                                artist: item.artist ?? "",
+                                subtitle: item.subtitle,
+                                browseId: item.browseId,
+                                coverURL: item.coverURL
+                            )
+                        } label: {
+                            heroAlbumCard(item: item, width: 236)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private func albumCompactSection(title: String, items: [YouTubeCollectionItem], showFavoriteBadge: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader(title, showChevron: false)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 13) {
+                    ForEach(items) { item in
+                        NavigationLink {
+                            YouTubeCollectionView(
+                                title: item.title,
+                                artist: item.artist ?? "",
+                                subtitle: item.subtitle,
+                                browseId: item.browseId,
+                                coverURL: item.coverURL
+                            )
+                        } label: {
+                            VStack(alignment: .leading, spacing: 7) {
+                                ZStack(alignment: .topTrailing) {
+                                    CachedCoverImage(url: item.coverURL, cornerRadius: 14)
+                                        .frame(width: 158, height: 158)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
+                                        )
+                                        .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
+
+                                    if showFavoriteBadge {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(6)
+                                            .background(.ultraThinMaterial, in: Circle())
+                                            .padding(8)
+                                    }
+                                }
+
+                                Text(item.title)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .foregroundStyle(.primary)
+
+                                let sub = [item.artist, item.subtitle]
+                                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                    .filter { !$0.isEmpty }
+                                    .first ?? ""
+                                if !sub.isEmpty {
+                                    Text(sub)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 158, alignment: .leading)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private func heroAlbumCard(item: YouTubeCollectionItem, width: CGFloat) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            CachedCoverImage(url: item.coverURL, cornerRadius: 18)
+                .frame(width: width, height: width)
+
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .black.opacity(0.26), location: 0.45),
+                    .init(color: .black.opacity(0.84), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: width * 0.50)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 15.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                let sub = [item.artist, item.subtitle]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " • ")
+                if !sub.isEmpty {
+                    Text(sub)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.76))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 13)
+        }
+        .frame(width: width, height: width)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.white.opacity(0.09), lineWidth: 0.6)
+        )
+        .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 7)
+    }
+
+    private func suggestedTracksColumnsSection(title: String, tracks: [PlayableTrack]) -> some View {
+        let chunks: [[PlayableTrack]] = stride(from: 0, to: tracks.count, by: 3).map {
+            Array(tracks[$0..<min($0 + 3, tracks.count)])
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            NavigationLink {
+                YouTubeShelfListView(title: title, tracks: tracks)
+            } label: {
+                sectionHeader(title)
+            }
+            .buttonStyle(.plain)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 16) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, group in
+                        VStack(spacing: 0) {
+                            ForEach(Array(group.enumerated()), id: \.element.id) { idx, track in
+                                HStack(spacing: 8) {
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        yt.recordRecentTrack(track)
+                                        player.play(track: track, in: tracks)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 9)
+                                                .frame(width: 52, height: 52)
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                        .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
+                                                )
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(track.title)
+                                                    .font(.system(size: 15, weight: .semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(track.artist)
+                                                    .font(.system(size: 13))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+
+                                            Spacer(minLength: 6)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.97))
+
+                                    if player.currentTrack?.id == track.id {
+                                        AnimatedEQBars(isPlaying: player.isPlaying, tint: .primary.opacity(0.75))
+                                            .frame(height: 13)
+                                    }
+
+                                    Menu {
+                                        trackContextMenu(track: track)
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 28, height: 32)
+                                            .contentShape(Rectangle())
+                                    }
+                                }
+                                .padding(.vertical, 8)
+                                .contextMenu {
+                                    trackContextMenu(track: track)
+                                }
+
+                                if idx < group.count - 1 {
+                                    Divider()
+                                        .padding(.leading, 64)
+                                }
+                            }
+                        }
+                        .frame(width: 298)
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private func compactSection(title: String, tracks: [PlayableTrack]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink {
+                YouTubeShelfListView(title: title, tracks: tracks)
+            } label: {
+                sectionHeader(title)
+            }
+            .buttonStyle(.plain)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 13) {
+                    ForEach(tracks) { track in
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            yt.recordRecentTrack(track)
+                            player.play(track: track, in: tracks)
+                        } label: {
+                            compactCard(track: track, width: 158)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                        .contextMenu {
+                            trackContextMenu(track: track)
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    /// Matches CollectionCardView geometry & visual treatment from Babydoll's original HomeView
+    private func compactCard(track: PlayableTrack, width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 14)
+                .frame(width: width, height: width)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.white.opacity(0.07), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
+
+            Text(track.title)
+                .font(.system(size: 13.5, weight: .semibold))
+                .lineLimit(1)
+                .foregroundStyle(.primary)
+
+            Text(track.artist)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func trackContextMenu(track: PlayableTrack) -> some View {
+        Button {
+            router.pendingYTArtist = YouTubeArtistRef(
+                id: "ctx_art_\(track.artist.lowercased())",
+                name: track.artist,
+                browseId: yt.cachedArtistBrowseId(for: track),
+                avatarURL: track.coverURL
+            )
+        } label: {
+            Label(userStore.t("Ver artista", "View Artist", "Ver artista"), systemImage: "person.circle")
+        }
+        Button {
+            player.playNextInQueue(track)
+        } label: {
+            Label(userStore.t("Reproducir siguiente", "Play Next", "Reproduzir a seguir"), systemImage: "text.insert")
+        }
+        Button {
+            player.appendToQueue(track)
+        } label: {
+            Label(userStore.t("Agregar a la cola", "Add to Queue", "Adicionar à fila"), systemImage: "text.append")
+        }
+        if let shareURL = track.shareableURL {
+            ShareLink(item: shareURL, message: Text("\(track.title) — \(track.artist)")) {
+                Label(userStore.t("Compartir", "Share", "Compartilhar"), systemImage: "square.and.arrow.up")
+            }
+        }
+    }
+}
+
+private struct YouTubeShelfListView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var yt = YouTubeMusicService.shared
+
+    let title: String
+    let tracks: [PlayableTrack]
+
+    @State private var selectedArtist: YouTubeArtistRef?
+
+    private var uniqueTracks: [PlayableTrack] {
+        var seen = Set<String>()
+        return tracks.filter { seen.insert($0.id).inserted }
+    }
+
+    var body: some View {
+        let items = uniqueTracks
+        ScrollView(showsIndicators: false) {
+            LazyVStack(spacing: 0) {
+                ForEach(items) { track in
+                    YouTubeTrackRow(
+                        track: track,
+                        isCurrent: player.currentTrack?.id == track.id,
+                        onOpenArtist: { artist in
+                            selectedArtist = artist
+                        }
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        yt.recordRecentTrack(track)
+                        player.play(track: track, in: items)
+                    }
+                    Divider()
+                        .overlay(Color.white.opacity(0.14))
+                        .blendMode(.plusLighter)
+                        .padding(.leading, 80)
+                        .padding(.trailing, 18)
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .background(Color(white: 0.06).ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .navigationDestination(item: $selectedArtist) { artist in
+            YouTubeArtistView(
+                artistName: artist.name,
+                browseId: artist.browseId,
+                fallbackAvatarURL: artist.avatarURL
+            )
+        }
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+    }
+}
+
+/// Solid background sampled directly from the bottom 25% pixel band of the artist's photo
+/// (or custom Ariana Grande video frame when active), so the hero fades seamlessly into the
+/// exact same color behind Top Canciones, Álbumes, and Sencillos y EPs — matching Apple Music 1-to-1.
+/// Displays an artist's circular avatar, showing `fallbackURL` immediately and seamlessly
+/// upgrading to the high-res Apple Music `profileURL` (1000x1000, cached 48h).
+private enum ArtistAvatarCropper {
+    private static let cache = NSCache<NSURL, UIImage>()
+
+    static func cachedCropped(for url: URL) -> UIImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    /// Removes baked solid-white or transparent padding around Apple Music artist circular PNGs
+    /// (e.g. `mzstatic.com` social preview cards where a circle sits inside a white frame).
+    private static let rectCache = NSCache<NSString, UIImage>()
+
+    static func cachedCroppedRect(for url: URL) -> UIImage? {
+        rectCache.object(forKey: (url.absoluteString + "#rect") as NSString)
+    }
+
+    static func cropIfPadded(_ image: UIImage, cacheKey: URL, inscribedSquare: Bool = false) -> UIImage {
+        if inscribedSquare {
+            let key = (cacheKey.absoluteString + "#rect") as NSString
+            if let existing = rectCache.object(forKey: key) {
+                return existing
+            }
+            let result = detectAndCropPadding(from: image, inscribedSquare: true) ?? image
+            rectCache.setObject(result, forKey: key)
+            return result
+        }
+        if let existing = cache.object(forKey: cacheKey as NSURL) {
+            return existing
+        }
+        let result = detectAndCropPadding(from: image, inscribedSquare: false) ?? image
+        cache.setObject(result, forKey: cacheKey as NSURL)
+        return result
+    }
+
+    private static func detectAndCropPadding(from image: UIImage, inscribedSquare: Bool) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let origW = cg.width
+        let origH = cg.height
+        guard origW >= 64, origH >= 64 else { return nil }
+
+        let sampleSize = 128
+        let bytesPerRow = sampleSize * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * sampleSize)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: sampleSize,
+                  height: sampleSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+
+        func isPadding(_ x: Int, _ y: Int) -> Bool {
+            let idx = (y * sampleSize + x) * 4
+            let r = pixels[idx]
+            let g = pixels[idx + 1]
+            let b = pixels[idx + 2]
+            let a = pixels[idx + 3]
+            if a < 25 { return true }
+            return r >= 235 && g >= 235 && b >= 235
+        }
+
+        // Only crop when all 4 corners are solid white or transparent (padded social card).
+        let corners = [(2, 2), (sampleSize - 3, 2), (2, sampleSize - 3), (sampleSize - 3, sampleSize - 3)]
+        guard corners.allSatisfy({ isPadding($0.0, $0.1) }) else { return nil }
+
+        var minX = sampleSize
+        var minY = sampleSize
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<sampleSize {
+            for x in 0..<sampleSize {
+                if !isPadding(x, y) {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX > minX, maxY > minY else { return nil }
+
+        let contentW = maxX - minX + 1
+        let contentH = maxY - minY + 1
+        // Confirm there is real outer padding (at least 6% on one side) and content isn't tiny noise.
+        let hasPadding = minX >= 7 || minY >= 7 || (sampleSize - 1 - maxX) >= 7 || (sampleSize - 1 - maxY) >= 7
+        guard hasPadding, contentW >= 24, contentH >= 24 else { return nil }
+
+        // For circular avatars: trim 2.5% inward to remove the anti-aliased white halo.
+        // For rectangular headers (ArtistInfoSheet): use the inscribed square (~15% per side)
+        // so zero white corners remain around the circular Apple Music PNG.
+        let factor = inscribedSquare ? 0.15 : 0.025
+        let insetX = Double(contentW) * factor
+        let insetY = Double(contentH) * factor
+        let sx = Double(origW) / Double(sampleSize)
+        let sy = Double(origH) / Double(sampleSize)
+
+        let cropRect = CGRect(
+            x: (Double(minX) + insetX) * sx,
+            y: (Double(minY) + insetY) * sy,
+            width: max(1, (Double(contentW) - insetX * 2) * sx),
+            height: max(1, (Double(contentH) - insetY * 2) * sy)
+        ).integral.intersection(CGRect(x: 0, y: 0, width: origW, height: origH))
+
+        guard let cropped = cg.cropping(to: cropRect) else { return nil }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
+
+struct ArtistAvatarImage: View {
+    let artistName: String
+    let fallbackURL: URL?
+    let cornerRadius: CGFloat
+
+    @State private var resolvedURL: URL?
+    @State private var croppedImage: UIImage?
+    @State private var didFinishAppleLookup = false
+
+    private var activeURL: URL? {
+        if let apple = resolvedURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: artistName)?.profileURL {
+            return apple
+        }
+        return didFinishAppleLookup ? fallbackURL : nil
+    }
+
+    var body: some View {
+        Group {
+            if let display = croppedImage ?? activeURL.flatMap({ ArtistAvatarCropper.cachedCropped(for: $0) }) {
+                Image(uiImage: display)
+                    .resizable()
+                    .scaledToFill()
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                CachedCoverImage(
+                    url: activeURL,
+                    cornerRadius: cornerRadius,
+                    placeholderIcon: "person.fill"
+                )
+            }
+        }
+        .task(id: "\(artistName.lowercased())|\(fallbackURL?.absoluteString ?? "")") {
+            guard !artistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                didFinishAppleLookup = true
+                return
+            }
+            if let cached = AnimatedArtworkService.cachedArtistAssetsSync(for: artistName)?.profileURL {
+                resolvedURL = cached
+                didFinishAppleLookup = true
+            }
+            if let assets = await AnimatedArtworkService.shared.resolveArtistAssets(artist: artistName),
+               let profile = assets.profileURL {
+                resolvedURL = profile
+            }
+            didFinishAppleLookup = true
+        }
+        .task(id: activeURL?.absoluteString ?? "") {
+            guard let url = activeURL else {
+                croppedImage = nil
+                return
+            }
+            if let hit = ArtistAvatarCropper.cachedCropped(for: url) {
+                croppedImage = hit
+                return
+            }
+            if let img = await ImageCache.shared.loadFirstAvailable(urls: [url]) {
+                let processed = await Task.detached(priority: .utility) {
+                    ArtistAvatarCropper.cropIfPadded(img, cacheKey: url)
+                }.value
+                croppedImage = processed
+            }
+        }
+    }
+}
+
+private struct ArtistSolidBottomBackground: View {
+    let imageURL: URL?
+    var videoURL: URL? = nil
+
+    @State private var bgColor: Color = Color(white: 0.08)
+
+    var body: some View {
+        bgColor
+            .ignoresSafeArea()
+            .task(id: "\(videoURL?.absoluteString ?? "")|\(imageURL?.absoluteString ?? "")") {
+                if let videoURL {
+                    let frame: UIImage?
+                    if let cached = await Self.extractVideoFrame(from: videoURL) {
+                        frame = cached
+                    } else {
+                        frame = nil
+                    }
+                    if let frame, let sampled = ArtistInfoSheet.sampleBottomColor(from: frame) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            bgColor = sampled
+                        }
+                        return
+                    }
+                }
+                guard let imageURL else { return }
+                let img: UIImage?
+                if let cached = ImageCache.shared.image(for: imageURL) {
+                    img = cached
+                } else {
+                    img = await ImageCache.shared.load(url: imageURL)
+                }
+                if let img, let sampled = ArtistInfoSheet.sampleBottomColor(from: img) {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        bgColor = sampled
+                    }
+                }
+            }
+    }
+
+    fileprivate static func extractVideoFrame(from url: URL) async -> UIImage? {
+        return await Task.detached(priority: .utility) {
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 160, height: 160)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 1.0, preferredTimescale: 600)
+            for t in [CMTime(seconds: 0.8, preferredTimescale: 600), CMTime(seconds: 0.2, preferredTimescale: 600), .zero] {
+                if let cg = try? generator.copyCGImage(at: t, actualTime: nil) {
+                    return UIImage(cgImage: cg)
+                }
+            }
+            return nil
+        }.value
+    }
+}
+
+/// Inline scrolling Apple Music artist hero — exact same proven mechanism as DetailView.swift:
+/// lives INSIDE the ScrollView so UIKit natively scrolls it up off-screen at 120fps (no stuck
+/// PreferenceKey image behind Top Canciones / Álbumes!) and dissolves seamlessly into DynamicAmbientBackground.
+private struct ArtistHeroScrollUpKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+struct InlineArtistHeroArtwork: View {
+    let imageURL: URL?
+    var animatedVideoURL: URL? = nil
+    var height: CGFloat = 500
+
+    var body: some View {
+        GeometryReader { geo in
+            let minY = geo.frame(in: .global).minY
+            let pullDown = max(0, minY)
+            let scrollUp = max(0, -minY)
+            let stretchHeight = height + pullDown
+            // True Apple Music separated-layer depth:
+            // - On pull-down: hero stretches elastically from the top edge while title & buttons drop naturally.
+            // - On scroll-up: hero moves slower than the foreground (~0.42x speed) and softly fades into the solid background.
+            let parallaxOffsetY = pullDown > 0 ? -pullDown : (scrollUp * 0.42)
+            // Apple Music-style scroll behavior:
+            // - Keep the actual hero image/video visible under the top bar while smoothly blurring it
+            //   instead of fading into a solid gray/tinted block.
+            // - Soft fade only starts once scrolled deep past the hero so there is no harsh cut line.
+            let blurStart: CGFloat = 45
+            let blurRange: CGFloat = 170
+            let blurT = min(1.0, max(0.0, (scrollUp - blurStart) / blurRange))
+            let smoothBlurT = blurT * blurT * (3.0 - 2.0 * blurT)
+            let scrollBlurRadius: CGFloat = smoothBlurT * 24.0
+
+            let fadeStart: CGFloat = 220
+            let fadeRange: CGFloat = 190
+            let rawT = min(1.0, max(0.0, (scrollUp - fadeStart) / fadeRange))
+            let fadeOpacity = 1.0 - (rawT * rawT * (3.0 - 2.0 * rawT))
+
+            let reflectionH: CGFloat = 240
+
+            ZStack(alignment: .top) {
+                // When a custom artist video is active, hide the old profile photo completely so it never flashes through
+                if animatedVideoURL == nil {
+                    if let imageURL {
+                        // Exact same upside-down mirrored reflection + variableBlur + smoothMask as video artists
+                        DirectMirroredStaticArtwork(url: imageURL, reflectionHeight: reflectionH)
+                            .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
+                            .blur(radius: scrollBlurRadius)
+                            .opacity(fadeOpacity)
+                            .transition(.opacity)
+                    } else {
+                        Color.black.opacity(0.25)
+                            .frame(width: geo.size.width, height: stretchHeight)
+                            .opacity(fadeOpacity)
+                    }
+                } else if let animatedVideoURL {
+                    let videoTotalH = stretchHeight + CGFloat(SplitHeroTuning.shared.reflectionHeight)
+                    let videoMaskStart = (stretchHeight * 0.96) / max(1, videoTotalH)
+                    // Apply fadeOpacity ONLY to the video layer underneath so the CABackdropLayer
+                    // inside UniformBlurView never sits inside an ancestor with alpha < 1.0
+                    // (which dropped the blur midway through the scroll right as fade began).
+                    DirectAnimatedArtworkVideo(url: animatedVideoURL, reflectionHeight: reflectionH)
+                        .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
+                        .opacity(fadeOpacity)
+
+                    UniformBlurView(maxBlurRadius: 24.0, progress: smoothBlurT)
+                        .frame(width: geo.size.width, height: videoTotalH, alignment: .top)
+                        .mask(
+                            Gradient.smoothMask(
+                                opaqueUntil: videoMaskStart,
+                                clearAt: 1.0,
+                                curve: .easeInOut,
+                                steps: 48
+                            )
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
+            .offset(y: parallaxOffsetY)
+            .preference(key: ArtistHeroScrollUpKey.self, value: scrollUp)
+        }
+        .frame(height: height)
+        .animation(.easeInOut(duration: 0.25), value: imageURL)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Apple Music-Style Artist Page (YouTube Music)
+
+struct YouTubeArtistView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var yt = YouTubeMusicService.shared
+    @ObservedObject private var cal = NowPlayingCalibrator.shared
+
+    let artistName: String
+    var browseId: String? = nil
+    var fallbackAvatarURL: URL? = nil
+    var isSheet: Bool = false
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var page: YouTubeArtistPage?
+    @State private var isLoading: Bool
+    @State private var loadError: String?
+
+    init(
+        artistName: String,
+        browseId: String? = nil,
+        fallbackAvatarURL: URL? = nil,
+        isSheet: Bool = false
+    ) {
+        self.artistName = artistName
+        self.browseId = browseId
+        self.fallbackAvatarURL = fallbackAvatarURL
+        self.isSheet = isSheet
+        let cached = YouTubeMusicService.shared.cachedArtistPage(name: artistName, browseId: browseId)
+        _page = State(initialValue: cached)
+        _isLoading = State(initialValue: cached == nil)
+    }
+    @State private var showBioSheet = false
+    @State private var artistLogoURL: URL? = nil
+    @State private var appleBannerURL: URL? = nil
+    @ObservedObject private var heroVideoStore = ArtistHeroVideoStore.shared
+    @State private var animatedHeroURL: URL? = nil
+    @State private var showHeroUploadSheet = false
+    @State private var showHeroPhotoUploadSheet = false
+    @State private var showLogoUploadSheet = false
+    @State private var isTopEdgeActive: Bool = false
+    @State private var logoAccentColor: Color? = nil
+
+    private var resolvedName: String {
+        page?.name ?? artistName
+    }
+
+    private var isFollowing: Bool {
+        yt.isFollowingArtist(name: resolvedName, browseId: page?.browseId ?? browseId)
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            let activeHeroVideoURL: URL? = heroVideoStore.customHeroURL(for: resolvedName) ?? (userStore.animatedArtworkMode != .off ? animatedHeroURL : nil)
+
+            ArtistSolidBottomBackground(
+                imageURL: heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? fallbackAvatarURL,
+                videoURL: activeHeroVideoURL
+            )
+            .ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 24) {
+                    ZStack(alignment: .bottom) {
+                        InlineArtistHeroArtwork(
+                            imageURL: heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? fallbackAvatarURL,
+                            animatedVideoURL: activeHeroVideoURL,
+                            height: 500
+                        )
+
+                        heroTitleAndButtons
+                            .padding(.bottom, 12)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, isSheet ? 0 : -110)
+                    .padding(.bottom, -6)
+                    .ignoresSafeArea(edges: .top)
+
+                if let latest = page?.latestRelease {
+                    latestReleaseCard(latest)
+                        .padding(.horizontal, 18)
+                }
+
+                if isLoading && page == nil {
+                    HStack {
+                        Spacer()
+                        ProgressView()
+                            .controlSize(.large)
+                            .padding(.vertical, 48)
+                        Spacer()
+                    }
+                } else if let error = loadError, page == nil {
+                    ContentUnavailableView {
+                        Label(artistName, systemImage: "person.crop.circle")
+                    } description: {
+                        Text(error)
+                    } actions: {
+                        Button("Reintentar") {
+                            Task { await loadArtist() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                    }
+                    .padding(.top, 20)
+                } else if let page {
+                    if !page.topSongs.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            NavigationLink {
+                                YouTubeArtistAllTracksView(
+                                    title: userStore.t("Top Canciones", "Top Songs", "Principais músicas"),
+                                    tracks: page.topSongs
+                                )
+                            } label: {
+                                artistSectionHeader(userStore.t("Top Canciones", "Top Songs", "Principais músicas"))
+                            }
+                            .buttonStyle(.plain)
+
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(page.topSongs.prefix(10))) { track in
+                                    YouTubeTrackRow(
+                                        track: track,
+                                        isCurrent: player.currentTrack?.id == track.id
+                                    ) {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        yt.recordRecentTrack(track)
+                                        player.play(track: track, in: page.topSongs)
+                                    }
+                                    Rectangle()
+                                        .fill(Color.white.opacity(0.14))
+                                        .frame(height: 0.75)
+                                        .padding(.leading, 92)
+                                        .padding(.trailing, 18)
+                                }
+                            }
+                        }
+                    }
+
+                    if !page.albums.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            NavigationLink {
+                                YouTubeArtistCollectionGridView(
+                                    title: userStore.t("Álbumes", "Albums", "Álbuns"),
+                                    artistName: page.name,
+                                    items: page.albums
+                                )
+                            } label: {
+                                artistSectionHeader(userStore.t("Álbumes", "Albums", "Álbuns"))
+                            }
+                            .buttonStyle(.plain)
+
+                            collectionShelf(page.albums, artistName: page.name)
+                        }
+                    }
+
+                    if !page.singlesAndEPs.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            NavigationLink {
+                                YouTubeArtistCollectionGridView(
+                                    title: userStore.t("Sencillos y EPs", "Singles & EPs", "Singles e EPs"),
+                                    artistName: page.name,
+                                    items: page.singlesAndEPs
+                                )
+                            } label: {
+                                artistSectionHeader(userStore.t("Sencillos y EPs", "Singles & EPs", "Singles e EPs"))
+                            }
+                            .buttonStyle(.plain)
+
+                            collectionShelf(page.singlesAndEPs, artistName: page.name)
+                        }
+                    }
+
+                    if !page.videos.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"), showChevron: false)
+                            videosShelf(page.videos)
+                        }
+                    }
+
+                    if !page.similarArtists.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            NavigationLink {
+                                YouTubeArtistSimilarGridView(
+                                    title: userStore.t("Artistas similares", "Similar Artists", "Artistas similares"),
+                                    artists: page.similarArtists
+                                )
+                            } label: {
+                                artistSectionHeader(userStore.t("Artistas similares", "Similar Artists", "Artistas similares"))
+                            }
+                            .buttonStyle(.plain)
+
+                            artistHorizontalShelf(page.similarArtists, useVibrancy: true)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 40)
+        }
+        .artistTopScrollEdge(active: isTopEdgeActive)
+        }
+
+        .onPreferenceChange(ArtistHeroScrollUpKey.self) { scrollUp in
+            // Native iOS 26/27 .soft top scroll edge: hidden at rest, smoothly revealed on scroll.
+            let shouldActivate = scrollUp > 12.0
+            if shouldActivate != isTopEdgeActive {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    isTopEdgeActive = shouldActivate
+                }
+            }
+        }
+        .artistTopScrollEdge(active: isTopEdgeActive)
+        .environment(\.colorScheme, .dark)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .trackDockScroll()
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if let bid = page?.browseId ?? browseId, bid.hasPrefix("UC"),
+                   let url = URL(string: "https://music.youtube.com/channel/\(bid)") {
+                    ShareLink(item: url, message: Text(resolvedName)) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .offset(y: -1)
+                    }
+                    .accessibilityLabel(userStore.t("Compartir", "Share", "Compartilhar"))
+                } else {
+                    ShareLink(item: resolvedName) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .offset(y: -1)
+                    }
+                    .accessibilityLabel(userStore.t("Compartir", "Share", "Compartilhar"))
+                }
+
+                Menu {
+                    Button {
+                        showBioSheet = true
+                    } label: {
+                        Label(userStore.t("Información del artista", "Artist Info", "Informações do artista"), systemImage: "info.circle")
+                    }
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        let ref = YouTubeArtistRef(
+                            id: page?.browseId ?? browseId ?? resolvedName.lowercased(),
+                            name: resolvedName,
+                            browseId: page?.browseId ?? browseId,
+                            avatarURL: page?.bannerURL ?? fallbackAvatarURL
+                        )
+                        yt.toggleFollowArtist(ref)
+                    } label: {
+                        Label(
+                            isFollowing
+                                ? userStore.t("Dejar de seguir", "Unfollow", "Deixar de seguir")
+                                : userStore.t("Seguir artista", "Follow Artist", "Seguir artista"),
+                            systemImage: isFollowing ? "star.fill" : "star"
+                        )
+                    }
+                    Button {
+                        showHeroUploadSheet = true
+                    } label: {
+                        Label("Subir video de fondo", systemImage: "video.badge.plus")
+                    }
+                    Button {
+                        showHeroPhotoUploadSheet = true
+                    } label: {
+                        Label("Subir foto de fondo", systemImage: "photo.badge.plus")
+                    }
+                    Button {
+                        showLogoUploadSheet = true
+                    } label: {
+                        Label("Subir logo del artista", systemImage: "textformat.alt")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .tint(.white)
+                .accessibilityLabel(userStore.t("Opciones del artista", "Artist Options", "Opções do artista"))
+            }
+            if isSheet {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showBioSheet) {
+            ArtistInfoSheet(
+                artistName: resolvedName,
+                imageURL: heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.profileURL ?? fallbackAvatarURL,
+                subtitle: page?.subscriberText,
+                biography: page?.description ?? userStore.t(
+                    "Información del artista obtenida desde YouTube Music.",
+                    "Artist information from YouTube Music.",
+                    "Informações do artista do YouTube Music."
+                ),
+                aboutTitle: userStore.t("Acerca de", "About", "Sobre")
+            )
+        }
+        .sheet(isPresented: $showHeroUploadSheet) {
+            ArianaHeroUploadSheet(artistName: resolvedName) { newURL in
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    if newURL != nil {
+                        heroVideoStore.clearCustomHeroImage(for: resolvedName)
+                    }
+                    animatedHeroURL = newURL
+                }
+            }
+        }
+        .sheet(isPresented: $showHeroPhotoUploadSheet) {
+            ArtistHeroPhotoUploadSheet(artistName: resolvedName) { newPhotoURL in
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    if let newPhotoURL {
+                        animatedHeroURL = nil
+                        appleBannerURL = newPhotoURL
+                    } else {
+                        appleBannerURL = AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showLogoUploadSheet) {
+            ArtistLogoUploadSheet(artistName: resolvedName)
+        }
+        .task(id: "\(resolvedName)|\(artistLogoURL?.absoluteString ?? "")|\(heroVideoStore.customLogoImage(for: resolvedName) != nil)") {
+            if let localLogo = heroVideoStore.customLogoImage(for: resolvedName) {
+                let extracted = ArtistInfoSheet.extractCleanAccentColor(from: localLogo)
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    logoAccentColor = extracted
+                }
+            } else if let logoURL = artistLogoURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.logoURL {
+                if let img = await ImageCache.shared.loadFirstAvailable(urls: [logoURL]) {
+                    let extracted = ArtistInfoSheet.extractCleanAccentColor(from: img)
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        logoAccentColor = extracted
+                    }
+                } else {
+                    logoAccentColor = nil
+                }
+            } else {
+                logoAccentColor = nil
+            }
+        }
+        .task {
+            await loadArtist()
+        }
+    }
+
+    private var heroTitleAndButtons: some View {
+        VStack(spacing: 16) {
+            // Artist custom wordmark/logo image when available, otherwise clean Apple Music SF Pro Bold
+            if let localLogo = heroVideoStore.customLogoImage(for: resolvedName) {
+                let logoScale = heroVideoStore.logoScale(for: resolvedName)
+                Image(uiImage: localLogo)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(
+                        maxWidth: min(360, 280 * logoScale),
+                        maxHeight: min(170, 84 * logoScale)
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 10, y: 3)
+                    .padding(.horizontal, 16)
+            } else if let logoURL = artistLogoURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.logoURL {
+                AsyncImage(url: logoURL) { phase in
+                    if let image = phase.image {
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 290, maxHeight: 88)
+                            .shadow(color: .black.opacity(0.32), radius: 10, y: 3)
+                    } else {
+                        artistDisplayTitle
+                    }
+                }
+                .padding(.horizontal, 24)
+            } else {
+                artistDisplayTitle
+            }
+
+            let actionAccent = logoAccentColor ?? .white
+
+            HStack(spacing: 18) {
+                VibrantIconCircleButton(
+                    systemName: "info",
+                    size: 48,
+                    iconSize: 17,
+                    tint: actionAccent,
+                    accessibilityLabel: userStore.t("Información del artista", "Artist Info", "Informações do artista")
+                ) {
+                    showBioSheet = true
+                }
+
+                VibrantPlayCircleButton(
+                    size: 68,
+                    iconSize: 30,
+                    fillColor: actionAccent,
+                    accessibilityLabel: userStore.t("Reproducir", "Play", "Reproduzir")
+                ) {
+                    guard let songs = page?.topSongs, let first = songs.first else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    yt.recordRecentTrack(first)
+                    player.play(track: first, in: songs)
+                }
+                .disabled(page?.topSongs.isEmpty ?? true)
+                .opacity((page?.topSongs.isEmpty ?? true) ? 0.5 : 1.0)
+
+                VibrantIconCircleButton(
+                    systemName: isFollowing ? "star.fill" : "star",
+                    size: 48,
+                    iconSize: 17,
+                    tint: actionAccent,
+                    accessibilityLabel: isFollowing
+                        ? userStore.t("Dejar de seguir artista", "Unfollow Artist", "Deixar de seguir")
+                        : userStore.t("Seguir artista", "Follow Artist", "Seguir artista")
+                ) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let ref = YouTubeArtistRef(
+                        id: page?.browseId ?? browseId ?? resolvedName.lowercased(),
+                        name: resolvedName,
+                        browseId: page?.browseId ?? browseId,
+                        avatarURL: page?.bannerURL ?? fallbackAvatarURL
+                    )
+                    yt.toggleFollowArtist(ref)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var artistDisplayTitle: some View {
+        Text(resolvedName)
+            .font(.system(size: 36, weight: .bold))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .padding(.horizontal, 24)
+            .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 2)
+    }
+
+    private func latestReleaseCard(_ release: YouTubeCollectionItem) -> some View {
+        NavigationLink {
+            YouTubeCollectionView(
+                title: release.title,
+                artist: resolvedName,
+                subtitle: release.subtitle,
+                browseId: release.browseId,
+                coverURL: release.coverURL
+            )
+        } label: {
+            HStack(spacing: 16) {
+                CachedCoverImage(url: release.coverURL, cornerRadius: 12)
+                    .frame(width: 86, height: 86)
+                    .clipped()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(userStore.t("Último lanzamiento", "Latest Release", "Último lançamento").uppercased())
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .blendMode(.plusLighter)
+                    Text(release.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .blendMode(.plusLighter)
+                        .lineLimit(1)
+                    if !release.subtitle.isEmpty {
+                        Text(release.subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.58))
+                            .blendMode(.plusLighter)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .blendMode(.plusLighter)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 0.6))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func artistSectionHeader(_ title: String, showChevron: Bool = true) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 21, weight: .bold))
+                .foregroundStyle(.white.opacity(0.94))
+                .blendMode(.plusLighter)
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.52))
+                    .blendMode(.plusLighter)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .contentShape(Rectangle())
+    }
+
+    private func collectionShelf(_ items: [YouTubeCollectionItem], artistName: String) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(items) { item in
+                    NavigationLink {
+                        YouTubeCollectionView(
+                            title: item.title,
+                            artist: artistName,
+                            subtitle: item.subtitle,
+                            browseId: item.browseId,
+                            coverURL: item.coverURL
+                        )
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CachedCoverImage(url: item.coverURL, cornerRadius: 12)
+                                .frame(width: 156, height: 156)
+                                .clipped()
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(item.title)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .blendMode(.plusLighter)
+                                    .lineLimit(1)
+                                if !item.subtitle.isEmpty {
+                                    Text(item.subtitle)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.white.opacity(0.58))
+                                        .blendMode(.plusLighter)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .frame(width: 156, alignment: .leading)
+                    }
+                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func videosShelf(_ videos: [PlayableTrack]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(videos) { video in
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        yt.recordRecentTrack(video)
+                        player.play(track: video, in: videos)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 7) {
+                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 12)
+                                .frame(width: 210, height: 118)
+                                .clipped()
+                            Text(video.title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .blendMode(.plusLighter)
+                                .lineLimit(1)
+                            Text(video.artist)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.58))
+                                .blendMode(.plusLighter)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 210, alignment: .leading)
+                    }
+                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func loadArtist() async {
+        if let cachedPage = yt.cachedArtistPage(name: artistName, browseId: browseId) {
+            page = cachedPage
+            isLoading = false
+        } else {
+            isLoading = true
+        }
+        loadError = nil
+        defer { isLoading = false }
+        if let cached = AnimatedArtworkService.cachedArtistAssetsSync(for: artistName) {
+            if artistLogoURL == nil { artistLogoURL = cached.logoURL }
+            if appleBannerURL == nil { appleBannerURL = cached.bannerURL }
+            if animatedHeroURL == nil, userStore.animatedArtworkMode != .off, let v = cached.videoURL {
+                animatedHeroURL = v
+            }
+        }
+        Task {
+            if let assets = await AnimatedArtworkService.shared.resolveArtistAssets(artist: artistName) {
+                await MainActor.run {
+                    if let logo = assets.logoURL { artistLogoURL = logo }
+                    if let banner = assets.bannerURL { appleBannerURL = banner }
+                    if heroVideoStore.customHeroURL(for: resolvedName) == nil,
+                       userStore.animatedArtworkMode != .off,
+                       let motionVideo = assets.videoURL {
+                        animatedHeroURL = motionVideo
+                    }
+                }
+            }
+        }
+        do {
+            let loaded = try await yt.fetchArtist(name: artistName, browseId: browseId)
+            page = loaded
+            // Keep ONLY manual custom video or the artist's real Apple Music header video.
+            // Never overwrite or fall back to animated album covers on the artist profile.
+            if let custom = heroVideoStore.customHeroURL(for: loaded.name) {
+                animatedHeroURL = custom
+            }
+        } catch {
+            if page == nil {
+                loadError = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - YouTube Album / Single / EP Tracklist View (matches DetailView aesthetic)
+
+struct YouTubeCollectionView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var yt = YouTubeMusicService.shared
+    @ObservedObject private var cal = NowPlayingCalibrator.shared
+
+    let title: String
+    let artist: String
+    let subtitle: String
+    let browseId: String
+    let coverURL: URL?
+
+    @State private var tracks: [PlayableTrack] = []
+    @State private var isLoading = true
+    @State private var loadError: String?
+    @State private var trackForPlaylist: PlayableTrack?
+    @ObservedObject private var heroTuning = SplitHeroTuning.shared
+    @State private var animatedAlbumURL: URL?
+    @State private var isTopEdgeActive = false
+    @State private var showHeroCalibrator = false
+    @State private var sampledAlbumColor: Color = .clear
+    @State private var albumDescription: String? = nil
+    @State private var albumGenre: String? = nil
+    @State private var albumReleaseYear: String? = nil
+    @State private var showAlbumDescriptionSheet = false
+
+    private var resolvedAlbumYear: String? {
+        if let y = albumReleaseYear, !y.isEmpty { return y }
+        if let range = subtitle.range(of: #"(?:19|20)\d{2}"#, options: .regularExpression) {
+            return String(subtitle[range])
+        }
+        return nil
+    }
+
+    /// Detects singles / multi-version bundles (e.g. YouTube Music "petal · Single · 2026"
+    /// containing live/a cappella/instrumental variants) so they never steal the studio album's
+    /// animated artwork, matching Babydoll's handling of "petal, bundle".
+    private var isSingleOrBundle: Bool {
+        let sub = subtitle.lowercased()
+        let tit = title.lowercased()
+        if sub.contains("single") || sub.contains("sencillo") { return true }
+        let titleHints = ["bundle", "live", "a cappella", "acapella", "instrumental", "demo", "remix", "sped up", "slowed"]
+        if titleHints.contains(where: { tit.contains($0) }) { return true }
+        if !tracks.isEmpty && tracks.count <= 6 {
+            let trackHints = ["a cappella", "acapella", "instrumental", "live version", "(live", "(demo", "remix", "sped up", "slowed"]
+            let variantCount = tracks.filter { t in
+                let lt = t.title.lowercased()
+                return trackHints.contains(where: { lt.contains($0) })
+            }.count
+            if variantCount >= 1 { return true }
+        }
+        return false
+    }
+
+    private var activeAnimatedAlbumURL: URL? {
+        guard userStore.animatedArtworkMode != .off, !isSingleOrBundle else { return nil }
+        if let animatedAlbumURL { return animatedAlbumURL }
+        return AnimatedArtworkService.cachedTallURLSync(
+            artist: artist,
+            album: title,
+            coverHint: coverURL?.absoluteString
+        )
+    }
+
+    var body: some View {
+        let heroVideoURL = activeAnimatedAlbumURL
+        let hasAnimatedHero = heroVideoURL != nil || userStore.animatedArtworkMode == .forceExpanded
+
+        ZStack(alignment: .top) {
+            DynamicAmbientBackground(
+                url: coverURL,
+                isAnimating: true,
+                tuning: cal.albumAnimated
+            )
+            .overlay(
+                Color.black.opacity(hasAnimatedHero ? heroTuning.ambientDim : 0.0)
+                    .allowsHitTesting(false)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 20) {
+                    if hasAnimatedHero {
+                        ZStack(alignment: .bottom) {
+                            InlineArtistHeroArtwork(
+                                imageURL: coverURL,
+                                animatedVideoURL: heroVideoURL,
+                                height: CGFloat(heroTuning.heroHeight)
+                            )
+                            .overlay(alignment: .top) {
+                                // Smooth rise using the EXACT sampled album background color (never black!)
+                                if heroTuning.scrimOpacity > 0.005 {
+                                    let scrimH = CGFloat(heroTuning.heroHeight + heroTuning.reflectionHeight)
+                                    let startLoc = max(0.0, min(0.88, heroTuning.scrimStartRatio))
+                                    let solidLoc = min(0.96, startLoc + 0.24)
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: .clear, location: startLoc),
+                                            .init(color: sampledAlbumColor.opacity(heroTuning.scrimOpacity), location: solidLoc),
+                                            .init(color: .clear, location: 1.0)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    .frame(height: scrimH)
+                                    .allowsHitTesting(false)
+                                }
+                            }
+                            VStack(spacing: 4) {
+                                Text(title)
+                                    .font(.system(size: 26, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.84))
+                                    .shadow(color: .black.opacity(heroTuning.textShadowOpacity), radius: CGFloat(heroTuning.textShadowRadius), x: 0, y: 2)
+                                    .blendMode(.plusLighter)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 20)
+
+                                if !artist.isEmpty {
+                                    NavigationLink {
+                                        YouTubeArtistView(
+                                            artistName: artist,
+                                            browseId: nil,
+                                            fallbackAvatarURL: coverURL
+                                        )
+                                    } label: {
+                                        Text(artist)
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.84))
+                                            .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.85), radius: CGFloat(heroTuning.textShadowRadius * 0.75), x: 0, y: 1)
+                                            .blendMode(.plusLighter)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
+                                if albumGenre != nil || resolvedAlbumYear != nil {
+                                    AlbumMetadataLineView(
+                                        genre: albumGenre,
+                                        year: resolvedAlbumYear,
+                                        qualityLabel: "AAC",
+                                        qualityIcon: "waveform"
+                                    )
+                                    .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.75), radius: CGFloat(heroTuning.textShadowRadius * 0.6), x: 0, y: 1)
+                                    .padding(.top, 2)
+                                } else if !subtitle.isEmpty {
+                                    AlbumMetadataLineView(
+                                        genre: subtitle,
+                                        year: nil,
+                                        qualityLabel: "AAC",
+                                        qualityIcon: "waveform"
+                                    )
+                                    .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.75), radius: CGFloat(heroTuning.textShadowRadius * 0.6), x: 0, y: 1)
+                                    .padding(.top, 2)
+                                }
+                            }
+                            .padding(.bottom, 8)
+                            .offset(y: CGFloat(heroTuning.textOffsetY) - 28)
+                        }
+                    }
+
+                VStack(spacing: 14) {
+                    if !hasAnimatedHero {
+                    CachedCoverImage(url: coverURL, cornerRadius: 18)
+                        .frame(width: 248, height: 248)
+                        .shadow(color: .black.opacity(0.36), radius: 24, x: 0, y: 12)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
+                        )
+
+                    VStack(spacing: 4) {
+                        Text(title)
+                            .font(.system(size: 23, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .shadow(color: .black.opacity(0.26), radius: 10, x: 0, y: 2)
+                            .blendMode(.plusLighter)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 20)
+
+                        if !artist.isEmpty {
+                            NavigationLink {
+                                YouTubeArtistView(
+                                    artistName: artist,
+                                    browseId: nil,
+                                    fallbackAvatarURL: coverURL
+                                )
+                            } label: {
+                                Text(artist)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.84))
+                                    .shadow(color: .black.opacity(0.20), radius: 8, x: 0, y: 1)
+                                    .blendMode(.plusLighter)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if albumGenre != nil || resolvedAlbumYear != nil {
+                            AlbumMetadataLineView(
+                                genre: albumGenre,
+                                year: resolvedAlbumYear,
+                                qualityLabel: "AAC",
+                                qualityIcon: "waveform"
+                            )
+                            .padding(.top, 2)
+                        } else if !subtitle.isEmpty {
+                            AlbumMetadataLineView(
+                                genre: subtitle,
+                                year: nil,
+                                qualityLabel: "AAC",
+                                qualityIcon: "waveform"
+                            )
+                            .padding(.top, 2)
+                        }
+                    }
+                    }
+
+                    if !tracks.isEmpty {
+                        let albumItem = YouTubeCollectionItem(
+                            id: browseId,
+                            title: title,
+                            subtitle: subtitle,
+                            browseId: browseId,
+                            coverURL: coverURL,
+                            artist: artist.isEmpty ? nil : artist
+                        )
+                        let isFavAlbum = yt.isFavoriteAlbum(browseId: browseId)
+
+                        HStack(spacing: 14) {
+                            VibrantIconCircleButton(
+                                systemName: "shuffle",
+                                iconSize: 17,
+                                accessibilityLabel: userStore.t("Aleatorio", "Shuffle", "Aleatório")
+                            ) {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                yt.recordRecentAlbum(albumItem)
+                                player.playShuffled(list: tracks, applyShuffleFilter: false)
+                            }
+
+                            VibrantPlayPillButton(
+                                title: userStore.t("Reproducir", "Play", "Reproduzir")
+                            ) {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                yt.recordRecentAlbum(albumItem)
+                                if let first = tracks.first {
+                                    yt.recordRecentTrack(first)
+                                    player.play(track: first, in: tracks)
+                                }
+                            }
+
+                            VibrantIconCircleButton(
+                                systemName: isFavAlbum ? "star.fill" : "star",
+                                iconSize: 17,
+                                tint: .white,
+                                accessibilityLabel: isFavAlbum
+                                    ? userStore.t("Quitar de álbumes favoritos", "Remove Favorite Album", "Remover álbum favorito")
+                                    : userStore.t("Agregar a álbumes favoritos", "Favorite Album", "Favoritar álbum")
+                            ) {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                yt.toggleFavoriteAlbum(albumItem)
+                            }
+                        }
+                        .padding(.top, 4)
+                        .offset(y: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) : 0)
+                    }
+                }
+                .padding(.top, hasAnimatedHero ? -28 : 18)
+
+                if let desc = albumDescription, !desc.isEmpty {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showAlbumDescriptionSheet = true
+                    } label: {
+                        VStack(spacing: 12) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Text(desc)
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.white.opacity(0.62))
+                                    .blendMode(.plusLighter)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .mask(
+                                        VStack(spacing: 0) {
+                                            Color.black
+                                            LinearGradient(
+                                                stops: [
+                                                    .init(color: .black, location: 0.0),
+                                                    .init(color: .black, location: 0.78),
+                                                    .init(color: .clear, location: 0.88),
+                                                    .init(color: .clear, location: 1.0)
+                                                ],
+                                                startPoint: .leading,
+                                                endPoint: .trailing
+                                            )
+                                        }
+                                    )
+
+                                Text(userStore.t("MÁS", "MORE", "MAIS"))
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.leading, 6)
+                            }
+
+                            Divider()
+                                .overlay(Color.white.opacity(0.14))
+                                .blendMode(.plusLighter)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, hasAnimatedHero ? 2 : 10)
+                        .padding(.bottom, -12)
+                        .offset(y: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) + 8 : 0)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.large)
+                        .padding(.vertical, 40)
+                } else if let error = loadError {
+                    ContentUnavailableView(
+                        userStore.t("No disponible", "Unavailable", "Indisponível"),
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(error)
+                    )
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                            TrackRowView(
+                                track: track,
+                                indexNumber: idx + 1,
+                                showArtwork: false,
+                                useVibrancy: true,
+                                onAddToPlaylist: { trackForPlaylist = track },
+                                onTap: {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    yt.recordRecentTrack(track)
+                                    player.play(track: track, in: tracks)
+                                }
+                            )
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 4)
+                            if idx < tracks.count - 1 {
+                                Divider()
+                                    .overlay(Color.white.opacity(0.14))
+                                    .blendMode(.plusLighter)
+                                    .padding(.leading, 56)
+                                    .padding(.trailing, 18)
+                            }
+                        }
+                    }
+                    .padding(.top, hasAnimatedHero ? -10 : 4)
+                }
+            }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 40)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(edges: hasAnimatedHero ? .top : [])
+            .onPreferenceChange(ArtistHeroScrollUpKey.self) { scrollUp in
+                let shouldShow = scrollUp > 12.0
+                if shouldShow != isTopEdgeActive {
+                    isTopEdgeActive = shouldShow
+                }
+            }
+            .artistTopScrollEdge(active: !hasAnimatedHero || isTopEdgeActive)
+
+            if SplitHeroTuning.isCalibratorUIEnabled && hasAnimatedHero {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showHeroCalibrator = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.black.opacity(0.45), in: Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.7))
+                        }
+                        .padding(.trailing, 18)
+                        .padding(.bottom, 92)
+                        .accessibilityLabel("Ajustar portada animada")
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if !browseId.isEmpty, let url = URL(string: "https://music.youtube.com/browse/\(browseId)") {
+                    ShareLink(item: url, message: Text(artist.isEmpty ? title : "\(title) — \(artist)")) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .offset(y: -1)
+                    }
+                    .accessibilityLabel(userStore.t("Compartir", "Share", "Compartilhar"))
+                } else {
+                    ShareLink(item: artist.isEmpty ? title : "\(title) — \(artist)") {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .offset(y: -1)
+                    }
+                    .accessibilityLabel(userStore.t("Compartir", "Share", "Compartilhar"))
+                }
+
+                Menu {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        let item = YouTubeCollectionItem(
+                            id: browseId,
+                            title: title,
+                            subtitle: subtitle,
+                            browseId: browseId,
+                            coverURL: coverURL,
+                            artist: artist.isEmpty ? nil : artist
+                        )
+                        yt.toggleFavoriteAlbum(item)
+                    } label: {
+                        Label(
+                            yt.isFavoriteAlbum(browseId: browseId)
+                                ? userStore.t("Quitar de álbumes favoritos", "Remove Favorite Album", "Remover álbum favorito")
+                                : userStore.t("Agregar a álbumes favoritos", "Favorite Album", "Favoritar álbum"),
+                            systemImage: yt.isFavoriteAlbum(browseId: browseId) ? "star.fill" : "star"
+                        )
+                    }
+
+                    if let first = tracks.first {
+                        Button {
+                            player.playShuffled(list: tracks, applyShuffleFilter: false)
+                        } label: {
+                            Label(userStore.t("Reproducir en aleatorio", "Shuffle Play", "Reproduzir aleatoriamente"), systemImage: "shuffle")
+                        }
+
+                        Button {
+                            player.appendToQueue(first)
+                        } label: {
+                            Label(userStore.t("Agregar a la cola", "Add to Queue", "Adicionar à fila"), systemImage: "text.append")
+                        }
+
+                        Button {
+                            trackForPlaylist = first
+                        } label: {
+                            Label(userStore.t("Agregar a playlist...", "Add to Playlist...", "Adicionar à playlist..."), systemImage: "music.note.list")
+                        }
+                    }
+
+                    if SplitHeroTuning.isCalibratorUIEnabled {
+                        Button {
+                            showHeroCalibrator = true
+                        } label: {
+                            Label("Ajustar portada animada", systemImage: "slider.horizontal.3")
+                        }
+                    }
+
+                    if !browseId.isEmpty, let url = URL(string: "https://music.youtube.com/browse/\(browseId)") {
+                        ShareLink(item: url, message: Text(artist.isEmpty ? title : "\(title) — \(artist)")) {
+                            Label(userStore.t("Compartir", "Share", "Compartilhar"), systemImage: "square.and.arrow.up")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .tint(.white)
+                .accessibilityLabel(userStore.t("Opciones del álbum", "Album Options", "Opções do álbum"))
+            }
+        }
+        .sheet(isPresented: $showHeroCalibrator) {
+            SplitHeroCalibratorSheet()
+        }
+        .sheet(item: $trackForPlaylist) { track in
+            PlaylistPickerSheet(track: track)
+        }
+        .sheet(isPresented: $showAlbumDescriptionSheet) {
+            if let desc = albumDescription {
+                AlbumDescriptionSheet(
+                    title: title,
+                    artist: artist,
+                    descriptionText: desc,
+                    accentColor: sampledAlbumColor
+                )
+            }
+        }
+        .task(id: "\(browseId)|\(userStore.t("es", "en", "pt"))") {
+            guard !title.isEmpty else {
+                albumDescription = nil
+                albumGenre = nil
+                albumReleaseYear = nil
+                return
+            }
+            let meta = await AnimatedArtworkService.shared.fetchAlbumMetadata(
+                artist: artist,
+                album: title,
+                languageCode: userStore.t("es", "en", "pt")
+            )
+            albumGenre = meta?.genre
+            albumReleaseYear = meta?.releaseYear
+            albumDescription = isSingleOrBundle ? nil : meta?.description
+        }
+        .task {
+            let albumItem = YouTubeCollectionItem(
+                id: browseId,
+                title: title,
+                subtitle: subtitle,
+                browseId: browseId,
+                coverURL: coverURL,
+                artist: artist.isEmpty ? nil : artist
+            )
+            yt.recordRecentAlbum(albumItem)
+            isLoading = true
+            defer { isLoading = false }
+            if let coverURL {
+                Task {
+                    if let img = await ImageCache.shared.loadFirstAvailable(urls: [coverURL]),
+                       let sampled = ArtistInfoSheet.sampleBottomColor(from: img) {
+                        sampledAlbumColor = sampled
+                    }
+                }
+            }
+            do {
+                tracks = try await yt.fetchCollectionTracks(
+                    browseId: browseId,
+                    fallbackTitle: title,
+                    fallbackArtist: artist,
+                    fallbackCover: coverURL
+                )
+            } catch {
+                loadError = error.localizedDescription
+            }
+            // Wait until tracks are known so Single/Bundle releases never steal the studio album's animated cover
+            guard userStore.animatedArtworkMode != .off, !artist.isEmpty, !isSingleOrBundle else {
+                animatedAlbumURL = nil
+                return
+            }
+            if let resolved = await AnimatedArtworkService.shared.resolveTallURL(
+                artist: artist,
+                album: title,
+                coverHint: coverURL?.absoluteString
+            ) {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    animatedAlbumURL = resolved
+                }
+                if !tracks.isEmpty {
+                    await AnimatedArtworkService.shared.registerTracks(tracks.map(\.id), url: resolved, album: title)
+                }
+            }
+        }
+    }
+}
+
+struct AlbumMetadataLineView: View {
+    let genre: String?
+    let year: String?
+    let qualityLabel: String?
+    let qualityIcon: String?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let genre, !genre.isEmpty {
+                Text(genre)
+            }
+            if let year, !year.isEmpty {
+                if genre?.isEmpty == false {
+                    Text("·")
+                }
+                Text(year)
+            }
+            if let qualityLabel, !qualityLabel.isEmpty {
+                if (genre?.isEmpty == false) || (year?.isEmpty == false) {
+                    Text("·")
+                }
+                HStack(spacing: 3) {
+                    if let qualityIcon, !qualityIcon.isEmpty {
+                        Image(systemName: qualityIcon)
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    Text(qualityLabel)
+                }
+            }
+        }
+        .font(.system(size: 12.5, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.56))
+        .blendMode(.plusLighter)
+        .lineLimit(1)
+        .minimumScaleFactor(0.82)
+        .padding(.horizontal, 18)
+    }
+
+    static func detectAudioQualityLabel(for track: PlayableTrack) async -> String? {
+        if track.code == "yt" {
+            return "AAC"
+        }
+        if let local = AudioCache.shared.localURL(for: track.id) {
+            return label(fromExtension: local.pathExtension)
+        }
+        guard let url = track.streamURL else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.httpMethod = "HEAD"
+        if let (_, resp) = try? await URLSession.shared.data(for: req),
+           let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+            let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if ct.contains("flac") || ct.contains("wav") || ct.contains("alac") { return "Lossless" }
+            if ct.contains("mp4") || ct.contains("aac") || ct.contains("m4a") { return "AAC" }
+            if ct.contains("mpeg") || ct.contains("mp3") { return "MP3" }
+            if let ext = resp.suggestedFilename.flatMap({ URL(string: $0)?.pathExtension }), !ext.isEmpty {
+                return label(fromExtension: ext)
+            }
+        }
+        return nil
+    }
+
+    private static func label(fromExtension ext: String) -> String? {
+        switch ext.lowercased() {
+        case "flac", "wav": return "Lossless"
+        case "m4a", "aac":  return "AAC"
+        case "mp3":         return "MP3"
+        default:            return nil
+        }
+    }
+}
+
+struct AlbumDescriptionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let artist: String
+    let descriptionText: String
+    var accentColor: Color = .clear
+
+    private var paragraphs: [String] {
+        descriptionText
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ZStack {
+                Color(red: 0.09, green: 0.09, blue: 0.11)
+                if accentColor != .clear {
+                    accentColor.opacity(0.35)
+                }
+            }
+            .ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title)
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundStyle(.white)
+                        if !artist.isEmpty {
+                            Text(artist)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .blendMode(.plusLighter)
+                        }
+                    }
+                    .padding(.top, 56)
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
+                            Text(para)
+                                .font(.system(size: 16))
+                                .lineSpacing(4)
+                                .foregroundStyle(.white.opacity(0.68))
+                                .blendMode(.plusLighter)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 36)
+            }
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .padding(.top, 16)
+            .padding(.leading, 18)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+// MARK: - Shared Helpers
+
+private func artistHorizontalShelf(_ artists: [YouTubeArtistRef], useVibrancy: Bool = false) -> some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+        LazyHStack(alignment: .top, spacing: 14) {
+            ForEach(artists) { artist in
+                NavigationLink {
+                    YouTubeArtistView(
+                        artistName: artist.name,
+                        browseId: artist.browseId,
+                        fallbackAvatarURL: artist.avatarURL
+                    )
+                } label: {
+                    VStack(spacing: 7) {
+                        ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 46)
+                            .frame(width: 92, height: 92)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
+                            )
+                            .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
+                        if useVibrancy {
+                            Text(artist.name)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .blendMode(.plusLighter)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                        } else {
+                            Text(artist.name)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                        }
+                    }
+                    .frame(width: 96)
+                }
+                .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+            }
+        }
+        .padding(.horizontal, 18)
+    }
+}
+
+private struct YouTubeTrackRow: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var yt = YouTubeMusicService.shared
+
+    let track: PlayableTrack
+    let isCurrent: Bool
+    var onOpenArtist: ((YouTubeArtistRef) -> Void)? = nil
+    let action: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                // Tight reserved fixed-width gutter on the far left matching Apple Music
+                Image(systemName: "star.fill")
+                    .font(.system(size: 8.0, weight: .semibold))
+                    .foregroundStyle(.white.opacity(userStore.isFavorite(track.id) ? 0.62 : 0.0))
+                    .blendMode(.plusLighter)
+                    .frame(width: 10, alignment: .center)
+
+                CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 8)
+                    .frame(width: 48, height: 48)
+                    .clipped()
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .blendMode(.plusLighter)
+                    .lineLimit(1)
+                Text(track.artist)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .blendMode(.plusLighter)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            // Animated waveform EQ bars next to ellipsis when playing (never red text!)
+            if isCurrent {
+                AnimatedEQBars(isPlaying: player.isPlaying, tint: .white.opacity(0.68))
+                    .blendMode(.plusLighter)
+                    .frame(height: 14)
+            }
+
+            if !track.formattedDuration.isEmpty {
+                Text(track.formattedDuration)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.55))
+                    .blendMode(.plusLighter)
+            }
+
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.62))
+                .blendMode(.plusLighter)
+                .frame(width: 34, height: 34)
+                .overlay {
+                    Menu {
+                        Button {
+                            let ref = YouTubeArtistRef(
+                                id: "row_art_\(track.artist.lowercased())",
+                                name: track.artist,
+                                browseId: yt.cachedArtistBrowseId(for: track),
+                                avatarURL: track.coverURL
+                            )
+                            if let onOpenArtist {
+                                onOpenArtist(ref)
+                            } else {
+                                AppNavigationRouter.shared.pendingYTArtist = ref
+                            }
+                        } label: {
+                            Label(userStore.t("Ver artista", "View Artist", "Ver artista"), systemImage: "person.circle")
+                        }
+                        Button {
+                            userStore.toggleFavorite(track.id)
+                        } label: {
+                            Label(
+                                userStore.isFavorite(track.id)
+                                    ? userStore.t("Quitar de favoritas", "Remove Favorite", "Remover favorita")
+                                    : userStore.t("Agregar a favoritas", "Favorite", "Favoritar"),
+                                systemImage: userStore.isFavorite(track.id) ? "star.slash" : "star"
+                            )
+                        }
+                        Button {
+                            player.playNextInQueue(track)
+                        } label: {
+                            Label(userStore.t("Reproducir siguiente", "Play Next", "Reproduzir a seguir"), systemImage: "text.insert")
+                        }
+                        Button {
+                            player.appendToQueue(track)
+                        } label: {
+                            Label(userStore.t("Agregar a la cola", "Add to Queue", "Adicionar à fila"), systemImage: "text.append")
+                        }
+                        if let shareURL = track.shareableURL {
+                            ShareLink(item: shareURL, message: Text("\(track.title) — \(track.artist)")) {
+                                Label(userStore.t("Compartir", "Share", "Compartilhar"), systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    } label: {
+                        Color.clear
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .menuOrder(.fixed)
+                    .tint(.primary)
+                }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: action)
+    }
+}
+
+// MARK: - YouTube Music Artists Tab
+
+struct YouTubeArtistsTabView: View {
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var yt = YouTubeMusicService.shared
+
+    var onOpenSettings: () -> Void = {}
+    var embedded: Bool = false
+
+    @State private var query = ""
+    @State private var searchResults: [YouTubeArtistRef] = []
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Combines followed artists + unique artists discovered from recent tracks & home shelves (never generic labels)
+    private var suggestedArtists: [YouTubeArtistRef] {
+        var seen = Set<String>()
+        var list: [YouTubeArtistRef] = []
+        for a in yt.followedArtists {
+            let key = a.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty && seen.insert(key).inserted {
+                list.append(a)
+            }
+        }
+        let allTracks = yt.recentTracks + yt.homeShelves.flatMap { $0.tracks }
+        for track in allTracks {
+            let name = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = name.lowercased()
+            guard !key.isEmpty,
+                  key != "youtube music",
+                  key != "canción",
+                  key != "cancion",
+                  key != "song",
+                  key != "video",
+                  seen.insert(key).inserted else { continue }
+            list.append(
+                YouTubeArtistRef(
+                    id: "sug_\(key)",
+                    name: name,
+                    browseId: yt.cachedArtistBrowseId(for: track),
+                    avatarURL: track.coverURL ?? track.thumbURL
+                )
+            )
+            if list.count >= 24 { break }
+        }
+        return list
+    }
+
+    var body: some View {
+        if embedded {
+            artistsList
+                .navigationTitle(userStore.t("Artistas", "Artists", "Artistas"))
+                .navigationBarTitleDisplayMode(.large)
+                .searchable(
+                    text: $query,
+                    placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: userStore.t("Buscar artistas...", "Search artists...", "Buscar artistas...")
+                )
+        } else {
+            NavigationStack {
+                artistsList
+                    .barHeader(userStore.t("Artistas", "Artists", "Artistas"), hidesOnScroll: true)
+                    .searchable(
+                        text: $query,
+                        placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: userStore.t("Buscar artistas...", "Search artists...", "Buscar artistas...")
+                    )
+                    .toolbar {
+                        ProfileToolbarItem(
+                            image: userStore.profileImage,
+                            label: userStore.t("Perfil y ajustes", "Profile and settings", "Perfil e ajustes"),
+                            action: onOpenSettings
+                        )
+                    }
+            }
+            .tint(.primary)
+        }
+    }
+
+    private var artistsList: some View {
+            List {
+                if !trimmedQuery.isEmpty {
+                    if isSearching && searchResults.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                                .padding(.vertical, 24)
+                            Spacer()
+                        }
+                        .listRowBackground(Color.clear)
+                    } else if searchResults.isEmpty {
+                        ContentUnavailableView.search(text: trimmedQuery)
+                            .listRowBackground(Color.clear)
+                    } else {
+                        Section {
+                            ForEach(searchResults) { artist in
+                                artistRow(artist, isFollowed: yt.isFollowingArtist(name: artist.name, browseId: artist.browseId))
+                            }
+                        } header: {
+                            Text(userStore.t("Resultados", "Results", "Resultados"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .textCase(nil)
+                        }
+                    }
+                } else {
+                    if !yt.followedArtists.isEmpty {
+                        Section {
+                            ForEach(yt.followedArtists) { artist in
+                                artistRow(artist, isFollowed: true)
+                            }
+                        } header: {
+                            Text(userStore.t("Tus artistas", "Your Artists", "Seus artistas"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .textCase(nil)
+                        }
+                    }
+
+                    let discovered = suggestedArtists.filter { cand in
+                        !yt.followedArtists.contains { $0.name.caseInsensitiveCompare(cand.name) == .orderedSame }
+                    }
+                    if !discovered.isEmpty {
+                        Section {
+                            ForEach(discovered) { artist in
+                                artistRow(artist, isFollowed: false)
+                            }
+                        } header: {
+                            Text(userStore.t("Sugeridos", "Suggested", "Sugeridos"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .textCase(nil)
+                        }
+                    } else if yt.followedArtists.isEmpty {
+                        ContentUnavailableView(
+                            userStore.t("Artistas", "Artists", "Artistas"),
+                            systemImage: "music.mic",
+                            description: Text(userStore.t(
+                                "Busca cualquier artista oficial de YouTube Music o reproduce canciones para verlo aquí.",
+                                "Search any official YouTube Music artist or play songs to see them here.",
+                                "Busque qualquer artista oficial do YouTube Music ou toque músicas para vê-lo aqui."
+                            ))
+                        )
+                        .listRowBackground(Color.clear)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollDismissesKeyboard(.immediately)
+            .trackDockScroll()
+            .onChange(of: query) { _, newValue in
+                searchTask?.cancel()
+                let t = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.isEmpty {
+                    searchResults = []
+                    isSearching = false
+                    return
+                }
+                searchTask = Task {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { isSearching = true }
+                    defer { Task { @MainActor in isSearching = false } }
+                    if let found = try? await yt.searchArtists(query: t), !Task.isCancelled {
+                        await MainActor.run { searchResults = found }
+                    }
+                }
+            }
+    }
+
+    private func artistRow(_ artist: YouTubeArtistRef, isFollowed: Bool) -> some View {
+        NavigationLink {
+            YouTubeArtistView(
+                artistName: artist.name,
+                browseId: artist.browseId,
+                fallbackAvatarURL: artist.avatarURL
+            )
+        } label: {
+            HStack(spacing: 12) {
+                ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 26)
+                    .frame(width: 52, height: 52)
+                    .clipShape(Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(artist.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(isFollowed
+                         ? userStore.t("Siguiendo", "Following", "Seguindo")
+                         : userStore.t("Artista", "Artist", "Artista"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .listRowBackground(Color.clear)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+    }
+}
+
+
+// MARK: - Unified Artists Tab (works identically in Babydoll R2 & YouTube Music)
+
+struct ArtistsTabView: View {
+    @ObservedObject private var modeStore = AppModeStore.shared
+    var onOpenSettings: () -> Void
+
+    var body: some View {
+        if modeStore.mode == .youtube {
+            YouTubeArtistsTabView(onOpenSettings: onOpenSettings)
+        } else {
+            BabydollArtistsTabView(onOpenSettings: onOpenSettings)
+        }
+    }
+}
+
+struct BabydollArtistEntry: Identifiable, Hashable {
+    var id: String { normalizedKey }
+    let normalizedKey: String
+    let name: String
+    let isMainArtist: Bool
+    let tracks: [PlayableTrack]
+    let fallbackCoverURL: URL?
+}
+
+@MainActor
+private final class BabydollArtistPhotoCache: ObservableObject {
+    static let shared = BabydollArtistPhotoCache()
+    private let defaultsKey = "bm.babydoll.artistPhotos.v2"
+    @Published private(set) var photos: [String: URL] = [:]
+    private var inFlight = Set<String>()
+
+    private init() {
+        if let raw = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] {
+            var restored: [String: URL] = [:]
+            for (k, v) in raw {
+                if let url = URL(string: v) { restored[k] = url }
+            }
+            photos = restored
+        }
+    }
+
+    func photo(for artistName: String) -> URL? {
+        photos[artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+    }
+
+    func fetchIfNeeded(for artistName: String) async {
+        let key = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, photos[key] == nil, !inFlight.contains(key) else { return }
+        inFlight.insert(key)
+        defer { inFlight.remove(key) }
+        if let results = try? await YouTubeMusicService.shared.searchArtists(query: artistName),
+           let best = results.first(where: { $0.name.caseInsensitiveCompare(artistName) == .orderedSame }) ?? results.first {
+            // Prefer wide official artist banner if available, otherwise official HD avatar
+            var chosenURL: URL? = nil
+            if let bid = best.browseId,
+               let page = try? await YouTubeMusicService.shared.fetchArtist(name: best.name, browseId: bid),
+               let banner = page.bannerURL {
+                chosenURL = banner
+            }
+            if chosenURL == nil {
+                chosenURL = best.avatarURL
+            }
+            if let url = chosenURL {
+                photos[key] = url
+                var raw: [String: String] = [:]
+                for (k, v) in photos { raw[k] = v.absoluteString }
+                UserDefaults.standard.set(raw, forKey: defaultsKey)
+            }
+        }
+    }
+}
+
+struct BabydollArtistsTabView: View {
+    @EnvironmentObject private var catalog: CatalogService
+    @EnvironmentObject private var userStore: UserStore
+
+    var onOpenSettings: () -> Void
+
+    private var arianaEntry: BabydollArtistEntry {
+        BabydollArtistEntry(
+            normalizedKey: "ariana grande",
+            name: "Ariana Grande",
+            isMainArtist: true,
+            tracks: catalog.allTracks,
+            fallbackCoverURL: catalog.albums.first?.cardCoverURL
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            BabydollArtistDetailView(entry: arianaEntry)
+                .toolbar {
+                    ProfileToolbarItem(
+                        image: userStore.profileImage,
+                        label: userStore.t("Perfil y ajustes", "Profile and settings", "Perfil e ajustes"),
+                        action: onOpenSettings
+                    )
+                }
+        }
+        .tint(.primary)
+    }
+}
+
+struct BabydollArtistDetailView: View {
+    @EnvironmentObject private var catalog: CatalogService
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var photoCache = BabydollArtistPhotoCache.shared
+    @ObservedObject private var cal = NowPlayingCalibrator.shared
+    @ObservedObject private var heroVideoStore = ArtistHeroVideoStore.shared
+
+    let entry: BabydollArtistEntry
+
+    @State private var trackForPlaylist: PlayableTrack?
+    @State private var artistLogoURL: URL? = nil
+    @State private var animatedHeroURL: URL? = nil
+    @State private var showHeroUploadSheet = false
+    @State private var showLogoUploadSheet = false
+    @State private var showBioSheet = false
+    @AppStorage("bm.babydoll.artistStarred.ariana") private var isStarred = true
+
+    private var heroURL: URL? {
+        photoCache.photo(for: entry.name) ?? entry.fallbackCoverURL
+    }
+
+    private var latestRelease: CatalogNode? {
+        catalog.albums.first ?? catalog.singlesAndEPs.first
+    }
+
+    private var topSongs: [PlayableTrack] {
+        let base = entry.tracks.isEmpty ? catalog.allTracks : entry.tracks
+        return Array(base.prefix(10))
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            let activeHeroVideoURL: URL? = heroVideoStore.customHeroURL(for: entry.name) ?? (userStore.animatedArtworkMode != .off ? animatedHeroURL : nil)
+
+            ArtistSolidBottomBackground(
+                imageURL: heroURL,
+                videoURL: activeHeroVideoURL
+            )
+            .ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 24) {
+                    ZStack(alignment: .bottom) {
+                        InlineArtistHeroArtwork(
+                            imageURL: heroURL,
+                            animatedVideoURL: activeHeroVideoURL,
+                            height: 500
+                        )
+
+                        heroTitleAndButtons
+                            .padding(.bottom, 12)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, -110)
+                    .padding(.bottom, -6)
+                    .ignoresSafeArea(edges: .top)
+
+                if let latest = latestRelease {
+                    latestReleaseCard(latest)
+                        .padding(.horizontal, 18)
+                }
+
+                if !topSongs.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        NavigationLink {
+                            AllSongsListView()
+                        } label: {
+                            sectionHeader(userStore.t("Top Canciones", "Top Songs", "Principais músicas"), showChevron: true)
+                        }
+                        .buttonStyle(.plain)
+
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(topSongs.enumerated()), id: \.element.id) { idx, track in
+                                TrackRowView(
+                                    track: track,
+                                    showArtwork: true,
+                                    useVibrancy: true,
+                                    onAddToPlaylist: { trackForPlaylist = track },
+                                    onTap: {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        player.play(track: track, in: topSongs)
+                                    }
+                                )
+                                .padding(.leading, 4)
+                                .padding(.trailing, 18)
+                                .padding(.vertical, 4)
+                                if idx < topSongs.count - 1 {
+                                    Divider()
+                                        .overlay(Color.white.opacity(0.14))
+                                        .blendMode(.plusLighter)
+                                        .padding(.leading, 78)
+                                        .padding(.trailing, 18)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !catalog.albums.isEmpty {
+                    collectionSection(title: userStore.t("Álbumes", "Albums", "Álbuns"), items: catalog.albums)
+                }
+                if !catalog.singlesAndEPs.isEmpty {
+                    collectionSection(title: userStore.t("Sencillos y EPs", "Singles & EPs", "Singles e EPs"), items: catalog.singlesAndEPs)
+                }
+                if !catalog.collaborations.isEmpty {
+                    collectionSection(title: userStore.t("Colaboraciones", "Collaborations", "Colaborações"), items: catalog.collaborations)
+                }
+            }
+            .padding(.bottom, 40)
+        }
+
+        }
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                ShareLink(item: AppConfig.channelURL, message: Text("\(entry.name) — Babydoll Music")) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .offset(y: -1)
+                }
+                .accessibilityLabel(userStore.t("Compartir", "Share", "Compartilhar"))
+
+                Menu {
+                    Button {
+                        showBioSheet = true
+                    } label: {
+                        Label(userStore.t("Información del artista", "Artist Info", "Informações do artista"), systemImage: "info.circle")
+                    }
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        isStarred.toggle()
+                    } label: {
+                        Label(
+                            isStarred
+                                ? userStore.t("Quitar de favoritos", "Remove from Favorites", "Remover dos favoritos")
+                                : userStore.t("Favorito", "Favorite", "Favorito"),
+                            systemImage: isStarred ? "star.fill" : "star"
+                        )
+                    }
+                    Button {
+                        showHeroUploadSheet = true
+                    } label: {
+                        Label("Subir video de fondo", systemImage: "video.badge.plus")
+                    }
+                    Button {
+                        showLogoUploadSheet = true
+                    } label: {
+                        Label("Subir logo del artista", systemImage: "textformat.alt")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .tint(.white)
+                .accessibilityLabel(userStore.t("Opciones del artista", "Artist Options", "Opções do artista"))
+            }
+        }
+        .sheet(item: $trackForPlaylist) { track in
+            PlaylistPickerSheet(track: track)
+        }
+        .sheet(isPresented: $showBioSheet) {
+            ArtistInfoSheet(
+                artistName: entry.name,
+                imageURL: heroURL,
+                subtitle: userStore.t(
+                    "\(catalog.allTracks.count) canciones · \(catalog.albums.count) álbumes en tu catálogo.",
+                    "\(catalog.allTracks.count) songs · \(catalog.albums.count) albums in your catalog.",
+                    "\(catalog.allTracks.count) músicas · \(catalog.albums.count) álbuns no seu catálogo."
+                ),
+                biography: userStore.t(
+                    "Tu catálogo privado de Ariana Grande en Cloudflare R2.",
+                    "Your private Ariana Grande catalog on Cloudflare R2.",
+                    "Seu catálogo privado de Ariana Grande no Cloudflare R2."
+                ),
+                aboutTitle: userStore.t("Acerca de", "About", "Sobre")
+            )
+        }
+        .sheet(isPresented: $showHeroUploadSheet) {
+            ArianaHeroUploadSheet(artistName: entry.name) { newURL in
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    animatedHeroURL = newURL
+                }
+            }
+        }
+        .sheet(isPresented: $showLogoUploadSheet) {
+            ArtistLogoUploadSheet(artistName: entry.name)
+        }
+        .task {
+            await photoCache.fetchIfNeeded(for: entry.name)
+            let assets = await AnimatedArtworkService.shared.resolveArtistAssets(artist: entry.name)
+            if let logo = assets?.logoURL {
+                artistLogoURL = logo
+            }
+            if let custom = heroVideoStore.customHeroURL(for: entry.name) {
+                animatedHeroURL = custom
+            } else if userStore.animatedArtworkMode != .off, let motionVideo = assets?.videoURL {
+                animatedHeroURL = motionVideo
+            }
+        }
+    }
+
+    private var heroTitleAndButtons: some View {
+        VStack(spacing: 16) {
+            if let localLogo = heroVideoStore.customLogoImage(for: entry.name) {
+                let logoScale = heroVideoStore.logoScale(for: entry.name)
+                Image(uiImage: localLogo)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(
+                        maxWidth: min(360, 280 * logoScale),
+                        maxHeight: min(170, 84 * logoScale)
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 10, y: 3)
+                    .padding(.horizontal, 16)
+            } else if let logoURL = artistLogoURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: entry.name)?.logoURL {
+                AsyncImage(url: logoURL) { phase in
+                    if let image = phase.image {
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 290, maxHeight: 88)
+                            .shadow(color: .black.opacity(0.32), radius: 10, y: 3)
+                    } else {
+                        artistTitle
+                    }
+                }
+                .padding(.horizontal, 24)
+            } else {
+                artistTitle
+            }
+
+            // Artist hero action row matching Apple Music reference: Info · Large Play Circle · Star
+            HStack(spacing: 18) {
+                VibrantIconCircleButton(
+                    systemName: "info",
+                    size: 48,
+                    iconSize: 17,
+                    accessibilityLabel: userStore.t("Información del artista", "Artist info", "Informações do artista")
+                ) {
+                    showBioSheet = true
+                }
+
+                VibrantPlayCircleButton(
+                    size: 68,
+                    iconSize: 30,
+                    accessibilityLabel: userStore.t("Reproducir", "Play", "Reproduzir")
+                ) {
+                    guard let first = topSongs.first else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    player.play(track: first, in: topSongs)
+                }
+                .disabled(topSongs.isEmpty)
+                .opacity(topSongs.isEmpty ? 0.5 : 1.0)
+
+                VibrantIconCircleButton(
+                    systemName: isStarred ? "star.fill" : "star",
+                    size: 48,
+                    iconSize: 17,
+                    tint: .white,
+                    accessibilityLabel: userStore.t("Favorito", "Favorite", "Favorito")
+                ) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    isStarred.toggle()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func latestReleaseCard(_ node: CatalogNode) -> some View {
+        NavigationLink {
+            DetailView(node: node)
+        } label: {
+            HStack(spacing: 16) {
+                CachedCoverImage(url: node.cardCoverURL, cornerRadius: 12)
+                    .frame(width: 86, height: 86)
+                    .clipped()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(userStore.t("Destacado por Ariana Grande", "Pinned by Ariana Grande", "Destacado por Ariana Grande"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.60))
+                        .blendMode(.plusLighter)
+                        .lineLimit(1)
+                    Text(node.displayTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .blendMode(.plusLighter)
+                        .lineLimit(1)
+                    if let year = node.year, !year.isEmpty {
+                        Text(year)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.58))
+                            .blendMode(.plusLighter)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .blendMode(.plusLighter)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 0.6))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var artistTitle: some View {
+        Text(entry.name)
+            .font(.system(size: 36, weight: .bold))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .padding(.horizontal, 24)
+            .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 2)
+    }
+
+    private func sectionHeader(_ title: String, showChevron: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 21, weight: .bold))
+                .foregroundStyle(.white.opacity(0.94))
+                .blendMode(.plusLighter)
+            if showChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.52))
+                    .blendMode(.plusLighter)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private func collectionSection(title: String, items: [CatalogNode]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink {
+                BabydollArtistCollectionGridView(title: title, items: items)
+            } label: {
+                sectionHeader(title, showChevron: true)
+            }
+            .buttonStyle(.plain)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 13) {
+                    ForEach(items) { node in
+                        NavigationLink {
+                            DetailView(node: node)
+                        } label: {
+                            CollectionCardView(node: node, useVibrancy: true)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.95))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+}
+
+
+// MARK: - Full Section Views for Artist Page Chevrons
+
+private struct YouTubeArtistCollectionGridView: View {
+    let title: String
+    let artistName: String
+    let items: [YouTubeCollectionItem]
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
+                ForEach(items) { item in
+                    NavigationLink {
+                        YouTubeCollectionView(
+                            title: item.title,
+                            artist: artistName,
+                            subtitle: item.subtitle,
+                            browseId: item.browseId,
+                            coverURL: item.coverURL
+                        )
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CachedCoverImage(url: item.coverURL, cornerRadius: 12)
+                                .aspectRatio(1, contentMode: .fit)
+                                .clipped()
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(item.title)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.94))
+                                    .lineLimit(1)
+                                if !item.subtitle.isEmpty {
+                                    Text(item.subtitle)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(.white.opacity(0.60))
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+        }
+        .background(Color(white: 0.06).ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+    }
+}
+
+private struct YouTubeArtistAllTracksView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var yt = YouTubeMusicService.shared
+
+    let title: String
+    let tracks: [PlayableTrack]
+
+    @State private var selectedArtist: YouTubeArtistRef?
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVStack(spacing: 0) {
+                ForEach(tracks) { track in
+                    YouTubeTrackRow(
+                        track: track,
+                        isCurrent: player.currentTrack?.id == track.id,
+                        onOpenArtist: { artist in
+                            selectedArtist = artist
+                        }
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        yt.recordRecentTrack(track)
+                        player.play(track: track, in: tracks)
+                    }
+                    Divider()
+                        .overlay(Color.white.opacity(0.14))
+                        .blendMode(.plusLighter)
+                        .padding(.leading, 80)
+                        .padding(.trailing, 18)
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .background(Color(white: 0.06).ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .navigationDestination(item: $selectedArtist) { artist in
+            YouTubeArtistView(
+                artistName: artist.name,
+                browseId: artist.browseId,
+                fallbackAvatarURL: artist.avatarURL
+            )
+        }
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+    }
+}
+
+private struct YouTubeArtistSimilarGridView: View {
+    let title: String
+    let artists: [YouTubeArtistRef]
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVGrid(columns: columns, alignment: .center, spacing: 20) {
+                ForEach(artists) { artist in
+                    NavigationLink {
+                        YouTubeArtistView(
+                            artistName: artist.name,
+                            browseId: artist.browseId,
+                            fallbackAvatarURL: artist.avatarURL
+                        )
+                    } label: {
+                        VStack(spacing: 8) {
+                            ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 68)
+                                .frame(width: 136, height: 136)
+                                .clipShape(Circle())
+                            Text(artist.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.94))
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                        }
+                    }
+                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+        }
+        .background(Color(white: 0.06).ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+    }
+}
+
+private struct BabydollArtistCollectionGridView: View {
+    let title: String
+    let items: [CatalogNode]
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
+                ForEach(items) { node in
+                    NavigationLink {
+                        DetailView(node: node)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CachedCoverImage(url: node.cardCoverURL, cornerRadius: 12)
+                                .aspectRatio(1, contentMode: .fit)
+                                .clipped()
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(node.displayTitle)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.94))
+                                    .lineLimit(1)
+                                if let year = node.year, !year.isEmpty {
+                                    Text(year)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(.white.opacity(0.60))
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+        }
+        .background(Color(white: 0.06).ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .environment(\.colorScheme, .dark)
+        .trackDockScroll()
+    }
+}
+
+
+// MARK: - Apple Music-Style Artist Info Sheet (bottom-pixel solid background + seamless scroll fade)
+
+private struct ArtistInfoSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var heroVideoStore = ArtistHeroVideoStore.shared
+
+    let artistName: String
+    let imageURL: URL?
+    var videoURL: URL? = nil
+    let subtitle: String?
+    let biography: String
+    let aboutTitle: String
+
+    @State private var bottomColor: Color = Color(white: 0.08)
+    @State private var metadata: AnimatedArtworkService.ArtistInfoMetadata? = nil
+    @State private var headerImage: UIImage? = nil
+    @State private var headerProfileURL: URL? = nil
+
+    private var bioParagraphs: [String] {
+        let split = biography
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return split.isEmpty ? [biography] : split
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            // Solid ambient color sampled directly from the bottom pixels of the artist photo
+            bottomColor
+                .ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack(alignment: .bottomLeading) {
+                        GeometryReader { geo in
+                            let minY = geo.frame(in: .global).minY
+                            let pullDown = max(0, minY)
+                            let stretchH = 390 + pullDown
+
+                            // Static Apple Music artist profile photo (auto-cropped to remove white circular padding/corners)
+                            let activeHeaderURL = headerProfileURL ?? imageURL
+                            if activeHeaderURL != nil || headerImage != nil {
+                                ZStack(alignment: .top) {
+                                    if let display = headerImage ?? activeHeaderURL.flatMap({ ArtistAvatarCropper.cachedCroppedRect(for: $0) }) {
+                                        Image(uiImage: display)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: geo.size.width, height: stretchH, alignment: .center)
+                                            .clipped()
+                                    } else if let activeHeaderURL {
+                                        CachedCoverImage(
+                                            url: activeHeaderURL,
+                                            cornerRadius: 0,
+                                            placeholderIcon: "person.fill"
+                                        )
+                                        .scaledToFill()
+                                        .frame(width: geo.size.width, height: stretchH, alignment: .top)
+                                        .clipped()
+                                    }
+
+                                    VariableBlurView(
+                                        maxBlurRadius: 30,
+                                        direction: .blurredBottomClearTop,
+                                        startOffset: 0.62
+                                    )
+                                    .frame(width: geo.size.width, height: stretchH)
+                                    .allowsHitTesting(false)
+                                }
+                                .mask(
+                                    Gradient.smoothMask(
+                                        opaqueUntil: 0.56,
+                                        clearAt: 1.0,
+                                        curve: .easeInOut,
+                                        steps: 28
+                                    )
+                                )
+                                .offset(y: -pullDown)
+                            } else {
+                                bottomColor
+                                    .frame(width: geo.size.width, height: 140)
+                            }
+                        }
+                        .frame(height: (headerImage != nil || headerProfileURL != nil || imageURL != nil) ? 390 : 120)
+
+                        Text(artistName)
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 12)
+                    }
+
+                    VStack(alignment: .leading, spacing: 26) {
+                        if let meta = metadata, (meta.origin != nil || meta.born != nil || meta.genre != nil) {
+                            VStack(alignment: .leading, spacing: 18) {
+                                if meta.origin != nil || meta.born != nil {
+                                    HStack(alignment: .top, spacing: 24) {
+                                        if let origin = meta.origin {
+                                            metadataField(
+                                                label: userStore.t("De", "From", "De"),
+                                                value: origin
+                                            )
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        if let born = meta.born {
+                                            metadataField(
+                                                label: userStore.t("Nacimiento", "Born", "Nascimento"),
+                                                value: born
+                                            )
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }
+                                }
+                                if let genre = meta.genre {
+                                    metadataField(
+                                        label: userStore.t("Género", "Genre", "Gênero"),
+                                        value: genre
+                                    )
+                                }
+                            }
+                        } else if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.56))
+                                .blendMode(.plusLighter)
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(aboutTitle)
+                                .font(.system(size: 21, weight: .bold))
+                                .foregroundStyle(.white)
+
+                            VStack(alignment: .leading, spacing: 18) {
+                                ForEach(Array(bioParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                                    Text(paragraph)
+                                        .font(.system(size: 16.5, weight: .regular))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                        .blendMode(.plusLighter)
+                                        .lineSpacing(4.5)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22)
+                    .padding(.top, 10)
+                    .padding(.bottom, 52)
+                }
+            }
+            .ignoresSafeArea(edges: .top)
+
+            // Top-left frosted circular close button matching Apple Music reference
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
+            }
+            .padding(.top, 18)
+            .padding(.leading, 18)
+            .accessibilityLabel("Cerrar")
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.large])
+        .presentationDragIndicator(.hidden)
+        .task(id: artistName.lowercased()) {
+            async let metaTask = AnimatedArtworkService.shared.fetchArtistInfoMetadata(artist: artistName)
+            async let assetsTask = AnimatedArtworkService.shared.resolveArtistAssets(artist: artistName)
+
+            let targetURL: URL?
+            if let cached = AnimatedArtworkService.cachedArtistAssetsSync(for: artistName)?.profileURL {
+                headerProfileURL = cached
+                targetURL = cached
+            } else {
+                let assets = await assetsTask
+                if let profile = assets?.profileURL {
+                    headerProfileURL = profile
+                    targetURL = profile
+                } else {
+                    targetURL = imageURL
+                }
+            }
+
+            if let targetURL {
+                let resolvedHeader: UIImage?
+                if let hit = ArtistAvatarCropper.cachedCroppedRect(for: targetURL) {
+                    resolvedHeader = hit
+                } else if let img = await ImageCache.shared.loadFirstAvailable(urls: [targetURL]) {
+                    resolvedHeader = await Task.detached(priority: .utility) {
+                        ArtistAvatarCropper.cropIfPadded(img, cacheKey: targetURL, inscribedSquare: true)
+                    }.value
+                } else {
+                    resolvedHeader = nil
+                }
+                headerImage = resolvedHeader
+                if let resolvedHeader, let sampled = Self.sampleBottomColor(from: resolvedHeader) {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        bottomColor = sampled
+                    }
+                }
+            }
+            metadata = await metaTask
+        }
+        .task(id: "\(headerProfileURL?.absoluteString ?? "")|\(imageURL?.absoluteString ?? "")") {
+            // Sample independently from the profile photo displayed in THIS sheet,
+            // falling back to imageURL only when no profile photo image is loaded.
+            guard headerImage == nil else { return }
+            guard let fallbackURL = headerProfileURL ?? imageURL else { return }
+            let img: UIImage?
+            if let cached = ImageCache.shared.image(for: fallbackURL) {
+                img = cached
+            } else {
+                img = await ImageCache.shared.load(url: fallbackURL)
+            }
+            guard headerImage == nil, let img, let sampled = Self.sampleBottomColor(from: img) else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                bottomColor = sampled
+            }
+        }
+    }
+
+    /// Samples the bottom 25% band of the artist image so the solid background blends seamlessly into its lower edge.
+    private func metadataField(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.46))
+                .blendMode(.plusLighter)
+            Text(value)
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Extracts a single clean, non-muddy dominant hue from a transparent artist logo PNG.
+    /// Returns `nil` for monochrome (white/black/gray) logos so buttons stay pure white.
+    static func extractCleanAccentColor(from image: UIImage) -> Color? {
+        guard let cgImage = image.cgImage else { return nil }
+        let width = 64
+        let height = 64
+        let bytesPerPixel = 4
+        let bytesPerRow = bytesPerPixel * width
+        var rawData = [UInt8](repeating: 0, count: height * bytesPerRow)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: &rawData,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let bucketCount = 24 // 15 deg per bucket
+        var bucketWeights = [Double](repeating: 0, count: bucketCount)
+        var visibleCount = 0
+        var coloredCount = 0
+
+        struct Sample {
+            let h: Double
+            let s: Double
+            let v: Double
+            let w: Double
+        }
+        var samples: [Sample] = []
+        samples.reserveCapacity(1024)
+
+        for i in stride(from: 0, to: rawData.count, by: 4) {
+            let a = Double(rawData[i + 3]) / 255.0
+            guard a >= 0.35 else { continue }
+            visibleCount += 1
+
+            // Un-premultiply RGB
+            let r = min(1.0, (Double(rawData[i]) / 255.0) / a)
+            let g = min(1.0, (Double(rawData[i + 1]) / 255.0) / a)
+            let b = min(1.0, (Double(rawData[i + 2]) / 255.0) / a)
+
+            let maxC = max(r, g, b)
+            let minC = min(r, g, b)
+            let delta = maxC - minC
+            let s = maxC > 0.0001 ? delta / maxC : 0
+            let v = maxC
+
+            // Ignore white, gray, and near-black pixels
+            guard s >= 0.18, v >= 0.22 else { continue }
+            coloredCount += 1
+
+            var h: Double = 0
+            if delta > 0.0001 {
+                if maxC == r {
+                    h = ((g - b) / delta).truncatingRemainder(dividingBy: 6)
+                } else if maxC == g {
+                    h = ((b - r) / delta) + 2
+                } else {
+                    h = ((r - g) / delta) + 4
+                }
+                h /= 6.0
+                if h < 0 { h += 1.0 }
+            }
+
+            let weight = a * (0.30 + s * 0.70)
+            let bucket = min(bucketCount - 1, max(0, Int(h * Double(bucketCount))))
+            bucketWeights[bucket] += weight
+            samples.append(Sample(h: h, s: s, v: v, w: weight))
+        }
+
+        // Monochrome logo check: require at least 12% colored pixels
+        guard visibleCount > 0, Double(coloredCount) / Double(visibleCount) >= 0.12 else {
+            return nil
+        }
+
+        guard let bestBucket = bucketWeights.enumerated().max(by: { $0.element < $1.element })?.offset else {
+            return nil
+        }
+        let bestCenterH = (Double(bestBucket) + 0.5) / Double(bucketCount)
+
+        // Weighted circular average of pixels within +-15 deg of the winning hue bucket
+        var sumSin = 0.0
+        var sumCos = 0.0
+        var sumS = 0.0
+        var sumV = 0.0
+        var sumW = 0.0
+
+        for sample in samples {
+            var diff = abs(sample.h - bestCenterH)
+            if diff > 0.5 { diff = 1.0 - diff }
+            guard diff <= (1.0 / Double(bucketCount)) + 0.001 else { continue }
+            let angle = sample.h * 2.0 * Double.pi
+            sumSin += sin(angle) * sample.w
+            sumCos += cos(angle) * sample.w
+            sumS += sample.s * sample.w
+            sumV += sample.v * sample.w
+            sumW += sample.w
+        }
+
+        guard sumW > 0 else { return nil }
+        var finalH = atan2(sumSin, sumCos) / (2.0 * Double.pi)
+        if finalH < 0 { finalH += 1.0 }
+
+        // Keep button crisp & Apple Music-like (no muddy gray/brown, high contrast vs dark play cutout)
+        let avgS = sumS / sumW
+        let avgV = sumV / sumW
+        let cleanS = min(max(avgS, 0.36), 0.78)
+        let cleanV = min(max(avgV, 0.80), 0.96)
+
+        return Color(hue: finalH, saturation: cleanS, brightness: cleanV)
+    }
+
+    static func sampleBottomColor(from image: UIImage) -> Color? {
+        let size = 16
+        let bytesPerPixel = 4
+        let bytesPerRow = bytesPerPixel * size
+        var pixels = [UInt8](repeating: 0, count: size * size * bytesPerPixel)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: size,
+                  height: size,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ),
+              let cg = image.cgImage else {
+            return nil
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
+
+        var rSum: Double = 0
+        var gSum: Double = 0
+        var bSum: Double = 0
+        var totalWeight: Double = 0
+        var satPixelCount: Int = 0
+        var satTotalWeight: Double = 0
+        var satRSum: Double = 0
+        var satGSum: Double = 0
+        var satBSum: Double = 0
+        let totalPixels = size * size
+
+        for y in 0..<size {
+            let spatialWeight = y >= Int(Double(size) * 0.65) ? 3.0 : 0.25
+            for x in 0..<size {
+                let idx = (y * bytesPerRow) + (x * bytesPerPixel)
+                let r = Double(pixels[idx]) / 255.0
+                let g = Double(pixels[idx + 1]) / 255.0
+                let b = Double(pixels[idx + 2]) / 255.0
+
+                let maxC = max(r, max(g, b))
+                let minC = min(r, min(g, b))
+                let delta = maxC - minC
+                let sat = maxC > 0.001 ? (delta / maxC) : 0.0
+                let val = maxC
+
+                // Count truly colorful pixels (not skin-tone hints in a white/beige studio portrait)
+                if sat > 0.22 && val > 0.08 && val < 0.92 {
+                    satPixelCount += 1
+                    let w = spatialWeight * (sat + 0.35)
+                    satRSum += r * w
+                    satGSum += g * w
+                    satBSum += b * w
+                    satTotalWeight += w
+                }
+
+                rSum += r * spatialWeight
+                gSum += g * spatialWeight
+                bSum += b * spatialWeight
+                totalWeight += spatialWeight
+            }
+        }
+
+        guard totalWeight > 0 else { return nil }
+        let colorfulRatio = Double(satPixelCount) / Double(max(1, totalPixels))
+        let useSat = colorfulRatio >= 0.16 && satTotalWeight > 0.1
+        let rawR = useSat ? (satRSum / satTotalWeight) : (rSum / totalWeight)
+        let rawG = useSat ? (satGSum / satTotalWeight) : (gSum / totalWeight)
+        let rawB = useSat ? (satBSum / satTotalWeight) : (bSum / totalWeight)
+
+        var hue: CGFloat = 0
+        var saturation: CGFloat = 0
+        var brightness: CGFloat = 0
+        var alpha: CGFloat = 0
+        let uiColor = UIColor(red: rawR, green: rawG, blue: rawB, alpha: 1.0)
+        uiColor.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+
+        if useSat && saturation > 0.18 {
+            // Truly colorful imagery (Taylor warm gold, KATSEYE blue, Billie ocean blue, Ashe red)
+            let boostedSat = min(0.82, saturation * 1.08)
+            let targetBri = min(0.50, max(0.22, brightness * 0.80))
+            return Color(UIColor(hue: hue, saturation: boostedSat, brightness: targetBri, alpha: 1.0))
+        } else {
+            // Neutral / muted portraits (Olivia Rodrigo beige sweater, Ariana B&W):
+            // match the bottom luminance more faithfully so the mirror dissolves without a harsh dark step
+            let softSat = min(0.12, saturation * 0.40)
+            let targetBri = min(0.56, max(0.18, brightness * 0.68))
+            return Color(UIColor(hue: hue, saturation: softSat, brightness: targetBri, alpha: 1.0))
+        }
+    }
+}

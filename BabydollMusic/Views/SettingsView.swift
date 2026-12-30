@@ -1,0 +1,1026 @@
+import PhotosUI
+import SwiftUI
+import UIKit
+
+struct SettingsView: View {
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var catalog: CatalogService
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var eqManager = EqualizerManager.shared
+    @ObservedObject private var modeStore = AppModeStore.shared
+    @Environment(\.openURL) private var openURL
+
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var showPhotoPicker = false
+    @State private var showRenameAlert = false
+    @State private var draftName = ""
+    @State private var cacheSizeText = ""
+    @State private var showCacheCleared = false
+
+    private var sleepTimerBinding: Binding<Int> {
+        Binding(
+            get: { player.sleepTimerMinutes },
+            set: { player.setSleepTimer(minutes: $0) }
+        )
+    }
+
+    private var shuffleFilterSummary: String {
+        if !userStore.shuffleFilter.enabled {
+            return userStore.t("Desactivado", "Off", "Desativado")
+        }
+        let excluded = userStore.totalExcludedShuffleCount
+        if excluded == 0 {
+            return userStore.t("Todos incluidos", "All included", "Todos incluídos")
+        }
+        switch userStore.language {
+        case .en: return "\(excluded) excluded"
+        case .pt: return "\(excluded) " + (excluded == 1 ? "excluída" : "excluídas")
+        case .es: return "\(excluded) " + (excluded == 1 ? "excluida" : "excluidas")
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                // 1. Profile hero (Apple Account style: circular avatar + pencil badge + centered name + subtle actions)
+                Section {
+                    VStack(spacing: 10) {
+                        Group {
+                            if userStore.profileImage != nil {
+                                Menu {
+                                    Button {
+                                        showPhotoPicker = true
+                                    } label: {
+                                        Label(userStore.t("Cambiar foto", "Change photo", "Alterar foto"), systemImage: "photo")
+                                    }
+                                    Button(role: .destructive) {
+                                        userStore.setProfilePhoto(nil)
+                                    } label: {
+                                        Label {
+                                            Text(userStore.t("Quitar foto", "Remove photo", "Remover foto"))
+                                        } icon: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 14, weight: .medium))
+                                        }
+                                        .foregroundStyle(.red)
+                                    }
+                                    .tint(.red)
+                                } label: {
+                                    avatarWithPencil
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    showPhotoPicker = true
+                                } label: {
+                                    avatarWithPencil
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .accessibilityLabel(userStore.t("Editar foto de perfil", "Edit profile photo", "Editar foto de perfil"))
+
+                        Text(userStore.profileName.isEmpty ? userStore.t("Tu nombre", "Your name", "Seu nome") : userStore.profileName)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                            .padding(.horizontal, 24)
+                            .onTapGesture {
+                                draftName = userStore.profileName
+                                showRenameAlert = true
+                            }
+
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 2, trailing: 0))
+                    .listRowBackground(Color.clear)
+                }
+
+                // 1b. Fuente de música (Modo híbrido: Babydoll R2 / YouTube Music)
+                Section {
+                    Picker(userStore.t("Fuente", "Source", "Fonte"), selection: $modeStore.mode) {
+                        ForEach(AppSourceMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text(userStore.t("Fuente de música", "Music Source", "Fonte de música"))
+                } footer: {
+                    Text(modeStore.mode == .youtube
+                         ? userStore.t("Modo YouTube Music activo: solo se muestran canciones de YouTube sin mezclar tu bucket de Cloudflare.",
+                                       "YouTube Music mode active: only YouTube songs are shown, isolated from your Cloudflare bucket.",
+                                       "Modo YouTube Music ativo: apenas músicas do YouTube são exibidas.")
+                         : userStore.t("Modo Babydoll activo: tu catálogo privado en Cloudflare R2.",
+                                       "Babydoll mode active: your private Cloudflare R2 catalog.",
+                                       "Modo Babydoll ativo: seu catálogo privado no Cloudflare R2."))
+                }
+
+                // 2. Reproducción — Crossfade (matches #view-settings section 2)
+                Section {
+                    Toggle("Crossfade", isOn: $userStore.crossfadeEnabled)
+                        .tint(.green)
+
+                    if userStore.crossfadeEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(userStore.t("Duración", "Duration", "Duração"))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int(userStore.crossfadeDuration)) " + (Int(userStore.crossfadeDuration) == 1 ? userStore.t("segundo", "second", "segundo") : userStore.t("segundos", "seconds", "segundos")))
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                Text("1 s").font(.caption2).foregroundStyle(.secondary)
+                                Slider(value: $userStore.crossfadeDuration, in: 1...12, step: 1)
+                                    .tint(.green)
+                                Text("12 s").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    NavigationLink {
+                        EqualizerView()
+                    } label: {
+                        HStack {
+                            Text(userStore.t("Ecualizador", "Equalizer", "Equalizador"))
+                            Spacer()
+                            Text(eqManager.isEnabled ? eqManager.activeDisplayName : userStore.t("Desactivado", "Off", "Desligado"))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text(userStore.t("Reproducción", "Playback", "Reprodução"))
+                } footer: {
+                    Text(userStore.t(
+                        "El principio y el final de las canciones se funden suavemente durante el tiempo que elijas.",
+                        "The start and end of songs blend smoothly over the duration you choose.",
+                        "O início e o final das músicas se misturam suavemente pelo tempo escolhido."
+                    ))
+                }
+
+                // 3. Playback options (matches #view-settings section 3: Sleep Timer, Shuffle Filter, Listening Stats)
+                Section {
+                    Toggle(
+                        userStore.t("Reproducción automática", "Autoplay", "Reprodução automática"),
+                        isOn: $userStore.autoplayEnabled
+                    )
+                    .tint(.green)
+
+                    Picker(
+                        userStore.t("Portadas animadas", "Animated artwork", "Capas animadas"),
+                        selection: $userStore.animatedArtworkMode
+                    ) {
+                        Text(userStore.t("Apagado", "Off", "Desligado")).tag(AnimatedArtworkMode.off)
+                        Text(userStore.t("Solo disponibles", "Available only", "Apenas disponíveis")).tag(AnimatedArtworkMode.availableOnly)
+                        Text(userStore.t("Forzar expandida", "Force expanded", "Forçar expandida")).tag(AnimatedArtworkMode.forceExpanded)
+                    }
+
+                    Picker(
+                        userStore.t("Temporizador de sueño", "Sleep Timer", "Timer de suspensão"),
+                        selection: sleepTimerBinding
+                    ) {
+                        Text(userStore.t("Apagado", "Off", "Desligado")).tag(0)
+                        Text(userStore.t("15 minutos", "15 minutes", "15 minutos")).tag(15)
+                        Text(userStore.t("30 minutos", "30 minutes", "30 minutos")).tag(30)
+                        Text(userStore.t("60 minutos", "60 minutes", "60 minutos")).tag(60)
+                        Text(userStore.t("Al terminar la canción", "End of song", "Ao fim da música")).tag(-1)
+                    }
+
+                    NavigationLink {
+                        ShuffleFilterView()
+                    } label: {
+                        HStack {
+                            Text(userStore.t("Filtro aleatorio", "Shuffle Filter", "Filtro aleatório"))
+                            Spacer()
+                            Text(shuffleFilterSummary)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        ListeningStatsView()
+                    } label: {
+                        HStack {
+                            Text(userStore.t("Estadísticas de escucha", "Listening Stats", "Estatísticas"))
+                            Spacer()
+                            if userStore.totalPlays > 0 {
+                                Text("\(userStore.totalPlays)")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+
+                // 4. Apariencia y general (matches #view-settings section 4)
+                Section(userStore.t("Apariencia y general", "Appearance & General", "Aparência e geral")) {
+                    Picker(userStore.t("Apariencia", "Appearance", "Aparência"), selection: $userStore.theme) {
+                        Text(userStore.t("Sistema", "System", "Sistema")).tag(AppTheme.system)
+                        Text(userStore.t("Oscuro", "Dark", "Escuro")).tag(AppTheme.dark)
+                        Text(userStore.t("Claro", "Light", "Claro")).tag(AppTheme.light)
+                    }
+
+                    Picker(userStore.t("Idioma", "Language", "Idioma"), selection: $userStore.language) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+
+                    Button {
+                        userStore.resetLanguageToSystem()
+                    } label: {
+                        Label(
+                            userStore.t("Usar idioma del iPhone", "Use iPhone language", "Usar idioma do iPhone"),
+                            systemImage: "globe"
+                        )
+                    }
+
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label(
+                            userStore.t("Abrir Ajustes de idioma de iOS", "Open iOS Language Settings", "Abrir Ajustes de idioma do iOS"),
+                            systemImage: "gear"
+                        )
+                    }
+                }
+
+                // 5. Datos y caché
+                Section(userStore.t("Datos y caché", "Data & Cache", "Dados e cache")) {
+                    Button {
+                        Task { await catalog.loadCatalog(forceRefresh: true) }
+                    } label: {
+                        HStack {
+                            Label(
+                                userStore.t("Actualizar catálogo", "Refresh Catalog", "Atualizar catálogo"),
+                                systemImage: "arrow.clockwise"
+                            )
+                            Spacer()
+                            if catalog.isLoading {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        ImageCache.shared.clearAll()
+                        catalog.clearCache()
+                        AudioCache.shared.clearAll()
+                        Task { await AnimatedArtworkService.shared.clearCache() }
+                        updateCacheSize()
+                        showCacheCleared = true
+                    } label: {
+                        HStack {
+                            Label {
+                                Text(userStore.t("Limpiar caché", "Clear Cache", "Limpar cache"))
+                                    .foregroundStyle(.red)
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.red)
+                            }
+                            Spacer()
+                            Text(cacheSizeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(.red)
+                }
+
+                // 6. Comunidad y descargas
+                Section(userStore.t("Comunidad y descargas", "Community & Downloads", "Comunidade e downloads")) {
+                    Button {
+                        openURL(AppConfig.channelURL)
+                    } label: {
+                        Label(userStore.t("Canal principal", "Main Channel", "Canal principal"), systemImage: "paperplane.fill")
+                    }
+
+                    Button {
+                        openURL(AppConfig.supportURL)
+                    } label: {
+                        Label(userStore.t("Soporte en Telegram", "Telegram Support", "Suporte no Telegram"), systemImage: "questionmark.circle")
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Text(userStore.t("Versión", "Version", "Versão"))
+                        Spacer()
+                        Text(AppConfig.appVersion)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .trackDockScroll()
+            .settingsHeader(userStore.t("Ajustes", "Settings", "Ajustes"))
+            .onAppear {
+                updateCacheSize()
+                userStore.refreshShuffleTree(from: catalog)
+            }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                Task {
+                    if let data = try? await newItem.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data) {
+                        await MainActor.run {
+                            userStore.setProfilePhoto(image)
+                        }
+                    }
+                }
+            }
+            .alert(
+                userStore.t("Caché limpiada", "Cache Cleared", "Cache limpo"),
+                isPresented: $showCacheCleared
+            ) {
+                Button("OK", role: .cancel) {}
+            }
+            .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
+            .alert(
+                userStore.t("Cambiar nombre", "Change Name", "Alterar nome"),
+                isPresented: $showRenameAlert
+            ) {
+                TextField(userStore.t("Tu nombre", "Your name", "Seu nome"), text: $draftName)
+                Button(userStore.t("Guardar", "Save", "Salvar")) {
+                    let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        userStore.profileName = trimmed
+                    }
+                }
+                Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {}
+            }
+        }
+        .tint(.primary)
+    }
+
+    private var avatarWithPencil: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ProfileAvatarView(
+                image: userStore.profileImage,
+                name: userStore.profileName,
+                size: 96
+            )
+
+            ZStack {
+                Circle()
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                Image(systemName: "pencil")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.primary)
+            }
+            .frame(width: 28, height: 28)
+            .overlay(
+                Circle()
+                    .strokeBorder(Color(uiColor: .systemGroupedBackground), lineWidth: 2.5)
+            )
+            .offset(x: 1, y: 1)
+        }
+    }
+
+    private func updateCacheSize() {
+        let total = ImageCache.shared.cacheSizeBytes() + catalog.diskCacheBytes() + AudioCache.shared.sizeBytes()
+        cacheSizeText = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+}
+
+// MARK: - Hierarchical Shuffle Filter Views (matches #view-shuffle-filter in index.html)
+
+@MainActor
+private enum ShuffleFilterFormatting {
+    static func pluralSongs(_ n: Int, userStore: UserStore) -> String {
+        switch userStore.language {
+        case .en: return "\(n) " + (n == 1 ? "song" : "songs")
+        case .pt: return "\(n) " + (n == 1 ? "música" : "músicas")
+        case .es: return "\(n) " + (n == 1 ? "canción" : "canciones")
+        }
+    }
+
+    static func pluralExcluded(_ n: Int, userStore: UserStore) -> String {
+        switch userStore.language {
+        case .en: return "\(n) excluded"
+        case .pt: return "\(n) " + (n == 1 ? "excluída" : "excluídas")
+        case .es: return "\(n) " + (n == 1 ? "excluida" : "excluidas")
+        }
+    }
+
+    static func pluralAllowed(_ n: Int, userStore: UserStore) -> String {
+        switch userStore.language {
+        case .en: return "\(n) allowed"
+        case .pt: return "\(n) " + (n == 1 ? "permitida" : "permitidas")
+        case .es: return "\(n) " + (n == 1 ? "permitida" : "permitidas")
+        }
+    }
+}
+
+struct ShuffleFilterView: View {
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var catalog: CatalogService
+
+    @State private var query = ""
+    @State private var toastMessage: String?
+
+    private var tree: ShuffleFilterTree { userStore.shuffleTree }
+    private var isMasterOn: Bool { userStore.shuffleFilter.enabled }
+    private var hasOverrides: Bool { userStore.hasShuffleFilterOverrides }
+
+    private var masterFooter: String {
+        if isMasterOn {
+            return userStore.t(
+                "Desactívalo cuando quieras escuchar todo el catálogo en aleatorio sin perder tu selección. Las playlists y las canciones que elijas manualmente siempre se reproducen.",
+                "Turn this off anytime to play your entire catalog in shuffle without losing your selections. Playlists and songs you pick manually always play.",
+                "Desative quando quiser ouvir todo o catálogo no aleatório sem perder sua seleção. Playlists e músicas escolhidas manualmente sempre tocam."
+            )
+        } else {
+            return userStore.t(
+                "El filtro está en pausa. Tu selección sigue guardada y volverá a aplicarse cuando lo actives.",
+                "Filter is paused. Your saved selections remain stored and will apply again when you turn this on.",
+                "O filtro está pausado. Sua seleção continua salva e voltará a valer quando você ativar."
+            )
+        }
+    }
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var matchedNodes: [ShuffleFilterNode] {
+        guard !trimmedQuery.isEmpty else { return [] }
+        return Array(tree.orderedNodes.filter {
+            $0.title.lowercased().contains(trimmedQuery)
+        }.prefix(60))
+    }
+
+    private var matchedTracks: [ShuffleFilterTrack] {
+        guard !trimmedQuery.isEmpty else { return [] }
+        return Array(tree.orderedTracks.filter {
+            $0.title.lowercased().contains(trimmedQuery)
+        }.prefix(80))
+    }
+
+    var body: some View {
+        List {
+            // 1. Master toggle + footer
+            Section {
+                Toggle(
+                    userStore.t("Activar filtro", "Enable filter", "Ativar filtro"),
+                    isOn: $userStore.shuffleFilter.enabled
+                )
+                .tint(.green)
+            } footer: {
+                Text(masterFooter)
+            }
+
+            // 2. Tree or Search results
+            Group {
+                if trimmedQuery.isEmpty {
+                    let albums = tree.roots.filter { $0.kind == .album }
+                    let singles = tree.roots.filter { $0.kind == .single }
+                    let collabs = tree.roots.filter { $0.kind == .collab }
+
+                    if !albums.isEmpty {
+                        Section(userStore.t("Álbumes", "Albums", "Álbuns")) {
+                            ForEach(albums) { node in
+                                ShuffleFilterNodeRow(node: node, isSectionIcon: false)
+                            }
+                        }
+                    }
+
+                    if !singles.isEmpty {
+                        Section(userStore.t("Singles y EPs", "Singles & EPs", "Singles e EPs")) {
+                            ForEach(singles) { node in
+                                ShuffleFilterNodeRow(node: node, isSectionIcon: false)
+                            }
+                        }
+                    }
+
+                    if !collabs.isEmpty {
+                        Section(userStore.t("Colaboraciones", "Collaborations", "Colaborações")) {
+                            ForEach(collabs) { node in
+                                ShuffleFilterNodeRow(node: node, isSectionIcon: false)
+                            }
+                        }
+                    }
+
+                    if tree.roots.isEmpty {
+                        Section {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text(userStore.t("Cargando catálogo...", "Loading catalog...", "Carregando catálogo..."))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } else {
+                    if matchedNodes.isEmpty && matchedTracks.isEmpty {
+                        Section {
+                            ContentUnavailableView(
+                                userStore.t("Sin resultados", "No matches found", "Sem resultados"),
+                                systemImage: "magnifyingglass"
+                            )
+                            .listRowBackground(Color.clear)
+                        }
+                    } else {
+                        if !matchedNodes.isEmpty {
+                            Section(
+                                userStore.t("Álbumes", "Albums", "Álbuns") + " / " +
+                                userStore.t("Secciones", "Sections", "Seções")
+                            ) {
+                                ForEach(matchedNodes) { node in
+                                    ShuffleFilterNodeRow(node: node, isSectionIcon: node.kind == .section)
+                                }
+                            }
+                        }
+                        if !matchedTracks.isEmpty {
+                            Section(userStore.t("Canciones", "Songs", "Músicas")) {
+                                ForEach(matchedTracks) { track in
+                                    ShuffleFilterTrackRow(track: track)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if hasOverrides {
+                    Section {
+                        Button(role: .destructive) {
+                            resetAll()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text(userStore.t("Restablecer todo", "Reset all exclusions", "Redefinir tudo"))
+                                    .fontWeight(.medium)
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            }
+            .opacity(isMasterOn ? 1.0 : 0.45)
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(userStore.t("Filtro aleatorio", "Shuffle Filter", "Filtro aleatório"))
+        .navigationBarTitleDisplayMode(.large)
+        .searchable(
+            text: $query,
+            prompt: userStore.t(
+                "Buscar álbum, sección o canción...",
+                "Search albums, sections or songs...",
+                "Buscar álbum, seção ou música..."
+            )
+        )
+        .toolbar {
+            if hasOverrides {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        resetAll()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                    }
+                    .accessibilityLabel(userStore.t("Restablecer todo", "Reset all exclusions", "Redefinir tudo"))
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let toastMessage {
+                Text(toastMessage)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.82), in: Capsule())
+                    .padding(.bottom, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .onAppear {
+            userStore.refreshShuffleTree(from: catalog)
+        }
+    }
+
+    private func resetAll() {
+        userStore.resetShuffleFilters()
+        toastMessage = userStore.t(
+            "Todas las canciones vuelven a sonar en aleatorio",
+            "All songs included in shuffle again",
+            "Todas as músicas voltaram ao aleatório"
+        )
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            await MainActor.run {
+                toastMessage = nil
+            }
+        }
+    }
+}
+
+struct ShuffleFilterNodeView: View {
+    @EnvironmentObject private var userStore: UserStore
+    let node: ShuffleFilterNode
+
+    private var stats: ShuffleFilterNodeStats {
+        userStore.statsForShuffleNode(node)
+    }
+
+    private var nodeSwitchBinding: Binding<Bool> {
+        Binding(
+            get: { userStore.statsForShuffleNode(node).switchOn },
+            set: { _ in userStore.toggleShuffleNode(node.key) }
+        )
+    }
+
+    private var headerDescription: String {
+        switch stats.mode {
+        case .none:
+            return userStore.t("Excluido", "Excluded", "Excluído") + " · " + ShuffleFilterFormatting.pluralSongs(stats.total, userStore: userStore)
+        case .partial:
+            return ShuffleFilterFormatting.pluralAllowed(stats.allowed, userStore: userStore) + " · " + ShuffleFilterFormatting.pluralExcluded(stats.excluded, userStore: userStore)
+        case .all:
+            return ShuffleFilterFormatting.pluralSongs(stats.total, userStore: userStore)
+        }
+    }
+
+    var body: some View {
+        List {
+            // Node header card
+            Section {
+                HStack(spacing: 12) {
+                    if let url = node.coverURL {
+                        CachedCoverImage(url: url, cornerRadius: 10)
+                            .frame(width: 54, height: 54)
+                            .opacity(stats.switchOn ? 1.0 : 0.45)
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.blue.opacity(0.14))
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 24))
+                                .foregroundStyle(.blue)
+                        }
+                        .frame(width: 54, height: 54)
+                        .opacity(stats.switchOn ? 1.0 : 0.45)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(node.title)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text(headerDescription)
+                            .font(.caption)
+                            .foregroundStyle(stats.mode == .none ? .red : (stats.mode == .partial ? .orange : .secondary))
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle("", isOn: nodeSwitchBinding)
+                        .labelsHidden()
+                        .tint(.green)
+                }
+                .padding(.vertical, 4)
+            }
+
+            if !node.children.isEmpty {
+                Section(userStore.t("Secciones", "Sections", "Seções")) {
+                    ForEach(node.children) { child in
+                        ShuffleFilterNodeRow(node: child, isSectionIcon: true)
+                    }
+                }
+            }
+
+            if !node.tracks.isEmpty {
+                Section(userStore.t("Canciones", "Songs", "Músicas")) {
+                    ForEach(node.tracks) { track in
+                        ShuffleFilterTrackRow(track: track)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .opacity(userStore.shuffleFilter.enabled ? 1.0 : 0.45)
+        .navigationTitle(node.title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ShuffleFilterNodeRow: View {
+    @EnvironmentObject private var userStore: UserStore
+    let node: ShuffleFilterNode
+    let isSectionIcon: Bool
+
+    private var stats: ShuffleFilterNodeStats {
+        userStore.statsForShuffleNode(node)
+    }
+
+    private var switchBinding: Binding<Bool> {
+        Binding(
+            get: { userStore.statsForShuffleNode(node).switchOn },
+            set: { _ in userStore.toggleShuffleNode(node.key) }
+        )
+    }
+
+    @ViewBuilder
+    private var thumbnail: some View {
+        if let url = node.coverURL, !isSectionIcon {
+            CachedCoverImage(url: url, cornerRadius: 8)
+                .frame(width: 44, height: 44)
+        } else if isSectionIcon {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.blue.opacity(0.14))
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.blue)
+            }
+            .frame(width: 44, height: 44)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.secondary.opacity(0.14))
+                Image(systemName: "opticaldisc.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 44, height: 44)
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleView: some View {
+        switch stats.mode {
+        case .none:
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 7, height: 7)
+                Text(userStore.t("Excluido", "Excluded", "Excluído"))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        case .partial:
+            let detail = stats.allowed <= stats.excluded
+                ? ShuffleFilterFormatting.pluralAllowed(stats.allowed, userStore: userStore)
+                : ShuffleFilterFormatting.pluralExcluded(stats.excluded, userStore: userStore)
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(userStore.t("Parcial", "Partial", "Parcial") + " · " + detail)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        case .all:
+            Text(ShuffleFilterFormatting.pluralSongs(stats.total, userStore: userStore))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if node.hasDrill {
+                NavigationLink {
+                    ShuffleFilterNodeView(node: node)
+                } label: {
+                    HStack(spacing: 12) {
+                        thumbnail
+                            .opacity(stats.switchOn ? 1.0 : 0.45)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(node.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(stats.switchOn ? .primary : .secondary)
+                                .lineLimit(1)
+                            subtitleView
+                        }
+                    }
+                }
+            } else {
+                Button {
+                    userStore.toggleShuffleNode(node.key)
+                } label: {
+                    HStack(spacing: 12) {
+                        thumbnail
+                            .opacity(stats.switchOn ? 1.0 : 0.45)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(node.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(stats.switchOn ? .primary : .secondary)
+                                .lineLimit(1)
+                            subtitleView
+                        }
+                        Spacer(minLength: 4)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            Toggle("", isOn: switchBinding)
+                .labelsHidden()
+                .tint(.green)
+                .fixedSize()
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct ShuffleFilterTrackRow: View {
+    @EnvironmentObject private var userStore: UserStore
+    let track: ShuffleFilterTrack
+
+    private var isOn: Bool {
+        userStore.evalShuffleChain(track.chain, trackKey: track.key, ignoreMaster: true)
+    }
+
+    private var switchBinding: Binding<Bool> {
+        Binding(
+            get: { userStore.evalShuffleChain(track.chain, trackKey: track.key, ignoreMaster: true) },
+            set: { _ in userStore.toggleShuffleTrack(code: track.code, pos: track.pos) }
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                userStore.toggleShuffleTrack(code: track.code, pos: track.pos)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.secondary.opacity(0.14))
+                        Image(systemName: "music.note")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(isOn ? .primary : .secondary)
+                    }
+                    .frame(width: 38, height: 38)
+                    .opacity(isOn ? 1.0 : 0.45)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title)
+                            .font(.body)
+                            .foregroundStyle(isOn ? .primary : .secondary)
+                            .lineLimit(1)
+                        if isOn {
+                            Text("#\(track.pos)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 7, height: 7)
+                                Text(userStore.t("Excluido", "Excluded", "Excluído"))
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Toggle("", isOn: switchBinding)
+                .labelsHidden()
+                .tint(.green)
+                .fixedSize()
+        }
+        .padding(.vertical, 1)
+    }
+}
+
+struct ListeningStatsView: View {
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var catalog: CatalogService
+    @EnvironmentObject private var player: AudioPlayerManager
+
+    @State private var showResetConfirm = false
+
+    private var topTracks: [(track: PlayableTrack, plays: Int)] {
+        userStore.playCounts
+            .sorted { $0.value > $1.value }
+            .prefix(20)
+            .compactMap { id, plays in
+                guard let track = catalog.tracksByID[id], plays > 0 else { return nil }
+                return (track, plays)
+            }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                HStack(spacing: 12) {
+                    statBox(
+                        value: "\(userStore.totalPlays)",
+                        label: userStore.t("Reproducciones", "Plays", "Reproduções")
+                    )
+                    statBox(
+                        value: "\(userStore.favoriteIDs.count)",
+                        label: userStore.t("Favoritas", "Favorites", "Favoritas")
+                    )
+                    statBox(
+                        value: "\(userStore.playlists.count)",
+                        label: userStore.t("Playlists", "Playlists", "Playlists")
+                    )
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                .listRowBackground(Color.clear)
+            }
+
+            if topTracks.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        userStore.t("Aún no hay estadísticas", "No Stats Yet", "Sem estatísticas ainda"),
+                        systemImage: "chart.bar",
+                        description: Text(userStore.t(
+                            "Reproduce canciones para ver tu resumen aquí.",
+                            "Play songs to see your recap here.",
+                            "Ouça músicas para ver seu resumo aqui."
+                        ))
+                    )
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                Section(userStore.t("Más escuchadas", "Most Played", "Mais ouvidas")) {
+                    ForEach(Array(topTracks.enumerated()), id: \.element.track.id) { idx, entry in
+                        Button {
+                            let list = topTracks.map { $0.track }
+                            player.play(track: entry.track, in: list)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("\(idx + 1)")
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22)
+                                CachedCoverImage(url: entry.track.thumbURL ?? entry.track.coverURL, cornerRadius: 8)
+                                    .frame(width: 44, height: 44)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.track.title)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(entry.track.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text("\(entry.plays)")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(userStore.t("Estadísticas", "Stats", "Estatísticas"))
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(role: .destructive) {
+                    showResetConfirm = true
+                } label: {
+                    Text(userStore.t("Limpiar", "Clear", "Limpar"))
+                }
+                .disabled(userStore.totalPlays == 0)
+            }
+        }
+        .confirmationDialog(
+            userStore.t("¿Borrar estadísticas de escucha?", "Clear listening stats?", "Limpar estatísticas?"),
+            isPresented: $showResetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(userStore.t("Borrar", "Clear", "Limpar"), role: .destructive) {
+                userStore.resetListeningStats()
+            }
+            Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {}
+        }
+    }
+
+    private func statBox(value: String, label: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value)
+                .font(.system(size: 24, weight: .bold).monospacedDigit())
+                .foregroundStyle(.primary)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
