@@ -100,6 +100,10 @@ final class AudioPlayerManager: ObservableObject {
     private var crossfadeTriggeredForTrackID: String?
 
     private var originalQueue: [PlayableTrack] = []
+    private(set) var isArtistRadioQueue: Bool = false
+    private var artistRadioArtistName: String? = nil
+    private var isFetchingRadioRecommendations: Bool = false
+    private var artistRadioTask: Task<Void, Never>? = nil
     private weak var userStore: UserStore?
     private var remoteConfigured = false
     private var artworkImage: UIImage?
@@ -531,6 +535,12 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    private var shouldFetchContinuousRecommendations: Bool {
+        guard repeatMode == .off else { return false }
+        if isArtistRadioQueue { return true }
+        return userStore?.autoplayEnabled ?? true
+    }
+
     private func nextAutoIndex() -> Int? {
         if currentIndex + 1 < queue.count {
             return currentIndex + 1
@@ -538,8 +548,10 @@ final class AudioPlayerManager: ObservableObject {
         if repeatMode == .all && queue.count > 1 {
             return 0
         }
-        if (userStore?.autoplayEnabled ?? true) && queue.count > 1 {
-            return 0
+        // When repeat is off and continuous autoplay/radio is active on YT tracks,
+        // wait for fetched recommendations rather than looping back to index 0.
+        if shouldFetchContinuousRecommendations, currentTrack?.code == "yt" {
+            return nil
         }
         return nil
     }
@@ -754,6 +766,12 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func play(track: PlayableTrack, in list: [PlayableTrack]? = nil, startShuffled: Bool = false) {
+        artistRadioTask?.cancel()
+        artistRadioTask = nil
+        isArtistRadioQueue = false
+        artistRadioArtistName = nil
+        isFetchingRadioRecommendations = false
+
         let baseList = (list?.isEmpty == false ? list! : [track])
         originalQueue = baseList
 
@@ -782,6 +800,12 @@ final class AudioPlayerManager: ObservableObject {
 
     func playShuffled(list: [PlayableTrack], applyShuffleFilter: Bool = true) {
         guard !list.isEmpty else { return }
+        artistRadioTask?.cancel()
+        artistRadioTask = nil
+        isArtistRadioQueue = false
+        artistRadioArtistName = nil
+        isFetchingRadioRecommendations = false
+
         originalQueue = list
         isShuffleEnabled = true
         let filtered = applyShuffleFilter ? (userStore?.filterForShuffle(list) ?? list) : list
@@ -800,6 +824,72 @@ final class AudioPlayerManager: ObservableObject {
         } else if let cur = currentTrack {
             queue.insert(cur, at: 0)
             currentIndex = 0
+        }
+    }
+
+
+    /// Starts playing the displayed artist top songs first, then continuously queues
+    /// more songs and recommendations from the artist instead of looping the same list.
+    func playArtistRadio(tracks: [PlayableTrack], artistName: String) {
+        guard let first = tracks.first else { return }
+        artistRadioTask?.cancel()
+        artistRadioTask = nil
+        isArtistRadioQueue = true
+        artistRadioArtistName = artistName
+        isFetchingRadioRecommendations = false
+
+        originalQueue = tracks
+        isShuffleEnabled = false
+        queue = tracks
+        currentIndex = 0
+        loadAndPlayCurrent()
+        fetchAndAppendArtistRadioIfNeeded(seedTrack: first, playNextImmediately: false)
+    }
+
+    private func fetchAndAppendArtistRadioIfNeeded(seedTrack: PlayableTrack? = nil, playNextImmediately: Bool = false) {
+        guard shouldFetchContinuousRecommendations, !isFetchingRadioRecommendations else { return }
+        let seed = seedTrack ?? currentTrack ?? queue.last
+        guard let seed, seed.code == "yt" else { return }
+        let artistName = isArtistRadioQueue ? artistRadioArtistName : seed.artist
+        let excluded = Set(queue.map(\.id))
+        let expectedArtistRadio = isArtistRadioQueue
+
+        isFetchingRadioRecommendations = true
+        artistRadioTask?.cancel()
+        artistRadioTask = Task { @MainActor [weak self] in
+            let fetched = await YouTubeMusicService.shared.fetchRadioTracks(
+                seedTrack: seed,
+                excludingIDs: excluded,
+                artistName: artistName
+            )
+            guard let self else { return }
+            self.isFetchingRadioRecommendations = false
+            guard !Task.isCancelled,
+                  self.shouldFetchContinuousRecommendations,
+                  self.isArtistRadioQueue == expectedArtistRadio else { return }
+
+            let currentIDs = Set(self.queue.map(\.id))
+            let newTracks = fetched.filter { !currentIDs.contains($0.id) }
+            if !newTracks.isEmpty {
+                self.queue.append(contentsOf: newTracks)
+                if !self.isShuffleEnabled {
+                    self.originalQueue.append(contentsOf: newTracks)
+                }
+                self.saveLastPlaybackState()
+                if playNextImmediately && self.currentIndex + 1 < self.queue.count {
+                    self.currentIndex += 1
+                    self.loadAndPlayCurrent()
+                }
+            } else if playNextImmediately {
+                if self.repeatMode == .all && self.queue.count > 1 {
+                    self.currentIndex = 0
+                    self.loadAndPlayCurrent()
+                } else {
+                    self.isPlaying = false
+                    self.seek(to: 0)
+                    self.updateNowPlayingInfo()
+                }
+            }
         }
     }
 
@@ -950,7 +1040,12 @@ final class AudioPlayerManager: ObservableObject {
         if currentIndex + 1 < queue.count {
             currentIndex += 1
             loadAndPlayCurrent()
-        } else if repeatMode == .all || (userInitiated && queue.count > 1) {
+        } else if repeatMode == .all {
+            currentIndex = 0
+            loadAndPlayCurrent()
+        } else if shouldFetchContinuousRecommendations && currentTrack?.code == "yt" {
+            fetchAndAppendArtistRadioIfNeeded(seedTrack: currentTrack, playNextImmediately: true)
+        } else if userInitiated && queue.count > 1 {
             currentIndex = 0
             loadAndPlayCurrent()
         } else {
@@ -1046,6 +1141,8 @@ final class AudioPlayerManager: ObservableObject {
                 currentIndex = 0
             }
         }
+        preloadedNextTrackID = nil
+        preloadedNextItem = nil
         saveLastPlaybackState()
     }
 
@@ -1078,6 +1175,14 @@ final class AudioPlayerManager: ObservableObject {
         artworkTrackID = track.id
         saveLastPlaybackState()
         refreshAudioCache()
+
+        if shouldFetchContinuousRecommendations && track.code == "yt" {
+            let remainingAfterCurrent = queue.count - 1 - currentIndex
+            let threshold = isArtistRadioQueue ? 3 : 0
+            if remainingAfterCurrent <= threshold {
+                fetchAndAppendArtistRadioIfNeeded(seedTrack: track, playNextImmediately: false)
+            }
+        }
 
         if track.code == "yt" {
             // Isolated YouTube Music path (InnerTube VISIONOS stream)
@@ -1336,9 +1441,11 @@ final class AudioPlayerManager: ObservableObject {
         if currentIndex + 1 < queue.count {
             currentIndex += 1
             loadAndPlayCurrent()
-        } else if repeatMode == .all || ((userStore?.autoplayEnabled ?? true) && queue.count > 1) {
+        } else if repeatMode == .all && queue.count > 1 {
             currentIndex = 0
             loadAndPlayCurrent()
+        } else if shouldFetchContinuousRecommendations && currentTrack?.code == "yt" {
+            fetchAndAppendArtistRadioIfNeeded(seedTrack: currentTrack, playNextImmediately: true)
         } else {
             isPlaying = false
             seek(to: 0)

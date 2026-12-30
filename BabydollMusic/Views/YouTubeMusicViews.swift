@@ -1050,7 +1050,8 @@ struct YouTubeArtistView: View {
                             .buttonStyle(.plain)
 
                             LazyVStack(spacing: 0) {
-                                ForEach(Array(page.topSongs.prefix(10))) { track in
+                                let displayedTopSongs = Array(page.topSongs.prefix(10))
+                                ForEach(Array(displayedTopSongs.enumerated()), id: \.element.id) { index, track in
                                     YouTubeTrackRow(
                                         track: track,
                                         isCurrent: player.currentTrack?.id == track.id
@@ -1059,11 +1060,13 @@ struct YouTubeArtistView: View {
                                         yt.recordRecentTrack(track)
                                         player.play(track: track, in: page.topSongs)
                                     }
-                                    Rectangle()
-                                        .fill(Color.white.opacity(0.14))
-                                        .frame(height: 0.75)
-                                        .padding(.leading, 92)
-                                        .padding(.trailing, 18)
+                                    if index < displayedTopSongs.count - 1 {
+                                        Rectangle()
+                                            .fill(Color.white.opacity(0.14))
+                                            .frame(height: 0.75)
+                                            .padding(.leading, 92)
+                                            .padding(.trailing, 18)
+                                    }
                                 }
                             }
                         }
@@ -1340,7 +1343,7 @@ struct YouTubeArtistView: View {
                     guard let songs = page?.topSongs, let first = songs.first else { return }
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     yt.recordRecentTrack(first)
-                    player.play(track: first, in: songs)
+                    player.playArtistRadio(tracks: songs, artistName: resolvedName)
                 }
                 .disabled(page?.topSongs.isEmpty ?? true)
                 .opacity((page?.topSongs.isEmpty ?? true) ? 0.5 : 1.0)

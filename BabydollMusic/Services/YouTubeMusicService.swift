@@ -1466,6 +1466,181 @@ final class YouTubeMusicService: ObservableObject {
         return map
     }
 
+
+    // MARK: - Artist Radio / Continuous Autoplay Recommendations
+
+    func fetchRadioTracks(
+        seedTrack: PlayableTrack,
+        excludingIDs: Set<String>,
+        artistName: String? = nil,
+        limit: Int = 20
+    ) async -> [PlayableTrack] {
+        var collected: [PlayableTrack] = []
+        var seenIDs = excludingIDs
+        var artistByTrack: [String: String] = [:]
+        var artistByName: [String: String] = [:]
+
+        let seedVideoId = seedTrack.msgID
+        if !seedVideoId.isEmpty {
+            let body: [String: Any] = [
+                "videoId": seedVideoId,
+                "playlistId": "RDAMVM\(seedVideoId)",
+                "isAudioOnly": true,
+                "enablePersistentPlaylistPanel": true,
+                "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"
+            ]
+            if let root = try? await postWebRemix(endpoint: "next", body: body) {
+                let parsed = Self.extractPlaylistPanelTracks(
+                    from: root,
+                    artistByTrack: &artistByTrack,
+                    artistByName: &artistByName
+                )
+                for track in parsed where !seenIDs.contains(track.id) {
+                    seenIDs.insert(track.id)
+                    collected.append(track)
+                }
+            }
+        }
+
+        // Fallback to artist search if radio mix returned very few or no new tracks
+        if collected.count < 5, let artistName, !artistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let fallback = try? await search(query: artistName) {
+                for track in fallback where !seenIDs.contains(track.id) {
+                    seenIDs.insert(track.id)
+                    collected.append(track)
+                }
+            }
+        }
+
+        if !artistByTrack.isEmpty || !artistByName.isEmpty {
+            recordArtistLinks(artistByTrack, byName: artistByName)
+        }
+
+        // Prioritize other songs by the same artist (shuffled), then similar recommended tracks (shuffled)
+        if let artistName, !artistName.isEmpty {
+            let key = Self.normalizeArtistKey(artistName)
+            let sameArtist = collected.filter { Self.normalizeArtistKey($0.artist).contains(key) }.shuffled()
+            let others = collected.filter { !Self.normalizeArtistKey($0.artist).contains(key) }.shuffled()
+            return Array((sameArtist + others).prefix(limit))
+        }
+        return Array(collected.shuffled().prefix(limit))
+    }
+
+    private static func extractPlaylistPanelTracks(
+        from root: [String: Any],
+        artistByTrack: inout [String: String],
+        artistByName: inout [String: String]
+    ) -> [PlayableTrack] {
+        var tracks: [PlayableTrack] = []
+        var seen = Set<String>()
+
+        func parsePanelRenderer(_ ppv: [String: Any]) -> PlayableTrack? {
+            let nav = ppv["navigationEndpoint"] as? [String: Any]
+            let watch = nav?["watchEndpoint"] as? [String: Any]
+            let vid = (watch?["videoId"] as? String) ?? (ppv["videoId"] as? String)
+            guard let vid, !vid.isEmpty else { return nil }
+            guard let title = textFromRuns(ppv["title"]), !title.isEmpty else { return nil }
+
+            var artist = "YouTube Music"
+            var album = "YouTube Music"
+            let byline = (ppv["longBylineText"] as? [String: Any]) ?? (ppv["shortBylineText"] as? [String: Any])
+            if let runs = byline?["runs"] as? [[String: Any]] {
+                for run in runs {
+                    if let rNav = run["navigationEndpoint"] as? [String: Any],
+                       let browse = rNav["browseEndpoint"] as? [String: Any],
+                       let bid = browse["browseId"] as? String,
+                       bid.hasPrefix("UC"),
+                       musicPageType(from: browse) != "MUSIC_PAGE_TYPE_USER_CHANNEL" {
+                        artistByTrack["yt_\(vid)"] = bid
+                        if let rText = run["text"] as? String, !rText.isEmpty, !isGenericLabel(rText) {
+                            artistByName[rText] = bid
+                        }
+                        break
+                    }
+                }
+            }
+            if let subtitle = textFromRuns(byline) {
+                var parts = subtitle
+                    .components(separatedBy: " • ")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                while let first = parts.first, isGenericLabel(first) {
+                    parts.removeFirst()
+                }
+                while let last = parts.last, (isGenericLabel(last) || parseDuration(last) != nil) {
+                    parts.removeLast()
+                }
+                if let first = parts.first, !first.isEmpty { artist = first }
+                if parts.count >= 2, !parts[1].isEmpty { album = parts[1] }
+            }
+
+            let duration = textFromRuns(ppv["lengthText"]).flatMap { parseDuration($0) } ?? 0
+            let hdCover = extractBestThumbnail(from: ppv["thumbnail"], size: 1200)
+            let crispThumb = extractBestThumbnail(from: ppv["thumbnail"], size: 544)
+            return PlayableTrack(
+                id: "yt_\(vid)",
+                code: "yt",
+                rawPos: 0,
+                msgID: vid,
+                title: title,
+                artist: artist,
+                collectionTitle: album,
+                year: nil,
+                duration: duration,
+                coverURL: hdCover,
+                thumbURL: crispThumb
+            )
+        }
+
+        func walk(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let wrapper = dict["playlistPanelVideoWrapperRenderer"] as? [String: Any] {
+                    // Prefer audio-only ATV counterpart when available, otherwise primary renderer
+                    var chosen: [String: Any]?
+                    if let counterparts = wrapper["counterpart"] as? [[String: Any]] {
+                        for cp in counterparts {
+                            if let cr = cp["counterpartRenderer"] as? [String: Any],
+                               let ppv = cr["playlistPanelVideoRenderer"] as? [String: Any],
+                               let nav = ppv["navigationEndpoint"] as? [String: Any],
+                               let watch = nav["watchEndpoint"] as? [String: Any],
+                               let supported = watch["watchEndpointMusicSupportedConfigs"] as? [String: Any],
+                               let cfg = supported["watchEndpointMusicConfig"] as? [String: Any],
+                               (cfg["musicVideoType"] as? String) == "MUSIC_VIDEO_TYPE_ATV" {
+                                chosen = ppv
+                                break
+                            }
+                        }
+                    }
+                    if chosen == nil,
+                       let primary = wrapper["primaryRenderer"] as? [String: Any],
+                       let ppv = primary["playlistPanelVideoRenderer"] as? [String: Any] {
+                        chosen = ppv
+                    }
+                    if let chosen, let track = parsePanelRenderer(chosen), seen.insert(track.id).inserted {
+                        tracks.append(track)
+                    }
+                    return
+                }
+                if let ppv = dict["playlistPanelVideoRenderer"] as? [String: Any] {
+                    if let track = parsePanelRenderer(ppv), seen.insert(track.id).inserted {
+                        tracks.append(track)
+                    }
+                    return
+                }
+                for value in dict.values {
+                    walk(value)
+                }
+            } else if let arr = node as? [Any] {
+                for item in arr {
+                    walk(item)
+                }
+            }
+        }
+
+        walk(root)
+        return tracks
+    }
+
     private static func extractCounterpartAudioVideoId(from root: Any) -> String? {
         func walk(_ node: Any) -> String? {
             if let dict = node as? [String: Any] {
