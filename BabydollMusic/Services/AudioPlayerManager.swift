@@ -12,11 +12,15 @@ final class PlaybackClock: ObservableObject {
 @MainActor
 final class AudioPlayerManager: ObservableObject {
     let clock = PlaybackClock()
-    @Published private(set) var currentTrack: PlayableTrack?
+    @Published private(set) var currentTrack: PlayableTrack? {
+        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+    }
     @Published private(set) var queue: [PlayableTrack] = [] {
         didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
     }
-    @Published private(set) var currentIndex: Int = 0
+    @Published private(set) var currentIndex: Int = 0 {
+        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+    }
 
     // Prefetched next track for instant skipping
     private var preloadedNextTrackID: String?
@@ -29,7 +33,9 @@ final class AudioPlayerManager: ObservableObject {
     private var preloadedNextYTDuration: Double?
     /// Últimas canciones que sonaron (la actual primero): se quedan en caché para volver sin esperar.
     private var recentTrackIDs: [String] = []
-    @Published private(set) var isPlaying = false
+    @Published private(set) var isPlaying = false {
+        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+    }
     @Published var isVideoModeActive: Bool = true {
         didSet {
             UserDefaults.standard.set(isVideoModeActive, forKey: lastVideoModeDefaultsKey)
@@ -187,7 +193,9 @@ final class AudioPlayerManager: ObservableObject {
     private var artistRadioTask: Task<Void, Never>? = nil
     private weak var userStore: UserStore?
     private var remoteConfigured = false
-    private var artworkImage: UIImage?
+    private var artworkImage: UIImage? {
+        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+    }
     private var artworkTrackID: String?
 
     private let lastTrackDefaultsKey = "bm.lastTrack.v1"

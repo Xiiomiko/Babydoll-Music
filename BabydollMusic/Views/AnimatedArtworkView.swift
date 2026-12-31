@@ -180,6 +180,7 @@ struct DirectAnimatedArtworkVideo: View {
     let url: URL
     var isVisible: Bool = true
     var reflectionHeight: CGFloat = 0
+    var onVideoReady: (() -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var tuning = SplitHeroTuning.shared
@@ -214,7 +215,9 @@ struct DirectAnimatedArtworkVideo: View {
                                         sharedPlayer = player
                                     }
                                 },
-                                onReady: {}
+                                onReady: {
+                                    onVideoReady?()
+                                }
                             )
                             .id(url)
                             .frame(width: w, height: h)
@@ -359,6 +362,8 @@ private struct SharedPlayerMirrorView: UIViewRepresentable {
         let view = MirrorPlayerView()
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
+        view.clipsToBounds = true
+        view.layer.masksToBounds = true
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspectFill
         return view

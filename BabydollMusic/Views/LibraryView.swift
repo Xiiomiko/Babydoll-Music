@@ -57,7 +57,7 @@ struct LibraryView: View {
                         libraryNavRow(
                             title: userStore.t("Canciones", "Songs", "Músicas"),
                             icon: "headphones",
-                            count: yt.recentTracks.count,
+                            count: yt.recentTracks.filter { !$0.isMusicVideo }.count,
                             destination: YouTubeLibrarySongsView(),
                             showDivider: true
                         )
@@ -75,6 +75,14 @@ struct LibraryView: View {
                             icon: "music.note.list",
                             count: userStore.playlists.count,
                             destination: PlaylistsListView(),
+                            showDivider: true
+                        )
+
+                        libraryNavRow(
+                            title: userStore.t("Videos", "Videos", "Vídeos"),
+                            icon: "play.rectangle",
+                            count: yt.recentTracks.filter { $0.isMusicVideo }.count,
+                            destination: YouTubeLibraryVideosView(),
                             showDivider: true
                         )
 
@@ -214,17 +222,33 @@ struct LibraryView: View {
                                                 }
                                         }
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
-                                    Text(pl.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(userStore.t("Playlist", "Playlist", "Playlist"))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(pl.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(userStore.t("Playlist", "Playlist", "Playlist"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    userStore.deletePlaylist(id: pl.id)
+                                } label: {
+                                    Label {
+                                        Text(userStore.t("Eliminar playlist", "Delete Playlist", "Excluir playlist"))
+                                    } icon: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 14, weight: .medium))
+                                    }
+                                    .foregroundStyle(.red)
+                                }
+                                .tint(.red)
+                            }
                         }
 
                         ForEach(items) { tr in
@@ -243,18 +267,45 @@ struct LibraryView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
                                         .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
 
-                                    Text(tr.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(tr.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
 
-                                    Text(tr.artist)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                        Text(tr.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                let isHidden = userStore.isTrackIDNotRecommended(tr.id)
+                                Button {
+                                    userStore.toggleNotRecommendedTrack(tr)
+                                } label: {
+                                    Label(
+                                        isHidden
+                                            ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                            : userStore.t("No recomendar", "Suggest Less", "Sugerir menos"),
+                                        systemImage: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                                    )
+                                }
+                                Button(role: .destructive) {
+                                    yt.removeRecentTrack(id: tr.id)
+                                } label: {
+                                    Label {
+                                        Text(userStore.t("Eliminar de recientes", "Remove from Recents", "Remover dos recentes"))
+                                    } icon: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 14, weight: .medium))
+                                    }
+                                    .foregroundStyle(.red)
+                                }
+                                .tint(.red)
+                            }
                         }
                     }
                     .padding(.horizontal, 18)
@@ -262,18 +313,18 @@ struct LibraryView: View {
                 .padding(.top, 24)
             }
         } else {
-            let recentTracks: [PlayableTrack] = {
+            let recentPairs: [(albumID: String, track: PlayableTrack)] = {
                 let allNodes = catalog.albums + catalog.singlesAndEPs + catalog.collaborations
-                var tracks: [PlayableTrack] = []
+                var pairs: [(albumID: String, track: PlayableTrack)] = []
                 for id in userStore.recentAlbumIDs {
                     if let node = allNodes.first(where: { $0.id == id }),
                        let firstTrack = node.allTracksRecursive().first {
-                        tracks.append(firstTrack)
+                        pairs.append((albumID: id, track: firstTrack))
                     }
                 }
-                return Array(tracks.prefix(16))
+                return Array(pairs.prefix(16))
             }()
-            if !playlists.isEmpty || !recentTracks.isEmpty {
+            if !playlists.isEmpty || !recentPairs.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(userStore.t("Recientes", "Recently Added", "Recentes"))
                         .font(.system(size: 22, weight: .bold))
@@ -298,20 +349,37 @@ struct LibraryView: View {
                                                 }
                                         }
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
-                                    Text(pl.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(userStore.t("Playlist", "Playlist", "Playlist"))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(pl.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(userStore.t("Playlist", "Playlist", "Playlist"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    userStore.deletePlaylist(id: pl.id)
+                                } label: {
+                                    Label {
+                                        Text(userStore.t("Eliminar playlist", "Delete Playlist", "Excluir playlist"))
+                                    } icon: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 14, weight: .medium))
+                                    }
+                                    .foregroundStyle(.red)
+                                }
+                                .tint(.red)
+                            }
                         }
 
-                        ForEach(recentTracks) { tr in
+                        ForEach(recentPairs, id: \.albumID) { pair in
+                            let tr = pair.track
                             NavigationLink {
                                 RecentTrackDetailView(track: tr)
                             } label: {
@@ -327,18 +395,45 @@ struct LibraryView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
                                         .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
 
-                                    Text(tr.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(tr.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
 
-                                    Text(tr.artist)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                        Text(tr.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                let isAlbumHidden = userStore.isAlbumNotRecommended(pair.albumID)
+                                Button {
+                                    userStore.toggleNotRecommendedAlbum(pair.albumID)
+                                } label: {
+                                    Label(
+                                        isAlbumHidden
+                                            ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                            : userStore.t("No recomendar álbum", "Suggest Less Album", "Sugerir menos álbum"),
+                                        systemImage: isAlbumHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                                    )
+                                }
+                                Button(role: .destructive) {
+                                    userStore.removeRecentAlbum(pair.albumID)
+                                } label: {
+                                    Label {
+                                        Text(userStore.t("Eliminar de recientes", "Remove from Recents", "Remover dos recentes"))
+                                    } icon: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 14, weight: .medium))
+                                    }
+                                    .foregroundStyle(.red)
+                                }
+                                .tint(.red)
+                            }
                         }
                     }
                     .padding(.horizontal, 18)
@@ -905,10 +1000,14 @@ struct YouTubeLibrarySongsView: View {
     @State private var query = ""
     @State private var trackForPlaylist: PlayableTrack?
 
+    private var audioTracks: [PlayableTrack] {
+        yt.recentTracks.filter { !$0.isMusicVideo }
+    }
+
     private var filtered: [PlayableTrack] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return yt.recentTracks }
-        return yt.recentTracks.filter {
+        guard !q.isEmpty else { return audioTracks }
+        return audioTracks.filter {
             $0.title.localizedCaseInsensitiveContains(q)
                 || $0.artist.localizedCaseInsensitiveContains(q)
                 || $0.collectionTitle.localizedCaseInsensitiveContains(q)
@@ -917,7 +1016,7 @@ struct YouTubeLibrarySongsView: View {
 
     var body: some View {
         Group {
-            if yt.recentTracks.isEmpty {
+            if audioTracks.isEmpty {
                 ContentUnavailableView(
                     userStore.t("Sin canciones aún", "No Songs Yet", "Sem músicas ainda"),
                     systemImage: "headphones",
@@ -965,6 +1064,84 @@ struct YouTubeLibrarySongsView: View {
             text: $query,
             placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: userStore.t("Buscar canciones...", "Search songs...", "Buscar músicas...")
+        )
+        .sheet(item: $trackForPlaylist) { track in
+            PlaylistPickerSheet(track: track)
+        }
+    }
+}
+
+struct YouTubeLibraryVideosView: View {
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var yt = YouTubeMusicService.shared
+    @State private var query = ""
+    @State private var trackForPlaylist: PlayableTrack?
+
+    private var videoTracks: [PlayableTrack] {
+        yt.recentTracks.filter { $0.isMusicVideo }
+    }
+
+    private var filtered: [PlayableTrack] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return videoTracks }
+        return videoTracks.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || $0.artist.localizedCaseInsensitiveContains(q)
+                || $0.collectionTitle.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if videoTracks.isEmpty {
+                ContentUnavailableView(
+                    userStore.t("Sin videos aún", "No Videos Yet", "Sem vídeos ainda"),
+                    systemImage: "play.rectangle",
+                    description: Text(userStore.t(
+                        "Reproduce videos musicales en YouTube Music para verlos aquí.",
+                        "Play music videos in YouTube Music to see them here.",
+                        "Reproduza vídeos musicais no YouTube Music para vê-los aqui."
+                    ))
+                )
+            } else if filtered.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else {
+                List {
+                    ListPlayActionsRow(
+                        playTitle: userStore.t("Reproducir", "Play", "Tocar"),
+                        shuffleTitle: userStore.t("Aleatorio", "Shuffle", "Aleatório"),
+                        onShuffle: { player.playShuffled(list: filtered) },
+                        onPlay: { player.play(track: filtered[0], in: filtered) }
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 18, bottom: 10, trailing: 18))
+
+                    ForEach(filtered) { track in
+                        TrackRowView(
+                            track: track,
+                            showArtwork: true,
+                            onAddToPlaylist: { trackForPlaylist = track },
+                            onTap: { player.play(track: track, in: filtered) }
+                        )
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 14))
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 78 }
+                        .alignmentGuide(.listRowSeparatorTrailing) { d in d[.trailing] - 18 }
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 110) }
+                .trackDockScroll()
+            }
+        }
+        .barHeader(userStore.t("Videos", "Videos", "Vídeos"), hidesOnScroll: true)
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: userStore.t("Buscar videos...", "Search videos...", "Buscar vídeos...")
         )
         .sheet(item: $trackForPlaylist) { track in
             PlaylistPickerSheet(track: track)
@@ -1051,206 +1228,18 @@ struct YouTubeLibraryFavoritesView: View {
 }
 
 
-// MARK: - Apple Music–style Single-Song Album View for Biblioteca › Recientes
+// MARK: - Reuses YouTubeCollectionView (full colored album hero & controls) for Biblioteca › Recientes
 struct RecentTrackDetailView: View {
     let track: PlayableTrack
 
-    @EnvironmentObject private var catalog: CatalogService
-    @EnvironmentObject private var userStore: UserStore
-    @EnvironmentObject private var player: AudioPlayerManager
-    @ObservedObject private var downloader = YouTubeDirectDownloader.shared
-    @State private var trackForPlaylist: PlayableTrack?
-
-    private var matchingBabydollNode: CatalogNode? {
-        guard track.code != "yt" else { return nil }
-        let allNodes = catalog.albums + catalog.singlesAndEPs + catalog.collaborations
-        let col = track.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        for node in allNodes {
-            let tracks = node.allTracksRecursive()
-            if tracks.contains(where: { $0.id == track.id }) {
-                return node
-            }
-            if !col.isEmpty && node.displayTitle.lowercased() == col {
-                return node
-            }
-        }
-        return nil
-    }
-
-    private var formattedMinutes: String {
-        guard track.duration > 0 else { return "" }
-        let mins = max(1, Int((track.duration / 60.0).rounded()))
-        return mins == 1
-            ? userStore.t("1 minuto", "1 minute", "1 minuto")
-            : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos")
-    }
-
-    private var isDownloaded: Bool {
-        downloader.isDownloaded(track.id)
-    }
-
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
-                CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 10)
-                    .frame(width: 240, height: 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
-                    .shadow(color: .black.opacity(0.28), radius: 18, x: 0, y: 10)
-                    .padding(.top, 12)
-
-                VStack(spacing: 4) {
-                    Text(track.title)
-                        .font(.title2.weight(.bold))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-
-                    Text(track.artist)
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-
-                    if let year = track.year, !year.isEmpty {
-                        Text(year)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                // Apple Music–style action bar: Shuffle, Play, Download
-                HStack(spacing: 12) {
-                    Button {
-                        player.playShuffled(list: [track], applyShuffleFilter: false)
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 48, height: 48)
-                            .background(Color.primary.opacity(0.10), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        player.play(track: track, in: [track])
-                    } label: {
-                        Label(userStore.t("Reproducir", "Play", "Tocar"), systemImage: "play.fill")
-                            .font(.headline)
-                            .foregroundStyle(Color(UIColor.systemBackground))
-                            .padding(.horizontal, 28)
-                            .frame(height: 48)
-                            .background(Color.primary, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        if track.code == "yt" {
-                            downloader.downloadAndShare(track: track)
-                        } else {
-                            downloader.downloadBabydollTrack(track)
-                        }
-                    } label: {
-                        AppleMusicDownloadProgressIcon(
-                            isDownloading: downloader.isDownloading(track.id),
-                            isDownloaded: isDownloaded,
-                            progress: downloader.progress(for: track.id) ?? 0,
-                            size: 24
-                        )
-                        .frame(width: 48, height: 48)
-                        .background(Color.primary.opacity(0.10), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.top, 4)
-
-                // Single track row
-                VStack(spacing: 0) {
-                    Divider().padding(.horizontal, 18)
-
-                    HStack(spacing: 12) {
-                        Button {
-                            player.play(track: track, in: [track])
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text("1")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 20)
-
-                                Text(track.title)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Menu {
-                            TrackMenuContent(
-                                track: track,
-                                player: player,
-                                onPlay: { player.play(track: track, in: [track]) },
-                                onAddToPlaylist: { trackForPlaylist = track }
-                            )
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, height: 32)
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-
-                    Divider().padding(.horizontal, 18)
-                }
-                .padding(.top, 8)
-
-                // Metadata footer
-                VStack(alignment: .leading, spacing: 4) {
-                    let meta = [
-                        userStore.t("1 canción", "1 song", "1 música"),
-                        formattedMinutes
-                    ].filter { !$0.isEmpty }.joined(separator: ", ")
-                    Text(meta)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18)
-
-                // "Mostrar álbum completo" row (Apple Music style)
-                if let node = matchingBabydollNode {
-                    VStack(spacing: 0) {
-                        Divider().padding(.horizontal, 18)
-                        NavigationLink {
-                            DetailView(node: node)
-                        } label: {
-                            HStack {
-                                Text(userStore.t("Mostrar álbum completo", "Show Complete Album", "Mostrar álbum completo"))
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 14)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        Divider().padding(.horizontal, 18)
-                    }
-                    .padding(.top, 6)
-                }
-            }
-            .padding(.bottom, 120)
-        }
-        .trackDockScroll()
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $trackForPlaylist) { tr in
-            PlaylistPickerSheet(track: tr)
-        }
+        YouTubeCollectionView(
+            title: track.title,
+            artist: track.artist,
+            subtitle: track.year ?? "",
+            browseId: "",
+            coverURL: track.coverURL ?? track.thumbURL,
+            initialTracks: [track]
+        )
     }
 }

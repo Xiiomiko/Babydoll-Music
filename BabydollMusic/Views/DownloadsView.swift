@@ -115,15 +115,35 @@ struct DownloadsLibraryView: View {
         .navigationTitle(userStore.t("Descargas", "Downloads", "Downloads"))
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            if !modeTracks.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .destructive) {
-                        showClearConfirm = true
-                    } label: {
-                        Image(systemName: "trash")
-                            .foregroundStyle(.red)
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Toggle(isOn: $downloader.downloadLyricsEnabled) {
+                        Label(
+                            userStore.t(
+                                "Descargar letras sincronizadas",
+                                "Download Synced Lyrics",
+                                "Baixar letras sincronizadas"
+                            ),
+                            systemImage: "quote.bubble"
+                        )
                     }
-                    .tint(.red)
+                    if !modeTracks.isEmpty {
+                        Divider()
+                        Button(role: .destructive) {
+                            showClearConfirm = true
+                        } label: {
+                            Label {
+                                Text(userStore.t("Eliminar todo", "Delete All", "Excluir tudo"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .foregroundStyle(.red)
+                        }
+                        .tint(.red)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
             }
         }
@@ -191,8 +211,23 @@ struct DownloadsLibraryView: View {
 // MARK: - Downloaded Artwork Thumbnail (100% offline capable)
 private struct OfflineTrackArtwork: View {
     let record: DownloadedTrackRecord
-    let size: CGFloat
+    let width: CGFloat
+    let height: CGFloat
     var cornerRadius: CGFloat = 8
+
+    init(record: DownloadedTrackRecord, size: CGFloat, cornerRadius: CGFloat = 8) {
+        self.record = record
+        self.width = size
+        self.height = size
+        self.cornerRadius = cornerRadius
+    }
+
+    init(record: DownloadedTrackRecord, width: CGFloat, height: CGFloat, cornerRadius: CGFloat = 8) {
+        self.record = record
+        self.width = width
+        self.height = height
+        self.cornerRadius = cornerRadius
+    }
 
     var body: some View {
         if let localURL = YouTubeDirectDownloader.shared.localCoverURL(for: record.id),
@@ -200,11 +235,12 @@ private struct OfflineTrackArtwork: View {
             Image(uiImage: uiImg)
                 .resizable()
                 .scaledToFill()
-                .frame(width: size, height: size)
+                .frame(width: width, height: height)
+                .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
         } else {
             CachedCoverImage(url: record.track.thumbURL ?? record.track.coverURL, cornerRadius: cornerRadius)
-                .frame(width: size, height: size)
+                .frame(width: width, height: height)
         }
     }
 }
@@ -215,6 +251,7 @@ struct DownloadedSongsView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var query = ""
 
     var titleOverride: String? = nil
     var recordsOverride: [DownloadedTrackRecord]? = nil
@@ -222,10 +259,19 @@ struct DownloadedSongsView: View {
     private var records: [DownloadedTrackRecord] {
         let modeAll = downloader.downloadedTracks(for: modeStore.mode)
         let activeIDs = Set(modeAll.map(\.id))
+        let base: [DownloadedTrackRecord]
         if let recordsOverride {
-            return recordsOverride.filter { activeIDs.contains($0.id) }
+            base = recordsOverride.filter { activeIDs.contains($0.id) }
+        } else {
+            base = modeAll.filter { !isDownloadedVideo($0) }
         }
-        return modeAll.filter { !isDownloadedVideo($0) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.track.title.localizedCaseInsensitiveContains(q)
+                || $0.track.artist.localizedCaseInsensitiveContains(q)
+                || $0.track.collectionTitle.localizedCaseInsensitiveContains(q)
+        }
     }
 
     private var tracks: [PlayableTrack] {
@@ -306,7 +352,6 @@ struct DownloadedSongsView: View {
                             Text(userStore.t("Eliminar", "Delete", "Excluir"))
                         } icon: {
                             Image(systemName: "trash")
-                                .foregroundStyle(.red)
                         }
                     }
                 }
@@ -318,15 +363,23 @@ struct DownloadedSongsView: View {
                             Text(userStore.t("Eliminar descarga", "Remove Download", "Remover download"))
                         } icon: {
                             Image(systemName: "trash")
-                                .foregroundStyle(.red)
+                                .font(.system(size: 14, weight: .medium))
                         }
+                        .foregroundStyle(.red)
                     }
+                    .tint(.red)
                 }
             }
         }
         .listStyle(.plain)
         .trackDockScroll()
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: userStore.t("Filtrar canciones", "Filter songs", "Filtrar músicas")
+        )
         .navigationTitle(titleOverride ?? userStore.t("Canciones", "Songs", "Músicas"))
+        .navigationBarTitleDisplayMode(.large)
     }
 
     private func formatSize(_ bytes: Int64) -> String {
@@ -340,9 +393,17 @@ struct DownloadedVideosView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var query = ""
 
     private var records: [DownloadedTrackRecord] {
-        downloader.downloadedTracks(for: modeStore.mode).filter { isDownloadedVideo($0) }
+        let base = downloader.downloadedTracks(for: modeStore.mode).filter { isDownloadedVideo($0) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.track.title.localizedCaseInsensitiveContains(q)
+                || $0.track.artist.localizedCaseInsensitiveContains(q)
+                || $0.track.collectionTitle.localizedCaseInsensitiveContains(q)
+        }
     }
 
     private var tracks: [PlayableTrack] {
@@ -364,7 +425,7 @@ struct DownloadedVideosView: View {
                         player.play(track: rec.track, in: tracks)
                     } label: {
                         HStack(spacing: 12) {
-                            OfflineTrackArtwork(record: rec, size: 54, cornerRadius: 8)
+                            OfflineTrackArtwork(record: rec, width: 86, height: 48, cornerRadius: 6)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(rec.track.title)
                                     .font(.body)
@@ -394,7 +455,6 @@ struct DownloadedVideosView: View {
                                 Text(userStore.t("Eliminar", "Delete", "Excluir"))
                             } icon: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
                             }
                         }
                     }
@@ -406,16 +466,24 @@ struct DownloadedVideosView: View {
                                 Text(userStore.t("Eliminar video", "Remove Video", "Remover vídeo"))
                             } icon: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
+                                    .font(.system(size: 14, weight: .medium))
                             }
+                            .foregroundStyle(.red)
                         }
+                        .tint(.red)
                     }
                 }
             }
         }
         .listStyle(.plain)
         .trackDockScroll()
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: userStore.t("Filtrar videos", "Filter videos", "Filtrar vídeos")
+        )
         .navigationTitle(userStore.t("Videos", "Videos", "Vídeos"))
+        .navigationBarTitleDisplayMode(.large)
     }
 
     private func formatSize(_ bytes: Int64) -> String {
@@ -428,6 +496,7 @@ struct DownloadedAlbumsView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var query = ""
 
     private struct AlbumGroup: Identifiable {
         let id: String
@@ -439,7 +508,7 @@ struct DownloadedAlbumsView: View {
     private var groups: [AlbumGroup] {
         let audio = downloader.downloadedTracks(for: modeStore.mode).filter { !isDownloadedVideo($0) }
         let dict = Dictionary(grouping: audio) { $0.albumGroupKey }
-        return dict.map { key, recs in
+        let all = dict.map { key, recs in
             let sorted = recs.sorted {
                 if $0.track.rawPos != $1.track.rawPos && $0.track.rawPos > 0 && $1.track.rawPos > 0 {
                     return $0.track.rawPos < $1.track.rawPos
@@ -456,6 +525,12 @@ struct DownloadedAlbumsView: View {
             )
         }
         .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || $0.artist.localizedCaseInsensitiveContains(q)
+        }
     }
 
     private let columns = [
@@ -504,9 +579,11 @@ struct DownloadedAlbumsView: View {
                                     Text(userStore.t("Eliminar álbum", "Remove Album", "Remover álbum"))
                                 } icon: {
                                     Image(systemName: "trash")
-                                        .foregroundStyle(.red)
+                                        .font(.system(size: 14, weight: .medium))
                                 }
+                                .foregroundStyle(.red)
                             }
+                            .tint(.red)
                         }
                     }
                 }
@@ -516,7 +593,13 @@ struct DownloadedAlbumsView: View {
             }
         }
         .trackDockScroll()
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: userStore.t("Filtrar álbumes", "Filter albums", "Filtrar álbuns")
+        )
         .navigationTitle(userStore.t("Álbumes", "Albums", "Álbuns"))
+        .navigationBarTitleDisplayMode(.large)
     }
 }
 
@@ -525,6 +608,7 @@ struct DownloadedArtistsView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var query = ""
 
     private struct ArtistGroup: Identifiable {
         let id: String
@@ -537,11 +621,14 @@ struct DownloadedArtistsView: View {
         let dict = Dictionary(grouping: audio) {
             $0.track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return dict.compactMap { key, recs in
+        let all = dict.compactMap { key, recs in
             let name = key.isEmpty ? userStore.t("Artista desconocido", "Unknown Artist", "Artista desconhecido") : key
             return ArtistGroup(id: name, name: name, records: recs)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.name.localizedCaseInsensitiveContains(q) }
     }
 
     var body: some View {
@@ -579,7 +666,6 @@ struct DownloadedArtistsView: View {
                                 Text(userStore.t("Eliminar", "Delete", "Excluir"))
                             } icon: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
                             }
                         }
                     }
@@ -591,16 +677,24 @@ struct DownloadedArtistsView: View {
                                 Text(userStore.t("Eliminar descargas", "Remove Downloads", "Remover downloads"))
                             } icon: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
+                                    .font(.system(size: 14, weight: .medium))
                             }
+                            .foregroundStyle(.red)
                         }
+                        .tint(.red)
                     }
                 }
             }
         }
         .listStyle(.plain)
         .trackDockScroll()
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: userStore.t("Filtrar artistas", "Filter artists", "Filtrar artistas")
+        )
         .navigationTitle(userStore.t("Artistas", "Artists", "Artistas"))
+        .navigationBarTitleDisplayMode(.large)
     }
 }
 
@@ -609,6 +703,7 @@ struct DownloadedPlaylistsView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var query = ""
 
     private struct PlaylistGroup: Identifiable {
         let id: String
@@ -621,10 +716,13 @@ struct DownloadedPlaylistsView: View {
             !($0.playlistTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
         let dict = Dictionary(grouping: withPlaylist) { $0.playlistTitle ?? "" }
-        return dict.map { title, recs in
+        let all = dict.map { title, recs in
             PlaylistGroup(id: title, title: title, records: recs)
         }
         .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(q) }
     }
 
     var body: some View {
@@ -662,7 +760,6 @@ struct DownloadedPlaylistsView: View {
                                 Text(userStore.t("Eliminar", "Delete", "Excluir"))
                             } icon: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
                             }
                         }
                     }
@@ -674,15 +771,23 @@ struct DownloadedPlaylistsView: View {
                                 Text(userStore.t("Eliminar playlist", "Remove Playlist", "Remover playlist"))
                             } icon: {
                                 Image(systemName: "trash")
-                                    .foregroundStyle(.red)
+                                    .font(.system(size: 14, weight: .medium))
                             }
+                            .foregroundStyle(.red)
                         }
+                        .tint(.red)
                     }
                 }
             }
         }
         .listStyle(.plain)
         .trackDockScroll()
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: userStore.t("Filtrar playlists", "Filter playlists", "Filtrar playlists")
+        )
         .navigationTitle(userStore.t("Playlists", "Playlists", "Playlists"))
+        .navigationBarTitleDisplayMode(.large)
     }
 }

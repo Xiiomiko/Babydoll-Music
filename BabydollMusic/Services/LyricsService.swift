@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 /// Exact syllable timing inside a word (used by Apple Music TTML & LyricsPlus V2).
-struct LyricSyllable: Identifiable, Equatable {
+struct LyricSyllable: Identifiable, Equatable, Codable {
     let id: Int
     let start: Double
     let end: Double
@@ -10,7 +10,7 @@ struct LyricSyllable: Identifiable, Equatable {
     let charCount: Int
 }
 
-struct LyricWord: Identifiable, Equatable {
+struct LyricWord: Identifiable, Equatable, Codable {
     let id: Int
     /// Timestamp in seconds when the word begins.
     let time: Double
@@ -79,7 +79,7 @@ struct LyricWordTiming {
     }
 }
 
-struct LyricLine: Identifiable, Equatable {
+struct LyricLine: Identifiable, Equatable, Codable {
     let id: Int
     /// Timestamp in seconds for synced lyrics; nil for plain unsynced lyrics.
     let time: Double?
@@ -358,9 +358,87 @@ final class LyricsService: ObservableObject {
         cache[trackID]
     }
 
+    // MARK: - Offline Lyrics Storage (synced word/syllable JSON + manual sync offset)
+
+    private struct OfflineLyricsPayload: Codable {
+        let lines: [LyricLine]
+        let isSynced: Bool
+        let isELRC: Bool
+        let isKaraokeForInstrumental: Bool
+        let syncOffset: Double?
+    }
+
+    private var offlineLyricsFolderURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("Babydoll Downloads", isDirectory: true)
+            .appendingPathComponent(".lyrics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func sanitizedLyricsFileName(for trackID: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        let clean = trackID.components(separatedBy: forbidden).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (clean.isEmpty ? "track" : clean) + ".lyrics.json"
+    }
+
+    private func offlineLyricsURL(for trackID: String) -> URL {
+        offlineLyricsFolderURL.appendingPathComponent(sanitizedLyricsFileName(for: trackID))
+    }
+
+    func hasOfflineLyrics(for trackID: String) -> Bool {
+        FileManager.default.fileExists(atPath: offlineLyricsURL(for: trackID).path)
+    }
+
+    func saveOfflineLyrics(_ state: LyricsState, for trackID: String) {
+        guard case let .loaded(lines, isSynced, isELRC, isKaraokeForInstrumental) = state, !lines.isEmpty else {
+            return
+        }
+        let payload = OfflineLyricsPayload(
+            lines: lines,
+            isSynced: isSynced,
+            isELRC: isELRC,
+            isKaraokeForInstrumental: isKaraokeForInstrumental,
+            syncOffset: syncOffsets[trackID]
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: offlineLyricsURL(for: trackID), options: .atomic)
+        }
+    }
+
+    func loadOfflineLyrics(for trackID: String) -> LyricsState? {
+        let url = offlineLyricsURL(for: trackID)
+        guard let data = try? Data(contentsOf: url),
+              let payload = try? JSONDecoder().decode(OfflineLyricsPayload.self, from: data),
+              !payload.lines.isEmpty else {
+            return nil
+        }
+        if let savedOffset = payload.syncOffset, syncOffsets[trackID] == nil, abs(savedOffset) >= 0.01 {
+            syncOffsets[trackID] = savedOffset
+            UserDefaults.standard.set(syncOffsets, forKey: syncOffsetsKey)
+        }
+        return .loaded(
+            lines: payload.lines,
+            isSynced: payload.isSynced,
+            isELRC: payload.isELRC,
+            isKaraokeForInstrumental: payload.isKaraokeForInstrumental
+        )
+    }
+
+    func deleteOfflineLyrics(for trackID: String) {
+        let url = offlineLyricsURL(for: trackID)
+        try? FileManager.default.removeItem(at: url)
+    }
+
     func fetchLyrics(for track: PlayableTrack, duration: Double) async -> LyricsState {
         if let existing = cache[track.id] {
             return existing
+        }
+
+        if let offline = loadOfflineLyrics(for: track.id) {
+            cache[track.id] = offline
+            return offline
         }
 
         if Self.isLyricsDisabledAlbum(track.collectionTitle) {

@@ -76,6 +76,88 @@ struct BabydollMusicApp: App {
                         userStore.refreshShuffleTree(from: catalogService)
                     }
                 }
+                .onOpenURL { url in
+                    handleDeepLink(url)
+                }
+        }
+    }
+
+    @MainActor
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == BabydollDeepLink.scheme,
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return
+        }
+        let query = Dictionary(
+            (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let host = (comps.host ?? "").lowercased()
+        let router = AppNavigationRouter.shared
+
+        switch host {
+        case "artist":
+            let name = query["name"] ?? ""
+            guard !name.isEmpty else { return }
+            let browseId = (query["id"]?.isEmpty == false) ? query["id"] : nil
+            AppModeStore.shared.mode = .youtube
+            router.pendingYTArtist = YouTubeArtistRef(
+                id: browseId ?? "dl_art_\(name.lowercased())",
+                name: name,
+                browseId: browseId,
+                avatarURL: nil
+            )
+
+        case "album":
+            let browseId = query["id"] ?? ""
+            guard !browseId.isEmpty else { return }
+            let title = query["title"] ?? ""
+            let artist = query["artist"] ?? ""
+            AppModeStore.shared.mode = .youtube
+            router.pendingYTAlbum = YouTubeAlbumRoute(
+                title: title,
+                artist: artist,
+                subtitle: artist,
+                browseId: browseId,
+                coverURL: nil
+            )
+
+        case "track":
+            let code = query["code"] ?? ""
+            let msg = query["msg"] ?? ""
+            let id = query["id"] ?? ""
+            let title = query["title"] ?? ""
+            let artist = query["artist"] ?? ""
+            let album = query["album"] ?? ""
+            let rawPos = Int(query["pos"] ?? "0") ?? 0
+            let isVideo = query["video"] == "1"
+
+            if code == "yt", !msg.isEmpty {
+                AppModeStore.shared.mode = .youtube
+                let ytTrack = PlayableTrack(
+                    id: id.isEmpty ? "yt_\(msg)" : id,
+                    code: "yt",
+                    rawPos: rawPos,
+                    msgID: msg,
+                    title: title.isEmpty ? "YouTube Music" : title,
+                    artist: artist,
+                    collectionTitle: isVideo ? "Video musical" : (album.isEmpty ? "YouTube Music" : album),
+                    year: nil,
+                    duration: 0,
+                    coverURL: URL(string: "https://i.ytimg.com/vi/\(msg)/hqdefault.jpg"),
+                    thumbURL: URL(string: "https://i.ytimg.com/vi/\(msg)/mqdefault.jpg"),
+                    isExplicit: nil
+                )
+                player.play(track: ytTrack, in: [ytTrack])
+            } else if !id.isEmpty {
+                AppModeStore.shared.mode = .babydoll
+                if let match = catalogService.allTracks.first(where: { $0.id == id || ($0.code == code && rawPos > 0 && $0.rawPos == rawPos) }) {
+                    player.play(track: match, in: [match])
+                }
+            }
+
+        default:
+            break
         }
     }
 }

@@ -351,10 +351,17 @@ struct ArianaHeroUploadSheet: View {
                             statusMessage = "Video eliminado. Se mostrará la foto normal."
                             isError = false
                         } label: {
-                            Label("Quitar video personalizado", systemImage: "trash")
-                                .font(.subheadline.weight(.medium))
-                                .padding(.top, 6)
+                            Label {
+                                Text("Quitar video personalizado")
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.red)
+                            .padding(.top, 6)
                         }
+                        .tint(.red)
                         .disabled(isSaving)
                     }
                 }
@@ -583,10 +590,17 @@ struct ArtistLogoUploadSheet: View {
                             statusMessage = "Logo eliminado. Volverá el texto normal."
                             isError = false
                         } label: {
-                            Label("Quitar logo personalizado", systemImage: "trash")
-                                .font(.subheadline.weight(.medium))
-                                .padding(.top, 6)
+                            Label {
+                                Text("Quitar logo personalizado")
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.red)
+                            .padding(.top, 6)
                         }
+                        .tint(.red)
                         .disabled(isSaving)
                     }
                 }

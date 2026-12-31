@@ -1990,6 +1990,22 @@ struct TrackMenuContent: View {
             }
         }
 
+        Section {
+            let isHidden = userStore.isTrackIDNotRecommended(track.id)
+            Button {
+                userStore.toggleNotRecommendedTrack(track)
+            } label: {
+                Label(
+                    isHidden
+                        ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                        : (track.isMusicVideo
+                            ? userStore.t("No recomendar este video", "Suggest Less Like This Video", "Sugerir menos este vídeo")
+                            : userStore.t("No recomendar esta canción", "Suggest Less Like This", "Sugerir menos esta música")),
+                    systemImage: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                )
+            }
+        }
+
         if let onRemoveFromPlaylist {
             Section {
                 Button(role: .destructive, action: onRemoveFromPlaylist) {
@@ -2038,28 +2054,31 @@ struct TrackRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             if showArtwork {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "star.fill")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04).opacity(userStore.isFavorite(track.id) ? 1.0 : 0.0))
-                        .frame(width: 10, alignment: .center)
-                        .offset(x: -5)
+                        .foregroundStyle(
+                            useVibrancy
+                                ? Color.white.opacity(userStore.isFavorite(track.id) ? 0.60 : 0.0)
+                                : Color(red: 1.0, green: 0.84, blue: 0.04).opacity(userStore.isFavorite(track.id) ? 1.0 : 0.0)
+                        )
+                        .blendMode(useVibrancy ? .plusLighter : .normal)
+                        .frame(width: 12, alignment: .center)
 
                     CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                         .frame(width: 48, height: 48)
                 }
             } else if let indexNumber {
                 HStack(spacing: 4) {
-                    if userStore.isFavorite(track.id) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
-                            .frame(width: 10, alignment: .center)
-                            .offset(x: -5)
-                    } else {
-                        Color.clear
-                            .frame(width: 10, height: 10)
-                    }
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(
+                            useVibrancy
+                                ? Color.white.opacity(userStore.isFavorite(track.id) ? 0.60 : 0.0)
+                                : Color(red: 1.0, green: 0.84, blue: 0.04).opacity(userStore.isFavorite(track.id) ? 1.0 : 0.0)
+                        )
+                        .blendMode(useVibrancy ? .plusLighter : .normal)
+                        .frame(width: 12, alignment: .center)
                     Text("\(indexNumber)")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.55))

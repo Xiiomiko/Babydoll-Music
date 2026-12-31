@@ -248,12 +248,15 @@ struct YouTubeHomeView: View {
     }
 
     private func albumHeroSection(title: String, items: [YouTubeCollectionItem]) -> some View {
+        let visibleItems = items.filter { !userStore.isAlbumNotRecommended($0.browseId) }
+        return Group {
+        if !visibleItems.isEmpty {
         VStack(alignment: .leading, spacing: 13) {
             sectionHeader(title, showChevron: false)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(items) { item in
+                    ForEach(visibleItems) { item in
                         let zoomID = "yt_hero_\(title)_\(item.browseId)"
                         NavigationLink {
                             YouTubeCollectionView(
@@ -269,20 +272,38 @@ struct YouTubeHomeView: View {
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
                         .albumZoomSource(id: zoomID, in: albumZoomNS)
+                        .contextMenu {
+                            let isHidden = userStore.isAlbumNotRecommended(item.browseId)
+                            Button {
+                                userStore.toggleNotRecommendedAlbum(item.browseId)
+                            } label: {
+                                Label(
+                                    isHidden
+                                        ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                        : userStore.t("No recomendar este álbum", "Suggest Less Like This Album", "Sugerir menos este álbum"),
+                                    systemImage: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                                )
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 18)
             }
         }
+        }
+        }
     }
 
     private func albumCompactSection(title: String, items: [YouTubeCollectionItem], showFavoriteBadge: Bool) -> some View {
+        let visibleItems = items.filter { showFavoriteBadge || !userStore.isAlbumNotRecommended($0.browseId) }
+        return Group {
+        if !visibleItems.isEmpty {
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader(title, showChevron: false)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 13) {
-                    ForEach(items) { item in
+                    ForEach(visibleItems) { item in
                         let zoomID = "yt_compact_\(title)_\(item.browseId)"
                         NavigationLink {
                             YouTubeCollectionView(
@@ -463,12 +484,17 @@ struct YouTubeHomeView: View {
                 .padding(.horizontal, 18)
             }
         }
+        }
+        }
     }
 
     private func compactSection(title: String, tracks: [PlayableTrack]) -> some View {
+        let visibleTracks = tracks.filter { !userStore.isTrackNotRecommended($0) }
+        return Group {
+        if !visibleTracks.isEmpty {
         VStack(alignment: .leading, spacing: 12) {
             NavigationLink {
-                YouTubeShelfListView(title: title, tracks: tracks)
+                YouTubeShelfListView(title: title, tracks: visibleTracks)
             } label: {
                 sectionHeader(title)
             }
@@ -476,7 +502,7 @@ struct YouTubeHomeView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 13) {
-                    ForEach(tracks) { track in
+                    ForEach(visibleTracks) { track in
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             yt.recordRecentTrack(track)
@@ -492,6 +518,8 @@ struct YouTubeHomeView: View {
                 }
                 .padding(.horizontal, 18)
             }
+        }
+        }
         }
     }
 
@@ -530,6 +558,19 @@ struct YouTubeHomeView: View {
 
     @ViewBuilder
     private func trackContextMenu(track: PlayableTrack) -> some View {
+        let isHidden = userStore.isTrackIDNotRecommended(track.id)
+        Button {
+            userStore.toggleNotRecommendedTrack(track)
+        } label: {
+            Label(
+                isHidden
+                    ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                    : (track.isMusicVideo
+                        ? userStore.t("No recomendar este video", "Suggest Less Like This Video", "Sugerir menos este vídeo")
+                        : userStore.t("No recomendar esta canción", "Suggest Less Like This", "Sugerir menos esta música")),
+                systemImage: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+            )
+        }
         Button {
             router.pendingYTArtist = YouTubeArtistRef(
                 id: "ctx_art_\(track.artist.lowercased())",
@@ -610,7 +651,7 @@ private struct YouTubeShelfListView: View {
             }
             .padding(.vertical, 12)
         }
-        .background(Color(white: 0.06).ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.large)
         .navigationDestination(item: $selectedArtist) { artist in
@@ -881,6 +922,8 @@ struct InlineArtistHeroArtwork: View {
     var animatedVideoURL: URL? = nil
     var height: CGFloat = 500
 
+    @State private var isVideoReady = false
+
     var body: some View {
         GeometryReader { geo in
             let minY = geo.frame(in: .global).minY
@@ -926,18 +969,29 @@ struct InlineArtistHeroArtwork: View {
                 } else if let animatedVideoURL {
                     let videoTotalH = stretchHeight + CGFloat(SplitHeroTuning.shared.reflectionHeight)
                     let videoMaskStart = (stretchHeight * 0.96) / max(1, videoTotalH)
-                    // Keep the static cover image underneath so reopening never flashes blank while video loads.
+                    // Show static cover only until the video renders its first frame so it never flashes blank
+                    // AND never bleeds through the video's bottom fade mask as a ghost/double image.
                     if let imageURL {
                         DirectMirroredStaticArtwork(url: imageURL, reflectionHeight: reflectionH)
+                            .id("static_\(imageURL.absoluteString)")
                             .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
-                            .opacity(fadeOpacity)
+                            .opacity(isVideoReady ? 0.0 : fadeOpacity)
                     }
                     // Apply fadeOpacity ONLY to the video layer underneath so the CABackdropLayer
                     // inside UniformBlurView never sits inside an ancestor with alpha < 1.0
                     // (which dropped the blur midway through the scroll right as fade began).
-                    DirectAnimatedArtworkVideo(url: animatedVideoURL, reflectionHeight: reflectionH)
-                        .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
-                        .opacity(fadeOpacity)
+                    DirectAnimatedArtworkVideo(
+                        url: animatedVideoURL,
+                        reflectionHeight: reflectionH,
+                        onVideoReady: {
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                isVideoReady = true
+                            }
+                        }
+                    )
+                    .id("video_\(animatedVideoURL.absoluteString)")
+                    .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
+                    .opacity(fadeOpacity)
 
                     UniformBlurView(maxBlurRadius: 24.0, progress: smoothBlurT)
                         .frame(width: geo.size.width, height: videoTotalH, alignment: .top)
@@ -957,6 +1011,9 @@ struct InlineArtistHeroArtwork: View {
             .preference(key: ArtistHeroScrollUpKey.self, value: scrollUp)
         }
         .frame(height: height)
+        .onChange(of: animatedVideoURL) { _, _ in
+            isVideoReady = false
+        }
         .animation(.easeInOut(duration: 0.25), value: imageURL)
         .allowsHitTesting(false)
     }
@@ -1019,20 +1076,23 @@ struct YouTubeArtistView: View {
         ZStack(alignment: .top) {
             let activeHeroVideoURL: URL? = heroVideoStore.customHeroURL(for: resolvedName) ?? (userStore.animatedArtworkMode != .off ? animatedHeroURL : nil)
 
+            let heroBannerURL = heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? fallbackAvatarURL
             ArtistSolidBottomBackground(
-                imageURL: heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? fallbackAvatarURL,
+                imageURL: heroBannerURL,
                 videoURL: activeHeroVideoURL
             )
+            .id("yt_artist_bg_\(resolvedName)_\(activeHeroVideoURL?.absoluteString ?? heroBannerURL?.absoluteString ?? "")")
             .ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 24) {
                     ZStack(alignment: .bottom) {
                         InlineArtistHeroArtwork(
-                            imageURL: heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? fallbackAvatarURL,
+                            imageURL: heroBannerURL,
                             animatedVideoURL: activeHeroVideoURL,
                             height: 500
                         )
+                        .id("yt_artist_hero_\(resolvedName)_\(activeHeroVideoURL?.absoluteString ?? heroBannerURL?.absoluteString ?? "")")
 
                         heroTitleAndButtons
                             .padding(.bottom, 12)
@@ -1069,12 +1129,13 @@ struct YouTubeArtistView: View {
                     }
                     .padding(.top, 20)
                 } else if let page {
-                    if !page.topSongs.isEmpty {
+                    let visibleTopSongs = page.topSongs.filter { !userStore.isTrackNotRecommended($0) }
+                    if !visibleTopSongs.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             NavigationLink {
                                 YouTubeArtistAllTracksView(
                                     title: userStore.t("Top Canciones", "Top Songs", "Principais músicas"),
-                                    tracks: page.topSongs
+                                    tracks: visibleTopSongs
                                 )
                             } label: {
                                 artistSectionHeader(userStore.t("Top Canciones", "Top Songs", "Principais músicas"))
@@ -1082,7 +1143,7 @@ struct YouTubeArtistView: View {
                             .buttonStyle(.plain)
 
                             LazyVStack(spacing: 0) {
-                                let displayedTopSongs = Array(page.topSongs.prefix(10))
+                                let displayedTopSongs = Array(visibleTopSongs.prefix(10))
                                 ForEach(Array(displayedTopSongs.enumerated()), id: \.element.id) { index, track in
                                     YouTubeTrackRow(
                                         track: track,
@@ -1105,43 +1166,47 @@ struct YouTubeArtistView: View {
                         }
                     }
 
-                    if !page.albums.isEmpty {
+                    let visibleAlbums = page.albums.filter { !userStore.isAlbumNotRecommended($0.browseId) }
+                    if !visibleAlbums.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             NavigationLink {
                                 YouTubeArtistCollectionGridView(
                                     title: userStore.t("Álbumes", "Albums", "Álbuns"),
                                     artistName: page.name,
-                                    items: page.albums
+                                    items: visibleAlbums
                                 )
                             } label: {
                                 artistSectionHeader(userStore.t("Álbumes", "Albums", "Álbuns"))
                             }
                             .buttonStyle(.plain)
 
-                            collectionShelf(page.albums, artistName: page.name, sectionID: "albums")
+                            collectionShelf(visibleAlbums, artistName: page.name, sectionID: "albums")
                         }
                     }
 
-                    if !page.singlesAndEPs.isEmpty {
+                    let visibleSingles = page.singlesAndEPs.filter { !userStore.isAlbumNotRecommended($0.browseId) }
+                    if !visibleSingles.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             NavigationLink {
                                 YouTubeArtistCollectionGridView(
                                     title: userStore.t("Sencillos y EPs", "Singles & EPs", "Singles e EPs"),
                                     artistName: page.name,
-                                    items: page.singlesAndEPs
+                                    items: visibleSingles
                                 )
                             } label: {
                                 artistSectionHeader(userStore.t("Sencillos y EPs", "Singles & EPs", "Singles e EPs"))
                             }
                             .buttonStyle(.plain)
 
-                            collectionShelf(page.singlesAndEPs, artistName: page.name, sectionID: "singles")
+                            collectionShelf(visibleSingles, artistName: page.name, sectionID: "singles")
                         }
                     }
 
                     let artistVideosList: [PlayableTrack] = {
                         var seen = Set<String>()
-                        return (page.videos + fallbackArtistVideos).filter { seen.insert($0.id).inserted }
+                        return (page.videos + fallbackArtistVideos)
+                            .filter { seen.insert($0.id).inserted }
+                            .filter { !userStore.isTrackNotRecommended($0) }
                     }()
                     if !artistVideosList.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
@@ -1547,7 +1612,18 @@ struct YouTubeArtistView: View {
                                 systemImage: yt.isFavoriteAlbum(browseId: item.browseId) ? "star.fill" : "star"
                             )
                         }
-                        if !item.browseId.isEmpty, let url = URL(string: "https://music.youtube.com/browse/\(item.browseId)") {
+                        let isAlbumHidden = userStore.isAlbumNotRecommended(item.browseId)
+                        Button {
+                            userStore.toggleNotRecommendedAlbum(item.browseId)
+                        } label: {
+                            Label(
+                                isAlbumHidden
+                                    ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                    : userStore.t("No recomendar este álbum", "Suggest Less Like This Album", "Sugerir menos este álbum"),
+                                systemImage: isAlbumHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                            )
+                        }
+                        if !item.browseId.isEmpty, let url = BabydollDeepLink.album(browseId: item.browseId, title: item.title, artist: artistName) {
                             ShareLink(item: url, message: Text(artistName.isEmpty ? item.title : "\(item.title) — \(artistName)")) {
                                 Label(userStore.t("Compartir", "Share", "Compartilhar"), systemImage: "square.and.arrow.up")
                             }
@@ -1612,6 +1688,17 @@ struct YouTubeArtistView: View {
                             YouTubeDirectDownloader.shared.downloadAndShare(track: video)
                         } label: {
                             Label(userStore.t("Descargar video", "Download Video", "Baixar vídeo"), systemImage: "arrow.down.circle")
+                        }
+                        let isVideoHidden = userStore.isTrackIDNotRecommended(video.id)
+                        Button {
+                            userStore.toggleNotRecommendedTrack(video)
+                        } label: {
+                            Label(
+                                isVideoHidden
+                                    ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                    : userStore.t("No recomendar este video", "Suggest Less Like This Video", "Sugerir menos este vídeo"),
+                                systemImage: isVideoHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                            )
                         }
                     }
                 }
@@ -1725,16 +1812,24 @@ struct YouTubeCollectionView: View {
         artist: String,
         subtitle: String,
         browseId: String,
-        coverURL: URL?
+        coverURL: URL?,
+        initialTracks: [PlayableTrack]? = nil
     ) {
         self.title = title
         self.artist = artist
         self.subtitle = subtitle
         self.browseId = browseId
         self.coverURL = coverURL
-        let cached = YouTubeMusicService.shared.cachedCollectionTracks(for: browseId) ?? []
-        _tracks = State(initialValue: cached)
-        _isLoading = State(initialValue: cached.isEmpty)
+        let seed: [PlayableTrack]
+        if let initialTracks, !initialTracks.isEmpty {
+            seed = initialTracks
+        } else if !browseId.isEmpty {
+            seed = YouTubeMusicService.shared.cachedCollectionTracks(for: browseId) ?? []
+        } else {
+            seed = []
+        }
+        _tracks = State(initialValue: seed)
+        _isLoading = State(initialValue: seed.isEmpty && !browseId.isEmpty)
     }
     @State private var trackForPlaylist: PlayableTrack?
     @ObservedObject private var heroTuning = SplitHeroTuning.shared
@@ -1882,6 +1977,7 @@ struct YouTubeCollectionView: View {
                         imageURL: coverURL,
                         videoURL: heroVideoURL
                     )
+                    .id("yt_bg_\(browseId)_\(heroVideoURL?.absoluteString ?? coverURL?.absoluteString ?? "")")
                 } else {
                     DynamicAmbientBackground(
                         url: coverURL,
@@ -1906,6 +2002,7 @@ struct YouTubeCollectionView: View {
                                 animatedVideoURL: heroVideoURL,
                                 height: CGFloat(heroTuning.heroHeight)
                             )
+                            .id("yt_hero_\(browseId)_\(heroVideoURL?.absoluteString ?? coverURL?.absoluteString ?? "")")
                             .overlay(alignment: .top) {
                                 // Smooth rise using the EXACT sampled album background color (never black!)
                                 if heroTuning.scrimOpacity > 0.005 {
@@ -1943,7 +2040,7 @@ struct YouTubeCollectionView: View {
                                         )
                                     } label: {
                                         Text(displayedArtist)
-                                            .font(.system(size: 18, weight: .medium))
+                                            .font(.system(size: 20, weight: .regular))
                                             .foregroundStyle(.white)
                                             .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.85), radius: CGFloat(heroTuning.textShadowRadius * 0.75), x: 0, y: 1)
                                             .blendMode(.plusLighter)
@@ -1972,7 +2069,7 @@ struct YouTubeCollectionView: View {
                                 }
                             }
                             .padding(.bottom, 8)
-                            .offset(y: CGFloat(heroTuning.textOffsetY) - 28)
+                            .offset(y: CGFloat(heroTuning.textOffsetY) + 20)
                         }
                     }
 
@@ -2083,7 +2180,7 @@ struct YouTubeCollectionView: View {
                         .offset(y: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) : 0)
                     }
                 }
-                .padding(.top, hasAnimatedHero ? -28 : 18)
+                .padding(.top, hasAnimatedHero ? 20 : 18)
 
                 if let desc = albumDescription, !desc.isEmpty {
                     AlbumDescriptionPreviewView(
@@ -2095,6 +2192,14 @@ struct YouTubeCollectionView: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showAlbumDescriptionSheet = true
                     }
+                } else {
+                    Divider()
+                        .overlay(Color.white.opacity(0.14))
+                        .blendMode(.plusLighter)
+                        .padding(.horizontal, 20)
+                        .padding(.top, hasAnimatedHero ? 6 : 12)
+                        .padding(.bottom, -12)
+                        .offset(y: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) + 8 : 0)
                 }
 
                 if isLoading && tracks.isEmpty {
@@ -2276,7 +2381,7 @@ struct YouTubeCollectionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if !browseId.isEmpty, let url = URL(string: "https://music.youtube.com/browse/\(browseId)") {
+                if !browseId.isEmpty, let url = BabydollDeepLink.album(browseId: browseId, title: title, artist: artist) {
                     ShareLink(item: url, message: Text(artist.isEmpty ? title : "\(title) — \(artist)")) {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 15, weight: .semibold))
@@ -2351,7 +2456,7 @@ struct YouTubeCollectionView: View {
                         }
                     }
 
-                    if !browseId.isEmpty, let url = URL(string: "https://music.youtube.com/browse/\(browseId)") {
+                    if !browseId.isEmpty, let url = BabydollDeepLink.album(browseId: browseId, title: title, artist: artist) {
                         ShareLink(item: url, message: Text(artist.isEmpty ? title : "\(title) — \(artist)")) {
                             Label(userStore.t("Compartir", "Share", "Compartilhar"), systemImage: "square.and.arrow.up")
                         }
@@ -2382,7 +2487,7 @@ struct YouTubeCollectionView: View {
             }
         }
         .task(id: "\(browseId)|\(userStore.t("es", "en", "pt"))") {
-            guard !title.isEmpty else {
+            guard !browseId.isEmpty, !title.isEmpty else {
                 albumDescription = nil
                 albumGenre = nil
                 albumReleaseYear = nil
@@ -2409,6 +2514,20 @@ struct YouTubeCollectionView: View {
     }
 
     private func load() async {
+        if let coverURL {
+            Task {
+                if let img = await ImageCache.shared.loadFirstAvailable(urls: [coverURL]),
+                   let sampled = ArtistInfoSheet.sampleBottomColor(from: img) {
+                    sampledAlbumColor = sampled
+                }
+            }
+        }
+        // Single-track / Recents mode reuses the exact album view chrome & sampled color without fetching a browseId
+        guard !browseId.isEmpty else {
+            isLoading = false
+            loadError = nil
+            return
+        }
         let albumItem = YouTubeCollectionItem(
             id: browseId,
             title: title,
@@ -2423,14 +2542,6 @@ struct YouTubeCollectionView: View {
         }
         loadError = nil
         defer { isLoading = false }
-        if let coverURL {
-            Task {
-                if let img = await ImageCache.shared.loadFirstAvailable(urls: [coverURL]),
-                   let sampled = ArtistInfoSheet.sampleBottomColor(from: img) {
-                    sampledAlbumColor = sampled
-                }
-            }
-        }
         do {
             let fetched = try await yt.fetchCollectionTracks(
                 browseId: browseId,
@@ -2546,6 +2657,17 @@ struct YouTubeArtistVideosGridView: View {
                         } label: {
                             Label(userStore.t("Descargar video", "Download Video", "Baixar vídeo"), systemImage: "arrow.down.circle")
                         }
+                        let isVideoHidden = userStore.isTrackIDNotRecommended(video.id)
+                        Button {
+                            userStore.toggleNotRecommendedTrack(video)
+                        } label: {
+                            Label(
+                                isVideoHidden
+                                    ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                    : userStore.t("No recomendar este video", "Suggest Less Like This Video", "Sugerir menos este vídeo"),
+                                systemImage: isVideoHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                            )
+                        }
                     }
                 }
             }
@@ -2593,8 +2715,8 @@ private struct AlbumDescriptionPreviewView: View {
         VStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
                 Text(text)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.56))
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.38))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2657,7 +2779,7 @@ private struct AlbumDescriptionPreviewView: View {
 
                 if isTruncated {
                     Text(moreLabel)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.leading, 6)
                 }
@@ -2917,12 +3039,11 @@ private struct YouTubeTrackRow: View {
                     .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(
                         useNeutralFavoriteStar
-                            ? Color.white.opacity(userStore.isFavorite(track.id) ? 0.62 : 0.0)
+                            ? Color.white.opacity(userStore.isFavorite(track.id) ? 0.60 : 0.0)
                             : Color(red: 1.0, green: 0.84, blue: 0.04).opacity(userStore.isFavorite(track.id) ? 1.0 : 0.0)
                     )
                     .blendMode(useNeutralFavoriteStar ? .plusLighter : .normal)
-                    .frame(width: 10, alignment: .center)
-                    .offset(x: -5)
+                    .frame(width: 12, alignment: .center)
 
                 CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                     .frame(width: 48, height: 48)
@@ -3246,8 +3367,7 @@ struct YouTubeArtistsTabView: View {
                     Image(systemName: "star.fill")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04).opacity(isFollowed ? 1.0 : 0.0))
-                        .frame(width: 10, alignment: .center)
-                        .offset(x: -5)
+                        .frame(width: 12, alignment: .center)
 
                     ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 26)
                         .frame(width: 52, height: 52)
@@ -3416,6 +3536,7 @@ struct BabydollArtistDetailView: View {
                 imageURL: heroURL,
                 videoURL: activeHeroVideoURL
             )
+            .id("bm_artist_bg_\(entry.name)_\(activeHeroVideoURL?.absoluteString ?? heroURL?.absoluteString ?? "")")
             .ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
@@ -3426,6 +3547,7 @@ struct BabydollArtistDetailView: View {
                             animatedVideoURL: activeHeroVideoURL,
                             height: 500
                         )
+                        .id("bm_artist_hero_\(entry.name)_\(activeHeroVideoURL?.absoluteString ?? heroURL?.absoluteString ?? "")")
 
                         heroTitleAndButtons
                             .padding(.bottom, 12)
@@ -3804,7 +3926,7 @@ private struct YouTubeArtistCollectionGridView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
         }
-        .background(Color(white: 0.06).ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.large)
         .environment(\.colorScheme, .dark)
@@ -3845,7 +3967,7 @@ private struct YouTubeArtistAllTracksView: View {
             }
             .padding(.vertical, 12)
         }
-        .background(Color(white: 0.06).ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.large)
         .navigationDestination(item: $selectedArtist) { artist in
@@ -3897,7 +4019,7 @@ private struct YouTubeArtistSimilarGridView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
         }
-        .background(Color(white: 0.06).ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.large)
         .environment(\.colorScheme, .dark)
@@ -3949,7 +4071,7 @@ private struct BabydollArtistCollectionGridView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
         }
-        .background(Color(white: 0.06).ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.large)
         .environment(\.colorScheme, .dark)
@@ -4345,19 +4467,24 @@ private struct ArtistInfoSheet: View {
         }
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
 
+        // Dominant-hue histogram (12 bins) so opposing hues (e.g. purple background + warm skin)
+        // never average together into muddy brown.
+        let bins = 12
+        var binWeight = [Double](repeating: 0, count: bins)
+        var binR = [Double](repeating: 0, count: bins)
+        var binG = [Double](repeating: 0, count: bins)
+        var binB = [Double](repeating: 0, count: bins)
+
         var rSum: Double = 0
         var gSum: Double = 0
         var bSum: Double = 0
         var totalWeight: Double = 0
         var satPixelCount: Int = 0
-        var satTotalWeight: Double = 0
-        var satRSum: Double = 0
-        var satGSum: Double = 0
-        var satBSum: Double = 0
         let totalPixels = size * size
 
         for y in 0..<size {
-            let spatialWeight = y >= Int(Double(size) * 0.65) ? 3.0 : 0.25
+            // Favor upper/middle backdrop slightly where the album's signature color lives
+            let spatialWeight = y < Int(Double(size) * 0.72) ? 1.25 : 0.75
             for x in 0..<size {
                 let idx = (y * bytesPerRow) + (x * bytesPerPixel)
                 let r = Double(pixels[idx]) / 255.0
@@ -4370,14 +4497,26 @@ private struct ArtistInfoSheet: View {
                 let sat = maxC > 0.001 ? (delta / maxC) : 0.0
                 let val = maxC
 
-                // Count truly colorful pixels (not skin-tone hints in a white/beige studio portrait)
-                if sat > 0.22 && val > 0.08 && val < 0.92 {
+                if sat > 0.16 && val > 0.10 && val < 0.96 {
                     satPixelCount += 1
-                    let w = spatialWeight * (sat + 0.35)
-                    satRSum += r * w
-                    satGSum += g * w
-                    satBSum += b * w
-                    satTotalWeight += w
+                    var hDeg: Double = 0
+                    if delta > 0.0001 {
+                        if maxC == r {
+                            hDeg = 60.0 * (((g - b) / delta).truncatingRemainder(dividingBy: 6.0))
+                        } else if maxC == g {
+                            hDeg = 60.0 * (((b - r) / delta) + 2.0)
+                        } else {
+                            hDeg = 60.0 * (((r - g) / delta) + 4.0)
+                        }
+                        if hDeg < 0 { hDeg += 360.0 }
+                    }
+                    let bin = Int((hDeg / 360.0) * Double(bins)) % bins
+                    // Weight vivid, non-dark pixels strongly without letting tiny accents dominate
+                    let w = spatialWeight * (0.35 + sat * 1.65) * (0.25 + val * 0.75)
+                    binWeight[bin] += w
+                    binR[bin] += r * w
+                    binG[bin] += g * w
+                    binB[bin] += b * w
                 }
 
                 rSum += r * spatialWeight
@@ -4389,28 +4528,42 @@ private struct ArtistInfoSheet: View {
 
         guard totalWeight > 0 else { return nil }
         let colorfulRatio = Double(satPixelCount) / Double(max(1, totalPixels))
-        let useSat = colorfulRatio >= 0.16 && satTotalWeight > 0.1
-        let rawR = useSat ? (satRSum / satTotalWeight) : (rSum / totalWeight)
-        let rawG = useSat ? (satGSum / satTotalWeight) : (gSum / totalWeight)
-        let rawB = useSat ? (satBSum / satTotalWeight) : (bSum / totalWeight)
 
         var hue: CGFloat = 0
         var saturation: CGFloat = 0
         var brightness: CGFloat = 0
         var alpha: CGFloat = 0
-        let uiColor = UIColor(red: rawR, green: rawG, blue: rawB, alpha: 1.0)
-        uiColor.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
 
-        if useSat && saturation > 0.18 {
-            // Truly colorful imagery (Taylor warm gold, KATSEYE blue, Billie ocean blue, Ashe red)
-            let boostedSat = min(0.82, saturation * 1.08)
-            let targetBri = min(0.50, max(0.22, brightness * 0.80))
+        if colorfulRatio >= 0.12, let bestBin = binWeight.indices.max(by: { binWeight[$0] < binWeight[$1] }), binWeight[bestBin] > 0.1 {
+            // Merge only immediate neighbor hues to stay pure and rich (never brown out)
+            let prevBin = (bestBin - 1 + bins) % bins
+            let nextBin = (bestBin + 1) % bins
+            var wTotal = binWeight[bestBin]
+            var rTotal = binR[bestBin]
+            var gTotal = binG[bestBin]
+            var bTotal = binB[bestBin]
+            if binWeight[prevBin] > binWeight[bestBin] * 0.25 {
+                wTotal += binWeight[prevBin]
+                rTotal += binR[prevBin]
+                gTotal += binG[prevBin]
+                bTotal += binB[prevBin]
+            }
+            if binWeight[nextBin] > binWeight[bestBin] * 0.25 {
+                wTotal += binWeight[nextBin]
+                rTotal += binR[nextBin]
+                gTotal += binG[nextBin]
+                bTotal += binB[nextBin]
+            }
+            let uiColor = UIColor(red: rTotal / wTotal, green: gTotal / wTotal, blue: bTotal / wTotal, alpha: 1.0)
+            uiColor.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+            let boostedSat = min(0.84, max(0.32, saturation * 1.18))
+            let targetBri = min(0.46, max(0.20, brightness * 0.78))
             return Color(UIColor(hue: hue, saturation: boostedSat, brightness: targetBri, alpha: 1.0))
         } else {
-            // Neutral / muted portraits (Olivia Rodrigo beige sweater, Ariana B&W):
-            // match the bottom luminance more faithfully so the mirror dissolves without a harsh dark step
+            let uiColor = UIColor(red: rSum / totalWeight, green: gSum / totalWeight, blue: bSum / totalWeight, alpha: 1.0)
+            uiColor.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
             let softSat = min(0.12, saturation * 0.40)
-            let targetBri = min(0.56, max(0.18, brightness * 0.68))
+            let targetBri = min(0.44, max(0.16, brightness * 0.62))
             return Color(UIColor(hue: hue, saturation: softSat, brightness: targetBri, alpha: 1.0))
         }
     }

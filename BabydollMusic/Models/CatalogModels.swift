@@ -1,6 +1,57 @@
 import Foundation
 import SwiftUI
 
+enum BabydollDeepLink {
+    static let scheme = "babydollmusic"
+
+    static func track(_ track: PlayableTrack) -> URL? {
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = "track"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "code", value: track.code),
+            URLQueryItem(name: "id", value: track.id),
+            URLQueryItem(name: "msg", value: track.msgID),
+            URLQueryItem(name: "pos", value: String(track.rawPos)),
+            URLQueryItem(name: "title", value: track.title),
+            URLQueryItem(name: "artist", value: track.artist),
+            URLQueryItem(name: "album", value: track.collectionTitle),
+        ]
+        if track.isMusicVideo {
+            items.append(URLQueryItem(name: "video", value: "1"))
+        }
+        comps.queryItems = items
+        return comps.url
+    }
+
+    static func album(browseId: String, title: String, artist: String) -> URL? {
+        guard !browseId.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = "album"
+        comps.queryItems = [
+            URLQueryItem(name: "id", value: browseId),
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "artist", value: artist),
+        ]
+        return comps.url
+    }
+
+    static func artist(name: String, browseId: String? = nil) -> URL? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = "artist"
+        var items = [URLQueryItem(name: "name", value: trimmed)]
+        if let browseId, !browseId.isEmpty {
+            items.append(URLQueryItem(name: "id", value: browseId))
+        }
+        comps.queryItems = items
+        return comps.url
+    }
+}
+
 enum AppConfig {
     static let apiBaseURL = "https://YOUR-API-BACKEND.onrender.com"
     static let catalogURL = URL(string: "\(apiBaseURL)/api/catalog")!
@@ -301,16 +352,9 @@ struct PlayableTrack: Codable, Hashable, Identifiable {
         AppConfig.trackDownloadURL(code: code, rawPos: rawPos)
     }
 
-    /// Real shareable link for both Babydoll R2 tracks and YouTube Music tracks.
+    /// Direct in-app deep link (babydollmusic://) so recipients with the app open this exact song or video.
     var shareableURL: URL? {
-        if code == "yt" {
-            let vid = msgID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !vid.isEmpty {
-                return URL(string: "https://music.youtube.com/watch?v=\(vid)")
-            }
-            return nil
-        }
-        return downloadURL ?? streamURL
+        BabydollDeepLink.track(self)
     }
 
     /// True when this YouTube Music item is an official music video (shows inline video player & ±15s controls).

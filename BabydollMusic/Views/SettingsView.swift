@@ -309,6 +309,23 @@ struct SettingsView: View {
                         }
                     }
 
+                    if userStore.totalNotRecommendedCount > 0 {
+                        Button {
+                            userStore.clearAllNotRecommended()
+                        } label: {
+                            HStack {
+                                Label(
+                                    userStore.t("Restablecer no recomendados", "Reset Hidden Recommendations", "Redefinir não recomendados"),
+                                    systemImage: "hand.thumbsdown"
+                                )
+                                Spacer()
+                                Text("\(userStore.totalNotRecommendedCount)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
                     Button(role: .destructive) {
                         ImageCache.shared.clearAll()
                         catalog.clearCache()
@@ -351,6 +368,17 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                    }
+
+                    Toggle(isOn: $ytDownloader.downloadLyricsEnabled) {
+                        Label(
+                            userStore.t(
+                                "Descargar letras sincronizadas",
+                                "Download Synced Lyrics",
+                                "Baixar letras sincronizadas"
+                            ),
+                            systemImage: "quote.bubble"
+                        )
                     }
 
                     Button {

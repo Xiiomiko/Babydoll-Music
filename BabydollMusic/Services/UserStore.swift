@@ -326,6 +326,15 @@ final class UserStore: ObservableObject {
     @Published var favoriteAlbumIDs: Set<String> {
         didSet { defaults.set(Array(favoriteAlbumIDs), forKey: Keys.favoriteAlbums) }
     }
+    @Published var notRecommendedTrackIDs: Set<String> {
+        didSet { defaults.set(Array(notRecommendedTrackIDs), forKey: Keys.notRecommendedTracks) }
+    }
+    @Published var notRecommendedAlbumIDs: Set<String> {
+        didSet { defaults.set(Array(notRecommendedAlbumIDs), forKey: Keys.notRecommendedAlbums) }
+    }
+    @Published var notRecommendedArtistNames: Set<String> {
+        didSet { defaults.set(Array(notRecommendedArtistNames), forKey: Keys.notRecommendedArtists) }
+    }
     @Published private(set) var recentAlbumIDs: [String] {
         didSet { defaults.set(recentAlbumIDs, forKey: Keys.recentAlbums) }
     }
@@ -386,6 +395,9 @@ final class UserStore: ObservableObject {
         static let language = "bm_language"
         static let favorites = "bm_favorites"
         static let favoriteAlbums = "bm_favorite_albums"
+        static let notRecommendedTracks = "bm_not_recommended_tracks"
+        static let notRecommendedAlbums = "bm_not_recommended_albums"
+        static let notRecommendedArtists = "bm_not_recommended_artists"
         static let recentAlbums = "bm_recent_albums"
         static let playlists = "bm_playlists"
         static let exclInst = "bm_excl_inst"
@@ -416,6 +428,9 @@ final class UserStore: ObservableObject {
         }
         favoriteIDs = Set(defaults.stringArray(forKey: Keys.favorites) ?? [])
         favoriteAlbumIDs = Set(defaults.stringArray(forKey: Keys.favoriteAlbums) ?? [])
+        notRecommendedTrackIDs = Set(defaults.stringArray(forKey: Keys.notRecommendedTracks) ?? [])
+        notRecommendedAlbumIDs = Set(defaults.stringArray(forKey: Keys.notRecommendedAlbums) ?? [])
+        notRecommendedArtistNames = Set(defaults.stringArray(forKey: Keys.notRecommendedArtists) ?? [])
         recentAlbumIDs = defaults.stringArray(forKey: Keys.recentAlbums) ?? []
 
         if let sfData = defaults.data(forKey: Keys.shuffleFilterV1),
@@ -466,6 +481,77 @@ final class UserStore: ObservableObject {
 
     func resetListeningStats() {
         playCounts = [:]
+    }
+
+    // MARK: - Not Recommended ("Sugerir menos" / "No recomendar")
+
+    var totalNotRecommendedCount: Int {
+        notRecommendedTrackIDs.count + notRecommendedAlbumIDs.count + notRecommendedArtistNames.count
+    }
+
+    func isTrackIDNotRecommended(_ id: String) -> Bool {
+        notRecommendedTrackIDs.contains(id)
+    }
+
+    func isAlbumNotRecommended(_ albumID: String) -> Bool {
+        guard !albumID.isEmpty else { return false }
+        return notRecommendedAlbumIDs.contains(albumID)
+    }
+
+    func isArtistNotRecommended(_ artistName: String) -> Bool {
+        let key = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return false }
+        return notRecommendedArtistNames.contains(key)
+    }
+
+    func isTrackNotRecommended(_ track: PlayableTrack) -> Bool {
+        if notRecommendedTrackIDs.contains(track.id) { return true }
+        if !track.collectionTitle.isEmpty && notRecommendedAlbumIDs.contains(track.collectionTitle) { return true }
+        if isArtistNotRecommended(track.artist) { return true }
+        return false
+    }
+
+    func toggleNotRecommendedTrack(_ track: PlayableTrack) {
+        if notRecommendedTrackIDs.contains(track.id) {
+            notRecommendedTrackIDs.remove(track.id)
+            playlistToast = t("Volverá a recomendarse", "Will recommend again", "Voltará a ser recomendado")
+        } else {
+            notRecommendedTrackIDs.insert(track.id)
+            playlistToast = t("No se recomendará más", "Won't recommend again", "Não será mais recomendado")
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func toggleNotRecommendedAlbum(_ albumID: String) {
+        guard !albumID.isEmpty else { return }
+        if notRecommendedAlbumIDs.contains(albumID) {
+            notRecommendedAlbumIDs.remove(albumID)
+            playlistToast = t("Álbum restaurado en recomendaciones", "Album restored to recommendations", "Álbum restaurado nas recomendações")
+        } else {
+            notRecommendedAlbumIDs.insert(albumID)
+            playlistToast = t("Álbum ocultado de recomendaciones", "Album hidden from recommendations", "Álbum ocultado das recomendações")
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func toggleNotRecommendedArtist(_ artistName: String) {
+        let key = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        if notRecommendedArtistNames.contains(key) {
+            notRecommendedArtistNames.remove(key)
+            playlistToast = t("Artista restaurado en recomendaciones", "Artist restored to recommendations", "Artista restaurado nas recomendações")
+        } else {
+            notRecommendedArtistNames.insert(key)
+            playlistToast = t("Artista ocultado de recomendaciones", "Artist hidden from recommendations", "Artista ocultado das recomendações")
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func clearAllNotRecommended() {
+        notRecommendedTrackIDs.removeAll()
+        notRecommendedAlbumIDs.removeAll()
+        notRecommendedArtistNames.removeAll()
+        playlistToast = t("Recomendaciones restablecidas", "Recommendations reset", "Recomendações redefinidas")
     }
 
     func resetShuffleFilters() {
@@ -658,6 +744,10 @@ final class UserStore: ObservableObject {
         if recentAlbumIDs.count > 16 {
             recentAlbumIDs = Array(recentAlbumIDs.prefix(16))
         }
+    }
+
+    func removeRecentAlbum(_ albumID: String) {
+        recentAlbumIDs.removeAll { $0 == albumID }
     }
 
     @Published var folders: [PlaylistFolder] = PlaylistFolder.load() {

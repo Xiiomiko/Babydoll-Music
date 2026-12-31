@@ -1,12 +1,5 @@
 import SwiftUI
 
-private struct SearchResultsScrollKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct SearchView: View {
     @EnvironmentObject private var catalog: CatalogService
     @EnvironmentObject private var userStore: UserStore
@@ -35,7 +28,6 @@ struct SearchView: View {
     @State private var ytAlbums: [YouTubeCollectionItem] = []
     @State private var ytFilterTab: SearchFilterTab = .topResults
     @State private var ytHasSubmittedSearch = false
-    @State private var ytSearchScrolled = false
     @State private var ytSuggestions: [String] = []
     @State private var ytSongsContinuation: String?
     @State private var ytIsLoadingMore = false
@@ -296,7 +288,12 @@ struct SearchView: View {
                 ? userStore.t("Buscar en tu biblioteca...", "Search your library...", "Buscar na sua biblioteca...")
                 : userStore.t("Artistas, álbumes, canciones...", "Artists, albums, songs...", "Artistas, álbuns, músicas...")
         )
-        // Scope picker swaps cleanly into the filter pill bar on submit (matching Apple Music)
+        .searchScopes($scope, activation: .onSearchPresentation) {
+            if !ytHasSubmittedSearch {
+                Text(userStore.t("Catálogo", "Catalog", "Catálogo")).tag(SearchScope.catalog)
+                Text(userStore.t("Tu biblioteca", "Your Library", "Sua biblioteca")).tag(SearchScope.library)
+            }
+        }
         .onSubmit(of: .search) {
             saveRecent(trimmedQuery)
             if isYouTube {
@@ -314,7 +311,6 @@ struct SearchView: View {
             } else {
                 ytHasSubmittedSearch = false
                 ytFilterTab = .topResults
-                ytSearchScrolled = false
             }
             if trimmed.isEmpty {
                 ytArtists = []
@@ -777,19 +773,6 @@ struct SearchView: View {
             // Unified Apple Music-style flat list with identical row geometry & typography across
             // artists, albums, and songs. Filter pills only appear after pressing Enter/Search.
             List {
-                Color.clear
-                    .frame(height: 0)
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear.preference(
-                                key: SearchResultsScrollKey.self,
-                                value: geo.frame(in: .named("bmSearchResultsScroll")).minY
-                            )
-                        }
-                    )
                 // Live magnifying-glass suggestions while typing (matches Apple Music)
                 if !ytHasSubmittedSearch && !ytSuggestions.isEmpty {
                     ForEach(ytSuggestions, id: \.self) { suggestion in
@@ -911,15 +894,6 @@ struct SearchView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
-            .coordinateSpace(name: "bmSearchResultsScroll")
-            .onPreferenceChange(SearchResultsScrollKey.self) { minY in
-                let isScrolled = minY < -6
-                if ytSearchScrolled != isScrolled {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        ytSearchScrolled = isScrolled
-                    }
-                }
-            }
             .nativeTopEdge()
             .safeAreaInset(edge: .top, spacing: 0) {
                 if ytHasSubmittedSearch {
@@ -949,30 +923,7 @@ struct SearchView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                     }
-                    .background {
-                        if ytSearchScrolled {
-                            Rectangle()
-                                .fill(.bar)
-                                .ignoresSafeArea(edges: .top)
-                                .transition(.opacity)
-                        }
-                    }
-                } else if searching {
-                    Picker("", selection: $scope) {
-                        Text(userStore.t("Catálogo", "Catalog", "Catálogo")).tag(SearchScope.catalog)
-                        Text(userStore.t("Tu biblioteca", "Your Library", "Sua biblioteca")).tag(SearchScope.library)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background {
-                        if ytSearchScrolled {
-                            Rectangle()
-                                .fill(.bar)
-                                .ignoresSafeArea(edges: .top)
-                                .transition(.opacity)
-                        }
-                    }
+                    .background(.bar)
                 }
             }
             .trackDockScroll()
@@ -1202,6 +1153,17 @@ struct SearchView: View {
                         ? userStore.t("Quitar de videos guardados", "Remove from Saved Videos", "Remover dos vídeos salvos")
                         : userStore.t("Guardar video", "Save Video", "Salvar vídeo"),
                     systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
+                )
+            }
+            let isVideoHidden = userStore.isTrackIDNotRecommended(video.id)
+            Button {
+                userStore.toggleNotRecommendedTrack(video)
+            } label: {
+                Label(
+                    isVideoHidden
+                        ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                        : userStore.t("No recomendar este video", "Suggest Less Like This Video", "Sugerir menos este vídeo"),
+                    systemImage: isVideoHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
                 )
             }
             if let url = video.shareableURL {
@@ -1961,20 +1923,50 @@ final class SearchBrowseCache: ObservableObject {
     @Published private(set) var coverURLs: [String: URL] = [:]
     private var payloads: [String: Payload] = [:]
     private var loadingCovers = Set<String>()
-    private let coverDefaultsKey = "bm_search_cat_covers_v3"
-    private let coverTimestampKey = "bm_search_cat_covers_ts_v3"
+    private var inFlightCoverArtistKeys = Set<String>()
+    private let coverDefaultsKey = "bm_search_cat_covers_v4"
+    private let coverTimestampKey = "bm_search_cat_covers_ts_v4"
+    private let coverArtistsDefaultsKey = "bm_search_cat_cover_artists_v4"
     private let coverTTL: TimeInterval = 24 * 60 * 60
     private var coverTimestamps: [String: TimeInterval] = [:]
+    private var coverArtistKeys: [String: String] = [:]
+    /// Artists whose YouTube Music avatar has pillarboxed/white sidebars or looks poor tinted.
+    private let excludedCoverArtistKeys: Set<String> = ["billieeilish"]
+
+    private static func normalizedKey(_ s: String) -> String {
+        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .filter { $0.isLetter || $0.isNumber }
+    }
 
     private init() {
+        if let savedArtists = UserDefaults.standard.dictionary(forKey: coverArtistsDefaultsKey) as? [String: String] {
+            self.coverArtistKeys = savedArtists
+        }
         if let saved = UserDefaults.standard.dictionary(forKey: coverDefaultsKey) as? [String: String] {
             var restored: [String: URL] = [:]
-            for (k, v) in saved {
-                if let url = URL(string: v) {
-                    restored[k] = url
+            var usedURLs = Set<String>()
+            var usedArtists = Set<String>()
+            var validArtists: [String: String] = [:]
+            for cat in SearchBrowseCategory.curated {
+                let k = cat.id
+                guard let v = saved[k], let url = URL(string: v) else { continue }
+                let artistKey = coverArtistKeys[k] ?? ""
+                if !artistKey.isEmpty && (excludedCoverArtistKeys.contains(artistKey) || usedArtists.contains(artistKey)) {
+                    continue
+                }
+                if usedURLs.contains(v) {
+                    continue
+                }
+                restored[k] = url
+                usedURLs.insert(v)
+                if !artistKey.isEmpty {
+                    usedArtists.insert(artistKey)
+                    validArtists[k] = artistKey
                 }
             }
             self.coverURLs = restored
+            self.coverArtistKeys = validArtists
         }
         if let ts = UserDefaults.standard.dictionary(forKey: coverTimestampKey) as? [String: TimeInterval] {
             self.coverTimestamps = ts
@@ -1990,22 +1982,18 @@ final class SearchBrowseCache: ObservableObject {
         for (k, v) in coverURLs { dict[k] = v.absoluteString }
         UserDefaults.standard.set(dict, forKey: coverDefaultsKey)
         UserDefaults.standard.set(coverTimestamps, forKey: coverTimestampKey)
+        UserDefaults.standard.set(coverArtistKeys, forKey: coverArtistsDefaultsKey)
     }
 
     /// Picks up to `count` seed artists, putting any matching user-followed / recently played artists first.
     private func prioritizedSeeds(for category: SearchBrowseCategory, count: Int) -> [String] {
         let yt = YouTubeMusicService.shared
-        func norm(_ s: String) -> String {
-            s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-                .lowercased()
-                .filter { $0.isLetter || $0.isNumber }
-        }
-        let followedKeys = Set(yt.followedArtists.map { norm($0.name) })
-        let recentKeys = Set(yt.recentTracks.prefix(20).map { norm($0.artist) })
+        let followedKeys = Set(yt.followedArtists.map { Self.normalizedKey($0.name) })
+        let recentKeys = Set(yt.recentTracks.prefix(20).map { Self.normalizedKey($0.artist) })
 
         let ranked = category.seedArtists.enumerated().sorted { lhs, rhs in
-            let lName = norm(lhs.element)
-            let rName = norm(rhs.element)
+            let lName = Self.normalizedKey(lhs.element)
+            let rName = Self.normalizedKey(rhs.element)
             let lScore = (followedKeys.contains(lName) ? 10 : 0) + (recentKeys.contains(lName) ? 6 : 0)
             let rScore = (followedKeys.contains(rName) ? 10 : 0) + (recentKeys.contains(rName) ? 6 : 0)
             if lScore != rScore { return lScore > rScore }
@@ -2023,26 +2011,53 @@ final class SearchBrowseCache: ObservableObject {
         loadingCovers.insert(category.id)
         defer { loadingCovers.remove(category.id) }
 
-        let seed = prioritizedSeeds(for: category, count: 1).first ?? category.query
-        do {
-            let result = try await YouTubeMusicService.shared.searchAll(query: seed)
-            let cleanTracks = YouTubeMusicService.shared.filterAndRankTracks(
-                result.tracks,
-                query: seed,
-                strictRecommendation: true,
-                verifiedArtists: result.artists
-            )
-            let cleanArtists = result.artists.filter {
-                !YouTubeMusicService.isExplicitAIContent(title: $0.name)
+        let usedArtistKeys = Set(coverArtistKeys.filter { $0.key != category.id }.values)
+        let candidateSeeds = prioritizedSeeds(for: category, count: category.seedArtists.count).filter { seed in
+            let key = Self.normalizedKey(seed)
+            return !excludedCoverArtistKeys.contains(key) && !usedArtistKeys.contains(key)
+        }
+        let seedsToTry = candidateSeeds.isEmpty ? [category.query] : candidateSeeds
+
+        for seed in seedsToTry {
+            let seedKey = Self.normalizedKey(seed)
+            let currentlyUsedArtists = Set(coverArtistKeys.filter { $0.key != category.id }.values)
+            if excludedCoverArtistKeys.contains(seedKey)
+                || currentlyUsedArtists.contains(seedKey)
+                || inFlightCoverArtistKeys.contains(seedKey) {
+                continue
             }
-            if let artURL = cleanArtists.first(where: { $0.avatarURL != nil })?.avatarURL
-                ?? cleanTracks.compactMap({ $0.coverURL ?? $0.thumbURL }).first {
-                coverURLs[category.id] = artURL
-                coverTimestamps[category.id] = Date().timeIntervalSince1970
-                saveCoverCache()
+            inFlightCoverArtistKeys.insert(seedKey)
+            defer { inFlightCoverArtistKeys.remove(seedKey) }
+            do {
+                let result = try await YouTubeMusicService.shared.searchAll(query: seed)
+                let cleanTracks = YouTubeMusicService.shared.filterAndRankTracks(
+                    result.tracks,
+                    query: seed,
+                    strictRecommendation: true,
+                    verifiedArtists: result.artists
+                )
+                let cleanArtists = result.artists.filter {
+                    !YouTubeMusicService.isExplicitAIContent(title: $0.name)
+                    && !excludedCoverArtistKeys.contains(Self.normalizedKey($0.name))
+                }
+                let currentlyUsedURLs = Set(coverURLs.filter { $0.key != category.id }.values.map(\.absoluteString))
+                let artistURLCandidates = cleanArtists.compactMap(\.avatarURL)
+                let trackURLCandidates = cleanTracks.compactMap { $0.coverURL ?? $0.thumbURL }
+                if let artURL = (artistURLCandidates + trackURLCandidates).first(where: { !currentlyUsedURLs.contains($0.absoluteString) }) {
+                    // Re-check uniqueness on MainActor after await before committing
+                    let finalUsedArtists = Set(coverArtistKeys.filter { $0.key != category.id }.values)
+                    let finalUsedURLs = Set(coverURLs.filter { $0.key != category.id }.values.map(\.absoluteString))
+                    if !finalUsedArtists.contains(seedKey) && !finalUsedURLs.contains(artURL.absoluteString) {
+                        coverURLs[category.id] = artURL
+                        coverArtistKeys[category.id] = seedKey
+                        coverTimestamps[category.id] = Date().timeIntervalSince1970
+                        saveCoverCache()
+                        return
+                    }
+                }
+            } catch {
+                // Try next seed before falling back to vibrant gradient
             }
-        } catch {
-            // Silently keep vibrant gradient fallback until next attempt
         }
     }
 

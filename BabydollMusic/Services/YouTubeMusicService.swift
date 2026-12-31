@@ -554,18 +554,65 @@ final class YouTubeMusicService: ObservableObject {
         }
     }
 
+    static func cleanTopicSuffix(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixes = [" - Topic", " - Tema", " – Topic", " – Tema", " — Topic", " — Tema"]
+        for suf in suffixes {
+            if s.lowercased().hasSuffix(suf.lowercased()) {
+                s = String(s.dropLast(suf.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s.isEmpty ? raw : s
+    }
+
+    private static func sanitizedArtistPage(_ page: YouTubeArtistPage) -> YouTubeArtistPage {
+        let cleanedSongs = page.topSongs.map { t -> PlayableTrack in
+            let cleanedArtist = cleanTopicSuffix(t.artist)
+            guard cleanedArtist != t.artist else { return t }
+            return PlayableTrack(
+                id: t.id, code: t.code, rawPos: t.rawPos, msgID: t.msgID,
+                title: t.title, artist: cleanedArtist, collectionTitle: t.collectionTitle,
+                year: t.year, duration: t.duration, coverURL: t.coverURL,
+                thumbURL: t.thumbURL, isExplicit: t.isExplicit
+            )
+        }
+        let cleanedVideos = page.videos.map { v -> PlayableTrack in
+            let cleanedArtist = cleanTopicSuffix(v.artist)
+            guard cleanedArtist != v.artist else { return v }
+            return PlayableTrack(
+                id: v.id, code: v.code, rawPos: v.rawPos, msgID: v.msgID,
+                title: v.title, artist: cleanedArtist, collectionTitle: v.collectionTitle,
+                year: v.year, duration: v.duration, coverURL: v.coverURL,
+                thumbURL: v.thumbURL, isExplicit: v.isExplicit
+            )
+        }
+        return YouTubeArtistPage(
+            name: cleanTopicSuffix(page.name),
+            browseId: page.browseId,
+            bannerURL: page.bannerURL,
+            description: page.description,
+            subscriberText: page.subscriberText,
+            latestRelease: page.latestRelease,
+            topSongs: cleanedSongs,
+            albums: page.albums,
+            singlesAndEPs: page.singlesAndEPs,
+            videos: cleanedVideos,
+            similarArtists: page.similarArtists
+        )
+    }
+
     /// Returns a cached artist page immediately (0 ms, persisted across relaunches) so revisiting an artist never shows a spinner or error.
     func cachedArtistPage(name: String, browseId: String? = nil) -> YouTubeArtistPage? {
         loadArtistPageDiskCacheIfNeeded()
         let now = Date()
         if let bid = browseId, bid.hasPrefix("UC"),
            let entry = artistPageCache[bid], now.timeIntervalSince(entry.cachedAt) < artistPageTTL {
-            return entry.page
+            return Self.sanitizedArtistPage(entry.page)
         }
         let key = Self.normalizeArtistKey(name)
         if !key.isEmpty,
            let entry = artistPageCache[key], now.timeIntervalSince(entry.cachedAt) < artistPageTTL {
-            return entry.page
+            return Self.sanitizedArtistPage(entry.page)
         }
         return nil
     }
@@ -573,16 +620,42 @@ final class YouTubeMusicService: ObservableObject {
     private func storeArtistPageCache(_ page: YouTubeArtistPage, queriedName: String) {
         loadArtistPageDiskCacheIfNeeded()
         let now = Date()
-        let entry = CachedArtistPageEntry(page: page, cachedAt: now)
+        let cleaned = Self.sanitizedArtistPage(page)
         let key = Self.normalizeArtistKey(queriedName)
+        let pageKey = Self.normalizeArtistKey(cleaned.name)
+        let existing = (cleaned.browseId.flatMap { artistPageCache[$0]?.page })
+            ?? (!key.isEmpty ? artistPageCache[key]?.page : nil)
+            ?? (!pageKey.isEmpty ? artistPageCache[pageKey]?.page : nil)
+
+        var merged = cleaned
+        if let existing {
+            let bestAlbums = cleaned.albums.count >= existing.albums.count ? cleaned.albums : existing.albums
+            let bestSingles = cleaned.singlesAndEPs.count >= existing.singlesAndEPs.count ? cleaned.singlesAndEPs : existing.singlesAndEPs
+            let bestVideos = cleaned.videos.count >= existing.videos.count ? cleaned.videos : existing.videos
+            if bestAlbums.count != cleaned.albums.count || bestSingles.count != cleaned.singlesAndEPs.count || bestVideos.count != cleaned.videos.count {
+                merged = YouTubeArtistPage(
+                    name: cleaned.name,
+                    browseId: cleaned.browseId,
+                    bannerURL: cleaned.bannerURL ?? existing.bannerURL,
+                    description: cleaned.description ?? existing.description,
+                    subscriberText: cleaned.subscriberText ?? existing.subscriberText,
+                    latestRelease: Self.pickLatestRelease(albums: bestAlbums, singles: bestSingles) ?? cleaned.latestRelease,
+                    topSongs: cleaned.topSongs.isEmpty ? existing.topSongs : cleaned.topSongs,
+                    albums: bestAlbums,
+                    singlesAndEPs: bestSingles,
+                    videos: bestVideos,
+                    similarArtists: cleaned.similarArtists.isEmpty ? existing.similarArtists : cleaned.similarArtists
+                )
+            }
+        }
+        let entry = CachedArtistPageEntry(page: merged, cachedAt: now)
         if !key.isEmpty {
             artistPageCache[key] = entry
         }
-        let pageKey = Self.normalizeArtistKey(page.name)
         if !pageKey.isEmpty {
             artistPageCache[pageKey] = entry
         }
-        if let bid = page.browseId, bid.hasPrefix("UC") {
+        if let bid = merged.browseId, bid.hasPrefix("UC") {
             artistPageCache[bid] = entry
         }
         if artistPageCache.count > 80 {
@@ -811,6 +884,13 @@ final class YouTubeMusicService: ObservableObject {
     func clearRecentTracks() {
         recentTracks.removeAll()
         UserDefaults.standard.removeObject(forKey: recentTracksKey)
+    }
+
+    func removeRecentTrack(id: String) {
+        recentTracks.removeAll { $0.id == id }
+        if let data = try? JSONEncoder().encode(recentTracks) {
+            UserDefaults.standard.set(data, forKey: recentTracksKey)
+        }
     }
 
     func removeRecentSearch(_ query: String) {
@@ -2342,8 +2422,15 @@ final class YouTubeMusicService: ObservableObject {
                 async let fullSinglesTask = fetchArtistFullCollection(endpoint: parsed.singlesMore)
                 async let fullVideosTask = fetchArtistFullVideos(endpoint: parsed.videosMore, artistName: page.name)
                 let (fullAlbums, fullSingles, fullVideos) = await (fullAlbumsTask, fullSinglesTask, fullVideosTask)
-                let mergedAlbums = Self.sortAndDedupeCollections(page.albums + fullAlbums)
-                let mergedSingles = Self.sortAndDedupeCollections(page.singlesAndEPs + fullSingles)
+                let priorCached = cachedArtistPage(name: name, browseId: bid)
+                var mergedAlbums = Self.sortAndDedupeCollections(page.albums + fullAlbums)
+                var mergedSingles = Self.sortAndDedupeCollections(page.singlesAndEPs + fullSingles)
+                if fullAlbums.isEmpty, let prior = priorCached, prior.albums.count > mergedAlbums.count {
+                    mergedAlbums = Self.sortAndDedupeCollections(mergedAlbums + prior.albums)
+                }
+                if fullSingles.isEmpty, let prior = priorCached, prior.singlesAndEPs.count > mergedSingles.count {
+                    mergedSingles = Self.sortAndDedupeCollections(mergedSingles + prior.singlesAndEPs)
+                }
                 var seenVidIDs = Set<String>()
                 let mergedVideos = (page.videos + fullVideos).filter { seenVidIDs.insert($0.id).inserted }
                 let bestLatest = Self.pickLatestRelease(albums: mergedAlbums, singles: mergedSingles)
@@ -2362,7 +2449,7 @@ final class YouTubeMusicService: ObservableObject {
                 )
                 if !page.topSongs.isEmpty || !page.albums.isEmpty || !page.singlesAndEPs.isEmpty {
                     storeArtistPageCache(page, queriedName: name)
-                    return page
+                    return cachedArtistPage(name: name, browseId: bid) ?? Self.sanitizedArtistPage(page)
                 }
             }
         }
@@ -3542,7 +3629,12 @@ final class YouTubeMusicService: ObservableObject {
         if let params = endpoint.params, !params.isEmpty {
             body["params"] = params
         }
-        guard let json = try? await postWebRemix(endpoint: "browse", body: body) else {
+        var json = try? await postWebRemix(endpoint: "browse", body: body)
+        if json == nil {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            json = try? await postWebRemix(endpoint: "browse", body: body)
+        }
+        guard let json else {
             return []
         }
         var items: [YouTubeCollectionItem] = []
@@ -3749,7 +3841,7 @@ final class YouTubeMusicService: ObservableObject {
                                 rawPos: 0,
                                 msgID: track.msgID,
                                 title: track.title,
-                                artist: track.artist == "YouTube Music" ? name : track.artist,
+                                artist: track.artist == "YouTube Music" ? name : Self.cleanTopicSuffix(track.artist),
                                 collectionTitle: track.collectionTitle,
                                 year: track.year,
                                 duration: track.duration,
@@ -3786,7 +3878,7 @@ final class YouTubeMusicService: ObservableObject {
                         }
                         for entry in items {
                             if let vid = parseTwoRowItem(entry, artistByTrack: &artistByTrack, artistByName: &artistByName), seenVideos.insert(vid.id).inserted {
-                                let resolvedArtist = (vid.artist == "YouTube Music" || vid.artist.isEmpty) ? name : vid.artist
+                                let resolvedArtist = (vid.artist == "YouTube Music" || vid.artist.isEmpty) ? name : Self.cleanTopicSuffix(vid.artist)
                                 let tagged = PlayableTrack(
                                     id: vid.id, code: vid.code, rawPos: vid.rawPos, msgID: vid.msgID,
                                     title: vid.title, artist: resolvedArtist, collectionTitle: "Video musical",
@@ -4246,8 +4338,18 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
     private let folderBookmarkKey = "bm.yt.downloadFolderBookmark.v1"
     private let folderNameKey = "bm.yt.downloadFolderName.v1"
     private let useAppFolderKey = "bm.yt.useAppDownloadsFolder.v1"
+    private let downloadLyricsEnabledKey = "bm.yt.downloadLyricsEnabled.v1"
 
     @Published private(set) var savedFolderName: String?
+    @Published var downloadLyricsEnabled: Bool = {
+        let key = "bm.yt.downloadLyricsEnabled.v1"
+        if UserDefaults.standard.object(forKey: key) == nil { return true }
+        return UserDefaults.standard.bool(forKey: key)
+    }() {
+        didSet {
+            UserDefaults.standard.set(downloadLyricsEnabled, forKey: downloadLyricsEnabledKey)
+        }
+    }
     @Published private(set) var activeTrackIDs: Set<String> = []
     @Published private(set) var downloadProgress: [String: Double] = [:]
     @Published private(set) var downloadedTracks: [DownloadedTrackRecord] = []
@@ -4353,6 +4455,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                 let coverURL = coversFolderURL.appendingPathComponent(coverName)
                 try? fm.removeItem(at: coverURL)
             }
+            LyricsService.shared.deleteOfflineLyrics(for: rec.id)
         }
         downloadedTracks.removeAll { idSet.contains($0.id) }
         saveDownloadedIndex()
@@ -4484,6 +4587,14 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         guard (try? fm.copyItem(at: tempURL, to: dest)) != nil else { return }
         let fileSize = ((try? fm.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber)?.int64Value ?? 0
         let coverName = await cacheCoverLocally(for: track)
+        if downloadLyricsEnabled {
+            let asset = AVURLAsset(url: dest)
+            let durCM = (try? await asset.load(.duration)) ?? .zero
+            let durSec = durCM.seconds
+            let validDur = (durSec.isFinite && durSec > 10) ? durSec : 0
+            let lyricsState = await LyricsService.shared.fetchLyrics(for: track, duration: validDur)
+            LyricsService.shared.saveOfflineLyrics(lyricsState, for: track.id)
+        }
         let record = DownloadedTrackRecord(
             id: track.id,
             track: track,

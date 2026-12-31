@@ -84,6 +84,7 @@ struct DetailView: View {
                             animatedVideoURL: activeVideoURL,
                             height: CGFloat(heroTuning.heroHeight)
                         )
+                        .id("dv_hero_\(node.id)_\(activeVideoURL?.absoluteString ?? heroCoverURL?.absoluteString ?? "")")
 
                         VStack(spacing: 4) {
                             Text(node.displayTitle)
@@ -95,7 +96,7 @@ struct DetailView: View {
                                 .padding(.horizontal, 20)
 
                             Text("Ariana Grande")
-                                .font(.system(size: 18, weight: .regular))
+                                .font(.system(size: 20, weight: .regular))
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.75), radius: CGFloat(heroTuning.textShadowRadius * 0.6), x: 0, y: 1)
                                 .blendMode(.plusLighter)
@@ -110,7 +111,7 @@ struct DetailView: View {
                             .padding(.top, 2)
                         }
                         .padding(.bottom, 8)
-                        .offset(y: CGFloat(heroTuning.textOffsetY) - 28)
+                        .offset(y: CGFloat(heroTuning.textOffsetY) + 20)
                     }
                 }
 
@@ -197,7 +198,7 @@ struct DetailView: View {
                     .padding(.top, 4)
                     .offset(y: useExpandedHero ? CGFloat(heroTuning.buttonsOffsetY) : 0)
                 }
-                .padding(.top, useExpandedHero ? -28 : 18)
+                .padding(.top, useExpandedHero ? 20 : 18)
 
                 // Description preview matching YouTubeCollectionView / Apple Music style (below action buttons)
                 if !descriptionText.isEmpty {
@@ -208,8 +209,8 @@ struct DetailView: View {
                         VStack(spacing: 12) {
                             ZStack(alignment: .bottomTrailing) {
                                 Text(descriptionText)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.56))
+                                    .font(.system(size: 14, weight: .regular))
+                                    .foregroundStyle(.white.opacity(0.38))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,7 +232,7 @@ struct DetailView: View {
                                     .blendMode(.plusLighter)
 
                                 Text(userStore.t("MÁS", "MORE", "MAIS"))
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: 13, weight: .bold))
                                     .foregroundStyle(.white)
                                     .padding(.leading, 6)
                             }
@@ -247,6 +248,14 @@ struct DetailView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                } else {
+                    Divider()
+                        .overlay(Color.white.opacity(0.14))
+                        .blendMode(.plusLighter)
+                        .padding(.horizontal, 20)
+                        .padding(.top, useExpandedHero ? 6 : 12)
+                        .padding(.bottom, -12)
+                        .offset(y: useExpandedHero ? CGFloat(heroTuning.buttonsOffsetY) + 8 : 0)
                 }
 
                 // Subsections (eras / discs / editions)
