@@ -64,6 +64,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published var repeatMode: RepeatMode = .off
     @Published var isNowPlayingPresented = false
     @Published private(set) var sleepTimerMinutes: Int = 0
+    @Published private(set) var playbackRate: Float = 1.0
     @Published private(set) var sleepTimerEndDate: Date?
     @Published private(set) var audioOutputIcon: String = "airplayaudio"
     @Published private(set) var audioOutputName: String = ""
@@ -191,6 +192,18 @@ final class AudioPlayerManager: ObservableObject {
 
     func configure(userStore: UserStore) {
         self.userStore = userStore
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        let clamped = max(0.5, min(2.0, (rate * 10).rounded() / 10))
+        playbackRate = clamped
+        if isPlaying {
+            player.rate = clamped
+            if isVideoModeActive {
+                separateVideoPlayer?.rate = clamped
+            }
+        }
+        updateNowPlayingInfo()
     }
 
     func setSleepTimer(minutes: Int) {
@@ -1042,7 +1055,8 @@ final class AudioPlayerManager: ObservableObject {
                 seek(to: 0)
             }
             player.play()
-            if isVideoModeActive { separateVideoPlayer?.play() }
+            player.rate = playbackRate
+            if isVideoModeActive { separateVideoPlayer?.rate = playbackRate }
             if isCrossfading { standbyPlayer.play() }
             isPlaying = true
             updateNowPlayingInfo()

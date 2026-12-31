@@ -1,8 +1,45 @@
 import UIKit
 import SwiftUI
 
+enum OrientationLock {
+    static var mask: UIInterfaceOrientationMask = .portrait
+
+    static func allowLandscape() {
+        mask = .allButUpsideDown
+        refreshTopViewController()
+    }
+
+    static func lockPortrait() {
+        mask = .portrait
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            if #available(iOS 16.0, *) {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            }
+        }
+        refreshTopViewController()
+    }
+
+    private static func refreshTopViewController() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        for window in scene.windows {
+            if #available(iOS 16.0, *) {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            } else {
+                UIViewController.attemptRotationToDeviceOrientation()
+            }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        OrientationLock.mask
+    }
+}
+
 @main
 struct BabydollMusicApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var userStore = UserStore()
     @StateObject private var catalogService = CatalogService()
     @StateObject private var player = AudioPlayerManager()

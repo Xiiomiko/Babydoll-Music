@@ -328,24 +328,18 @@ final class LyricsService: ObservableObject {
 
     /// Mirrors for LyricsPlus V2 (Apple Music–style syllable/word-synced JSON, no API key required).
     private static let lyricsPlusMirrors: [String] = [
-        "https://lyricsplus.binimum.org",
-        "https://lyricsplus.atomix.one",
-        "https://lyricsplus.prjktla.workers.dev",
-        "https://lyricsplus-seven.vercel.app",
-        "https://lyrics-plus-backend.vercel.app"
+        "https://lyricsplus.binimum.org"
     ]
 
     /// BiniLyrics serves Apple Music TTML files directly by metadata.
     private static let biniLyricsEndpoint = "https://lyrics-api.binimum.org/getLyrics"
 
     /// BetterLyrics API serves Apple Music-format TTML (word/syllable timing) by metadata.
-    private static let betterLyricsEndpoints: [String] = [
-        "https://lyrics-api.boidu.dev/getLyrics",
-        "https://lyrics-api.boidu.dev/qq/getLyrics"
-    ]
+    private static let betterLyricsEndpoints: [String] = []
 
     /// SimpMusic Lyrics API serves synced LRC/rich-sync lyrics by YouTube video ID or text search.
     private static let simpMusicBaseURL = "https://api-lyrics.simpmusic.org/v1"
+    private static let simpMusicEnabled = false
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -1632,6 +1626,7 @@ final class LyricsService: ObservableObject {
         duration: Double,
         isKaraokeForInstrumental: Bool
     ) async -> LyricsState? {
+        guard Self.simpMusicEnabled else { return nil }
         // Prefer direct YouTube video ID lookup when playing a YouTube Music track
         if track.code == "yt",
            let vid = track.id.split(separator: ":").last.map(String.init),

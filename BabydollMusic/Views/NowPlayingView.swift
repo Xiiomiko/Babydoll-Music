@@ -849,6 +849,8 @@ struct NowPlayingView: View {
     @Namespace private var artworkNS
     @State private var isDragging = false
     @State private var showFullscreenVideo = false
+    @State private var showSpeedPopover = false
+    @State private var speedRulerMode = false
     @State private var isDraggingVol = false
     @State private var volDragStart: Float?
     @State private var volDragValue: Float = 0
@@ -1071,13 +1073,17 @@ struct NowPlayingView: View {
                                 Spacer(minLength: 14)
 
                                 let artAdj = SavedLayout.adjustment(for: "np.artwork")
+                                let isVideoHero = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue)
                                 Color.clear
                                     .frame(
-                                        width: artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale),
-                                        height: artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale)
+                                        width: isVideoHero ? outerGeo.size.width : (artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale)),
+                                        height: isVideoHero ? (outerGeo.size.width * 9.0 / 16.0) : (artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale))
                                     )
                                     .matchedGeometryEffect(id: "big", in: artworkNS)
-                                    .offset(x: CGFloat(artAdj.dx), y: cal.artworkOffsetY - 5.5 + CGFloat(artAdj.dy))
+                                    .offset(
+                                        x: isVideoHero ? 0 : CGFloat(artAdj.dx),
+                                        y: isVideoHero ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(artAdj.dy))
+                                    )
                                     .inspectableLayoutAnchor(id: "np.artwork", label: "NowPlaying · Portada", screen: "NowPlaying")
                                     .contentShape(Rectangle())
                                     .onTapGesture {
@@ -1148,13 +1154,16 @@ struct NowPlayingView: View {
                         })
                         .offset(y: cal.progressBarOffsetY - 14.5)
                         .inspectableLayout(id: "np.scrubber", label: "NowPlaying · Barra tiempo", screen: "NowPlaying")
-                        .padding(.bottom, player.isPlayingVideoTrack && player.activeVideoPlayer != nil ? 12 : 42)
+                        .padding(.bottom, player.isPlayingVideoTrack && player.activeVideoPlayer != nil ? 6 : 42)
 
                         if player.isPlayingVideoTrack && player.activeVideoPlayer != nil {
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
                                     player.isVideoModeActive.toggle()
+                                    if player.isVideoModeActive && showLyrics {
+                                        showLyrics = false
+                                    }
                                 }
                             } label: {
                                 Label(
@@ -1163,20 +1172,43 @@ struct NowPlayingView: View {
                                         : userStore.t("Activar video", "Turn On Video", "Ativar vídeo"),
                                     systemImage: player.isVideoModeActive ? "tv.slash" : "tv"
                                 )
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(.white.opacity(0.14), in: Capsule())
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.84))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 4.5)
+                                .background(.white.opacity(0.11), in: Capsule())
                                 .blendMode(.plusLighter)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
-                            .offset(y: cal.progressBarOffsetY - 12)
-                            .padding(.bottom, 18)
+                            .offset(y: cal.progressBarOffsetY - 18)
+                            .padding(.bottom, 22)
                         }
 
                         // Main transport controls
-                        HStack(spacing: 42) {
+                        let showVideoExtras = player.isPlayingVideoTrack && player.activeVideoPlayer != nil
+                        HStack(spacing: showVideoExtras ? 0 : 42) {
+                            if showVideoExtras {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    speedRulerMode = false
+                                    showSpeedPopover.toggle()
+                                } label: {
+                                    Text(formatSpeedLabel(player.playbackRate))
+                                        .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(.white.opacity(showSpeedPopover ? 1.0 : 0.88))
+                                        .frame(width: 44, height: 40)
+                                }
+                                .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.88))
+                                .popover(isPresented: $showSpeedPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+                                    VideoSpeedPopover(
+                                        rate: player.playbackRate,
+                                        rulerMode: $speedRulerMode,
+                                        onChange: { player.setPlaybackRate($0) }
+                                    )
+                                    .presentationCompactAdaptation(.popover)
+                                }
+                                Spacer(minLength: 8)
+                            }
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 player.previousTrack()
@@ -1187,6 +1219,7 @@ struct NowPlayingView: View {
                                     .frame(width: 48, height: 48)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.84))
+                            if showVideoExtras { Spacer(minLength: 10) }
 
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1208,6 +1241,7 @@ struct NowPlayingView: View {
                                 .frame(width: 64, height: 64)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.82))
+                            if showVideoExtras { Spacer(minLength: 10) }
 
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1219,7 +1253,53 @@ struct NowPlayingView: View {
                                     .frame(width: 48, height: 48)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.84))
+
+                            if showVideoExtras {
+                                Spacer(minLength: 8)
+                                Menu {
+                                    Button {
+                                        player.setSleepTimer(minutes: -1)
+                                    } label: {
+                                        if player.sleepTimerMinutes == -1 {
+                                            Label(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"), systemImage: "checkmark")
+                                        } else {
+                                            Text(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"))
+                                        }
+                                    }
+                                    ForEach([60, 45, 30, 15, 10, 5], id: \.self) { mins in
+                                        let label = mins == 60
+                                            ? userStore.t("1 hora", "1 hour", "1 hora")
+                                            : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos")
+                                        Button {
+                                            player.setSleepTimer(minutes: mins)
+                                        } label: {
+                                            if player.sleepTimerMinutes == mins {
+                                                Label(label, systemImage: "checkmark")
+                                            } else {
+                                                Text(label)
+                                            }
+                                        }
+                                    }
+                                    Divider()
+                                    Button {
+                                        player.setSleepTimer(minutes: 0)
+                                    } label: {
+                                        if player.sleepTimerMinutes == 0 {
+                                            Label(userStore.t("Desactivado", "Off", "Desativado"), systemImage: "checkmark")
+                                        } else {
+                                            Text(userStore.t("Desactivado", "Off", "Desativado"))
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: player.sleepTimerMinutes != 0 ? "moon.zzz.fill" : "moon.zzz")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(player.sleepTimerMinutes != 0 ? 1.0 : 0.82))
+                                        .frame(width: 44, height: 40)
+                                }
+                                .accessibilityLabel(userStore.t("Temporizador de sueño", "Sleep timer", "Temporizador de sono"))
+                            }
                         }
+                        .padding(.horizontal, showVideoExtras ? 24 : 0)
                         .opacity(cal.transportOpacity)
                         .blendMode(cal.iconsBlend.blendMode)
                         .offset(y: -10.0)
@@ -1234,13 +1314,14 @@ struct NowPlayingView: View {
                             .padding(.bottom, 22)
 
                         // Bottom 3-button footer (Lyrics, AirPlay/Output, Queue)
+                        let lyricsDisabledForVideo = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil
                         HStack(spacing: 0) {
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 toggleLyrics()
                             } label: {
                                 Group {
-                                    if showLyrics {
+                                    if showLyrics && !lyricsDisabledForVideo {
                                         ZStack {
                                             Circle()
                                                 .fill(Color.white.opacity(0.88))
@@ -1252,12 +1333,13 @@ struct NowPlayingView: View {
                                     } else {
                                         Image(systemName: "quote.bubble")
                                             .font(.system(size: 18, weight: .semibold))
-                                            .foregroundStyle(Color.white.opacity(cal.queueBtnOpacity))
+                                            .foregroundStyle(Color.white.opacity(lyricsDisabledForVideo ? 0.28 : cal.queueBtnOpacity))
                                     }
                                 }
                                 .frame(width: 38, height: 38)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.88))
+                            .disabled(lyricsDisabledForVideo)
                             .frame(maxWidth: .infinity)
                             .accessibilityLabel(userStore.t("Letras", "Lyrics", "Letras"))
 
@@ -1516,34 +1598,30 @@ struct NowPlayingView: View {
                     .modifier(LegacyDismissDragModifier(isEnabled: onDismiss == nil, gesture: dismissDragGesture))
                     // Single flying hero artwork (matches bmToggleQueue in index.html)
                     .overlay(alignment: .topLeading) {
+                        let isShowingInlineVideo = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue)
                         ZStack {
-                            if player.isPlayingVideoTrack,
-                               player.isVideoModeActive,
-                               let videoPlayer = player.activeVideoPlayer,
-                               !(showLyrics || showQueue) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    NowPlayingVideoPlayerView(player: videoPlayer)
-                                        .frame(width: safeW, height: safeW * 9.0 / 16.0)
-                                        .clipped()
-                                    Button {
+                            if isShowingInlineVideo,
+                               let videoPlayer = player.activeVideoPlayer {
+                                let videoW = outerGeo.size.width
+                                let videoH = videoW * 9.0 / 16.0
+                                NowPlayingVideoPlayerView(player: videoPlayer)
+                                    .frame(width: videoW, height: videoH)
+                                    .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 0 : 18, style: .continuous))
+                                    .scaleEffect(player.isPlaying ? 1.0 : 0.78)
+                                    .shadow(
+                                        color: .black.opacity(player.isPlaying ? 0 : 0.35),
+                                        radius: player.isPlaying ? 0 : 18,
+                                        x: 0,
+                                        y: player.isPlaying ? 0 : 10
+                                    )
+                                    .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
+                                    .frame(width: videoW, height: videoH)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         showFullscreenVideo = true
-                                    } label: {
-                                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                            .padding(8)
-                                            .background(.black.opacity(0.45), in: Circle())
                                     }
-                                    .padding(10)
-                                }
-                                .frame(width: safeW, height: safeW * 9.0 / 16.0)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    showFullscreenVideo = true
-                                }
-                                .transition(.opacity)
+                                    .transition(.opacity)
                             } else {
                                 CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
                                     .id(track.id)
@@ -1560,16 +1638,16 @@ struct NowPlayingView: View {
                             }
                         }
                         .animation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: player.isCrossfading ? 0.95 : 0.35), value: track.id)
-                            .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying) ? cal.artworkPausedScale : 1.0)
+                            .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying && !isShowingInlineVideo) ? cal.artworkPausedScale : 1.0)
                             .shadow(
-                                color: .black.opacity((showQueue || showLyrics) ? 0.36 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
+                                color: isShowingInlineVideo ? .clear : .black.opacity((showQueue || showLyrics) ? 0.36 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
                                 radius: (showQueue || showLyrics) ? 10 : (player.isPlaying ? cal.artworkShadowRadius : cal.artworkShadowRadius * 0.65),
                                 x: 0,
                                 y: (showQueue || showLyrics) ? 4 : (player.isPlaying ? cal.artworkShadowY : cal.artworkShadowY * 0.55)
                             )
                             .offset(
-                                x: (showQueue || showLyrics) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
-                                y: (showQueue || showLyrics) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
+                                x: (showQueue || showLyrics || isShowingInlineVideo) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
+                                y: (showQueue || showLyrics || isShowingInlineVideo) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
                             )
                             .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : 1.0)
                             .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : "big", in: artworkNS, isSource: false)
@@ -1590,6 +1668,12 @@ struct NowPlayingView: View {
                 if let videoPlayer = player.activeVideoPlayer {
                     FullscreenVideoPlayerView(player: videoPlayer)
                         .ignoresSafeArea()
+                        .onAppear {
+                            OrientationLock.allowLandscape()
+                        }
+                        .onDisappear {
+                            OrientationLock.lockPortrait()
+                        }
                 }
             }
             // Calibrador visual (apagado: `NowPlayingCalibrator.isEnabled == false`).
@@ -4519,5 +4603,115 @@ private struct FullscreenVideoPlayerView: UIViewControllerRepresentable {
         if uiViewController.player !== player {
             uiViewController.player = player
         }
+    }
+}
+
+
+// MARK: - Playback Speed Popover (Apple Podcasts style)
+private func formatSpeedLabel(_ rate: Float) -> String {
+    let rounded = (rate * 10).rounded() / 10
+    if abs(rounded - rounded.rounded()) < 0.01 {
+        return "\(Int(rounded.rounded()))×"
+    }
+    return String(format: "%.1f×", rounded)
+}
+
+private struct VideoSpeedPopover: View {
+    let rate: Float
+    @Binding var rulerMode: Bool
+    let onChange: (Float) -> Void
+
+    private let presets: [Float] = [0.8, 1.0, 1.3, 1.5, 1.8, 2.0]
+    private let ticks: [Float] = stride(from: 0.5, through: 2.01, by: 0.1).map { Float(($0 * 10).rounded() / 10) }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            if !rulerMode {
+                HStack(spacing: 8) {
+                    ForEach(presets, id: \.self) { preset in
+                        let selected = abs(rate - preset) < 0.05
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onChange(preset)
+                        } label: {
+                            Text(selected ? formatSpeedLabel(preset) : (preset == floor(preset) ? "\(Int(preset))" : String(format: "%.1f", preset)))
+                                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(selected ? .black : .white.opacity(0.9))
+                                .frame(width: 40, height: 40)
+                                .background(selected ? Color.white.opacity(0.92) : Color.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.25).onEnded { _ in
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    rulerMode = true
+                                }
+                            }
+                        )
+                    }
+                }
+                Text("Desliza para mostrar más velocidades")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.65))
+            } else {
+                HStack(spacing: 12) {
+                    Image(systemName: "tortoise.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.75))
+                    HStack(spacing: 6) {
+                        ForEach(ticks, id: \.self) { tick in
+                            let isActive = abs(rate - tick) < 0.05
+                            let isMajor = abs(tick - 1.0) < 0.01 || abs(tick - 1.5) < 0.01 || abs(tick - 2.0) < 0.01 || abs(tick - 0.5) < 0.01
+                            Capsule()
+                                .fill(isActive ? Color.white : Color.white.opacity(isMajor ? 0.55 : 0.28))
+                                .frame(width: isActive ? 3.5 : 2, height: isActive ? 24 : (isMajor ? 18 : 12))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let totalW = CGFloat(ticks.count - 1) * 8.0
+                                let ratio = max(0, min(1, value.location.x / max(totalW, 1)))
+                                let raw = 0.5 + Float(ratio) * 1.5
+                                let snapped = (raw * 10).rounded() / 10
+                                if abs(snapped - rate) >= 0.05 {
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                    onChange(snapped)
+                                }
+                            }
+                    )
+                    Image(systemName: "hare.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        rulerMode = false
+                    }
+                } label: {
+                    Text("Velocidad: \(formatSpeedLabel(rate)) · Volver")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(minWidth: 290)
+        .background(Color.black.opacity(0.78))
+        .preferredColorScheme(.dark)
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { _ in
+                    if !rulerMode {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            rulerMode = true
+                        }
+                    }
+                }
+        )
     }
 }
