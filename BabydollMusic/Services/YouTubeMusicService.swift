@@ -423,6 +423,7 @@ final class YouTubeMusicService: ObservableObject {
     @Published private(set) var recentSearches: [String] = []
     @Published private(set) var recentSearchItems: [YouTubeRecentSearchEntry] = []
     @Published private(set) var savedVideos: [PlayableTrack] = []
+    @Published private(set) var videoPublishDates: [String: String] = [:]
     @Published private(set) var followedArtists: [YouTubeArtistRef] = []
     @Published private(set) var homeShelves: [YouTubeShelf] = []
     @Published private(set) var isLoadingHome = false
@@ -530,6 +531,7 @@ final class YouTubeMusicService: ObservableObject {
     private let recentSearchesKey = "bm.yt.recentSearches.v1"
     private let recentSearchItemsKey = "bm.yt.recentSearchItems.v1"
     private let savedVideosKey = "bm.yt.savedVideos.v1"
+    private let videoDatesKey = "bm.yt.videoPublishDates.v1"
     private let followedArtistsKey = "bm.yt.followedArtists.v1"
     private let recentAlbumsKey = "bm.yt.recentAlbums.v1"
     private let favoriteAlbumsKey = "bm.yt.favoriteAlbums.v1"
@@ -580,6 +582,10 @@ final class YouTubeMusicService: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: savedVideosKey),
            let decoded = try? JSONDecoder().decode([PlayableTrack].self, from: data) {
             savedVideos = decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: videoDatesKey),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            videoPublishDates = decoded
         }
         if let savedDurations = UserDefaults.standard.dictionary(forKey: resolvedDurationsKey) as? [String: Double] {
             resolvedDurations = savedDurations
@@ -1596,6 +1602,109 @@ final class YouTubeMusicService: ObservableObject {
             return lTour > rTour
         }
         return Array(sorted.prefix(limit))
+    }
+
+
+    func formattedVideoDate(for video: PlayableTrack) -> String? {
+        if let iso = videoPublishDates[video.msgID], !iso.isEmpty {
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.dateFormat = "yyyy-MM-dd"
+            if let date = parser.date(from: String(iso.prefix(10))) {
+                let out = DateFormatter()
+                out.locale = Locale(identifier: "es_ES")
+                out.dateFormat = "d MMM yyyy"
+                return out.string(from: date).replacingOccurrences(of: ".", with: "")
+            }
+            return String(iso.prefix(4))
+        }
+        return video.year
+    }
+
+    func sortVideosByDate(_ videos: [PlayableTrack]) -> [PlayableTrack] {
+        videos.sorted { lhs, rhs in
+            let lKey = videoDateSortKey(for: lhs)
+            let rKey = videoDateSortKey(for: rhs)
+            if lKey != rKey { return lKey > rKey }
+            return false
+        }
+    }
+
+    private func videoDateSortKey(for video: PlayableTrack) -> String {
+        if let iso = videoPublishDates[video.msgID], !iso.isEmpty {
+            return String(iso.prefix(10))
+        }
+        if let y = video.year, y.count == 4, Int(y) != nil {
+            return "\(y)-01-01"
+        }
+        return ""
+    }
+
+    func fetchMissingVideoDates(for videos: [PlayableTrack]) async {
+        let missingIDs = Array(Set(videos.map(\.msgID).filter { !$0.isEmpty && videoPublishDates[$0] == nil }))
+        guard !missingIDs.isEmpty else { return }
+        let apiKey = await YouTubeConfigStore.shared.apiKey
+        var fetched: [String: String] = [:]
+        // Batch up to 6 concurrent lookups to keep load fast and avoid rate limits
+        let chunkSize = 6
+        var idx = 0
+        while idx < missingIDs.count {
+            let slice = Array(missingIDs[idx..<min(idx + chunkSize, missingIDs.count)])
+            idx += chunkSize
+            let batch = await withTaskGroup(of: (String, String?).self) { group in
+                for vid in slice {
+                    group.addTask {
+                        let dateStr = await self.fetchSingleVideoPublishDate(videoId: vid, apiKey: apiKey)
+                        return (vid, dateStr)
+                    }
+                }
+                var out: [(String, String?)] = []
+                for await pair in group { out.append(pair) }
+                return out
+            }
+            for (vid, dateStr) in batch {
+                if let dateStr, !dateStr.isEmpty {
+                    fetched[vid] = dateStr
+                }
+            }
+        }
+        guard !fetched.isEmpty else { return }
+        for (k, v) in fetched {
+            videoPublishDates[k] = v
+        }
+        if let data = try? JSONEncoder().encode(videoPublishDates) {
+            UserDefaults.standard.set(data, forKey: videoDatesKey)
+        }
+    }
+
+    private func fetchSingleVideoPublishDate(videoId: String, apiKey: String) async -> String? {
+        guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
+            return nil
+        }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(YTClients.browserUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        let body: [String: Any] = [
+            "context": ["client": ["clientName": "WEB", "clientVersion": YTClients.webVersion, "hl": "es", "gl": "US"]],
+            "videoId": videoId
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let micro = json["microformat"] as? [String: Any],
+              let renderer = micro["playerMicroformatRenderer"] as? [String: Any] else {
+            return nil
+        }
+        if let pub = renderer["publishDate"] as? String, !pub.isEmpty {
+            return String(pub.prefix(10))
+        }
+        if let up = renderer["uploadDate"] as? String, !up.isEmpty {
+            return String(up.prefix(10))
+        }
+        return nil
     }
 
     /// Fetches all available official music videos for an artist, merged with their page carousel and sorted newest-first by release year.
@@ -2650,10 +2759,10 @@ final class YouTubeMusicService: ObservableObject {
             return mime.hasPrefix("video/mp4") && mime.contains("avc1")
         }
         let rank: [Int: Int] = [
-            136: 0, // 720p H.264 (proven stable & fast start on iOS)
-            298: 1, // 720p60 H.264
-            137: 2, // 1080p H.264
-            299: 3, // 1080p60 H.264
+            137: 0, // 1080p H.264 (max sharpness)
+            299: 1, // 1080p60 H.264
+            136: 2, // 720p H.264 fallback
+            298: 3, // 720p60 H.264 fallback
             135: 4, // 480p H.264
             134: 5  // 360p H.264
         ]

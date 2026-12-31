@@ -1142,15 +1142,15 @@ struct NowPlayingView: View {
                                             : userStore.t("Activar video", "Turn On Video", "Ativar vídeo"),
                                         systemImage: player.isVideoModeActive ? "tv.slash" : "tv"
                                     )
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.84))
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 4.5)
-                                    .background(.white.opacity(0.11), in: Capsule())
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.82))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 3.5)
+                                    .background(.white.opacity(0.10), in: Capsule())
                                     .blendMode(.plusLighter)
                                 }
                                 .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
-                                .offset(y: cal.progressBarOffsetY - 24)
+                                .offset(y: cal.progressBarOffsetY - 31)
                             }
                         }
 

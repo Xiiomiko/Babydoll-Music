@@ -1549,13 +1549,14 @@ struct YouTubeArtistView: View {
     }
 
     private func videosShelf(_ videos: [PlayableTrack]) -> some View {
+        let sortedVideos = yt.sortVideosByDate(videos)
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 14) {
-                ForEach(videos) { video in
+                ForEach(sortedVideos) { video in
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         yt.recordRecentTrack(video)
-                        player.play(track: video, in: videos)
+                        player.play(track: video, in: sortedVideos)
                     } label: {
                         VStack(alignment: .leading, spacing: 7) {
                             CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 12)
@@ -1572,7 +1573,7 @@ struct YouTubeArtistView: View {
                                         ExplicitBadge(useVibrancy: true)
                                     }
                                 }
-                                Text(video.year ?? video.artist)
+                                Text(yt.formattedVideoDate(for: video) ?? video.artist)
                                     .font(.system(size: 12))
                                     .foregroundStyle(.white.opacity(0.58))
                                     .blendMode(.plusLighter)
@@ -1582,6 +1583,9 @@ struct YouTubeArtistView: View {
                         .frame(width: 210, alignment: .leading)
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    .task(id: video.msgID) {
+                        await yt.fetchMissingVideoDates(for: [video])
+                    }
                     .contextMenu {
                         Button {
                             yt.toggleSavedVideo(video)
@@ -2483,7 +2487,7 @@ struct YouTubeArtistVideosGridView: View {
     @State private var isLoadingMore = false
 
     private var displayedVideos: [PlayableTrack] {
-        allVideos.isEmpty ? videos : allVideos
+        yt.sortVideosByDate(allVideos.isEmpty ? videos : allVideos)
     }
 
     private let columns = [
@@ -2515,7 +2519,7 @@ struct YouTubeArtistVideosGridView: View {
                                         ExplicitBadge(useVibrancy: false)
                                     }
                                 }
-                                Text(video.year ?? video.artist)
+                                Text(yt.formattedVideoDate(for: video) ?? video.artist)
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -2548,12 +2552,14 @@ struct YouTubeArtistVideosGridView: View {
             if allVideos.isEmpty {
                 allVideos = videos
             }
+            await yt.fetchMissingVideoDates(for: videos)
             guard !artistName.isEmpty, !isLoadingMore else { return }
             isLoadingMore = true
             defer { isLoadingMore = false }
             let fetched = await yt.fetchArtistAllVideos(artistName: artistName, seedVideos: videos, limit: 60)
             if !fetched.isEmpty {
                 allVideos = fetched
+                await yt.fetchMissingVideoDates(for: fetched)
             }
         }
     }
