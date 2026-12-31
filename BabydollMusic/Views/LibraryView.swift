@@ -3,9 +3,23 @@ import SwiftUI
 struct LibraryView: View {
     @EnvironmentObject private var catalog: CatalogService
     @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var yt = YouTubeMusicService.shared
     @ObservedObject private var ytDownloader = YouTubeDirectDownloader.shared
+    @Namespace private var recentZoomNS
+
+    private var recentBabydollNodes: [CatalogNode] {
+        let allNodes = catalog.albums + catalog.singlesAndEPs + catalog.collaborations
+        return userStore.recentAlbumIDs.compactMap { id in
+            allNodes.first(where: { $0.id == id })
+        }
+    }
+
+    private let recentColumns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
 
     var onOpenSettings: () -> Void = {}
 
@@ -150,6 +164,9 @@ struct LibraryView: View {
                             showDivider: false
                         )
                     }
+
+                    // Apple Music–style "Recientes" 2-column grid
+                    libraryRecentsSection
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 120)
@@ -165,6 +182,170 @@ struct LibraryView: View {
             }
         }
         .tint(.primary)
+    }
+
+    @ViewBuilder
+    private var libraryRecentsSection: some View {
+        let playlists = Array(userStore.playlists.prefix(6))
+        if modeStore.mode == .youtube {
+            let items = Array(yt.recentTracks.filter { !$0.isMusicVideo }.prefix(16))
+            if !playlists.isEmpty || !items.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(userStore.t("Recientes", "Recently Added", "Recentes"))
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 18)
+
+                    LazyVGrid(columns: recentColumns, spacing: 18) {
+                        ForEach(playlists) { pl in
+                            NavigationLink {
+                                PlaylistDetailView(playlistID: pl.id)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.primary.opacity(0.08))
+                                                .overlay {
+                                                    Image(systemName: "music.note.list")
+                                                        .font(.system(size: 32, weight: .regular))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+                                    Text(pl.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(userStore.t("Playlist", "Playlist", "Playlist"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach(items) { tr in
+                            NavigationLink {
+                                RecentTrackDetailView(track: tr)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay {
+                                            CachedCoverImage(
+                                                url: tr.coverURL ?? tr.thumbURL,
+                                                cornerRadius: 12
+                                            )
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+                                        .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
+
+                                    Text(tr.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+
+                                    Text(tr.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+                .padding(.top, 24)
+            }
+        } else {
+            let recentTracks: [PlayableTrack] = {
+                let allNodes = catalog.albums + catalog.singlesAndEPs + catalog.collaborations
+                var tracks: [PlayableTrack] = []
+                for id in userStore.recentAlbumIDs {
+                    if let node = allNodes.first(where: { $0.id == id }),
+                       let firstTrack = node.tracks.first {
+                        tracks.append(firstTrack)
+                    }
+                }
+                return Array(tracks.prefix(16))
+            }()
+            if !playlists.isEmpty || !recentTracks.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(userStore.t("Recientes", "Recently Added", "Recentes"))
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 18)
+
+                    LazyVGrid(columns: recentColumns, spacing: 18) {
+                        ForEach(playlists) { pl in
+                            NavigationLink {
+                                PlaylistDetailView(playlistID: pl.id)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.primary.opacity(0.08))
+                                                .overlay {
+                                                    Image(systemName: "music.note.list")
+                                                        .font(.system(size: 32, weight: .regular))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+                                    Text(pl.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(userStore.t("Playlist", "Playlist", "Playlist"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach(recentTracks) { tr in
+                            NavigationLink {
+                                RecentTrackDetailView(track: tr)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay {
+                                            CachedCoverImage(
+                                                url: tr.coverURL ?? tr.thumbURL,
+                                                cornerRadius: 12
+                                            )
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+                                        .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
+
+                                    Text(tr.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+
+                                    Text(tr.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+                .padding(.top, 24)
+            }
+        }
     }
 
     private func libraryNavRow<Dest: View>(
@@ -231,7 +412,7 @@ private struct ListPlayActionsRow: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 46)
-                .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
             }
             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
 
@@ -245,7 +426,7 @@ private struct ListPlayActionsRow: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 46)
-                .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
             }
             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
         }
@@ -394,6 +575,8 @@ struct AllSongsListView: View {
 struct CollectionGridView: View {
     let title: String
     let items: [CatalogNode]
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
     @Namespace private var albumZoomNS
 
     private let columns = [
@@ -403,7 +586,26 @@ struct CollectionGridView: View {
 
     var body: some View {
         ScrollView {
-            LazyVGrid(columns: columns, spacing: 18) {
+            VStack(spacing: 16) {
+                let allTracks = items.flatMap(\.tracks)
+                if !allTracks.isEmpty {
+                    ListPlayActionsRow(
+                        playTitle: userStore.t("Reproducir", "Play", "Tocar"),
+                        shuffleTitle: userStore.t("Aleatorio", "Shuffle", "Aleatório"),
+                        onShuffle: {
+                            player.playShuffled(list: allTracks, applyShuffleFilter: false)
+                        },
+                        onPlay: {
+                            if let first = allTracks.first {
+                                player.play(track: first, in: allTracks)
+                            }
+                        }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
+
+                LazyVGrid(columns: columns, spacing: 18) {
                 ForEach(items) { node in
                     let zoomID = "lib_bd_\(node.id)"
                     NavigationLink {
@@ -420,13 +622,18 @@ struct CollectionGridView: View {
                                         cornerRadius: 14
                                     )
                                 }
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
                                 .shadow(color: .black.opacity(0.20), radius: 7, x: 0, y: 4)
 
-                            Text(node.displayTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .foregroundStyle(.primary)
+                            HStack(spacing: 5) {
+                                Text(node.displayTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .foregroundStyle(.primary)
+                                if node.tracks.contains(where: { $0.isExplicit == true }) {
+                                    ExplicitBadge(useVibrancy: false)
+                                }
+                            }
 
                             if let year = node.year, !year.isEmpty {
                                 Text(year)
@@ -442,6 +649,7 @@ struct CollectionGridView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 28)
+            }
         }
         .trackDockScroll()
         .navigationTitle(title)
@@ -538,6 +746,7 @@ struct VideosListView: View {
 
 struct YouTubeLibraryAlbumsView: View {
     @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var yt = YouTubeMusicService.shared
     @Namespace private var albumZoomNS
     @State private var query = ""
@@ -580,6 +789,47 @@ struct YouTubeLibraryAlbumsView: View {
             } else {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 22) {
+                        ListPlayActionsRow(
+                            playTitle: userStore.t("Reproducir", "Play", "Tocar"),
+                            shuffleTitle: userStore.t("Aleatorio", "Shuffle", "Aleatório"),
+                            onShuffle: {
+                                let allDisplayed = savedAlbums + recentOnly
+                                if let first = allDisplayed.randomElement() {
+                                    Task { @MainActor in
+                                        let list = (try? await yt.fetchCollectionTracks(
+                                            browseId: first.browseId,
+                                            fallbackTitle: first.title,
+                                            fallbackArtist: first.subtitle,
+                                            fallbackCover: first.coverURL
+                                        )) ?? yt.recentTracks
+                                        if !list.isEmpty {
+                                            player.playShuffled(list: list, applyShuffleFilter: false)
+                                        }
+                                    }
+                                } else if !yt.recentTracks.isEmpty {
+                                    player.playShuffled(list: yt.recentTracks, applyShuffleFilter: false)
+                                }
+                            },
+                            onPlay: {
+                                let allDisplayed = savedAlbums + recentOnly
+                                if let first = allDisplayed.first {
+                                    Task { @MainActor in
+                                        let list = (try? await yt.fetchCollectionTracks(
+                                            browseId: first.browseId,
+                                            fallbackTitle: first.title,
+                                            fallbackArtist: first.subtitle,
+                                            fallbackCover: first.coverURL
+                                        )) ?? yt.recentTracks
+                                        if let track = list.first {
+                                            player.play(track: track, in: list)
+                                        }
+                                    }
+                                } else if let track = yt.recentTracks.first {
+                                    player.play(track: track, in: yt.recentTracks)
+                                }
+                            }
+                        )
+
                         if !savedAlbums.isEmpty {
                             albumSection(userStore.t("Guardados", "Saved", "Salvos"), items: savedAlbums)
                         }
@@ -597,7 +847,7 @@ struct YouTubeLibraryAlbumsView: View {
         .barHeader(userStore.t("Álbumes", "Albums", "Álbuns"), hidesOnScroll: true)
         .searchable(
             text: $query,
-            placement: .navigationBarDrawer(displayMode: .always),
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: userStore.t("Buscar álbumes...", "Search albums...", "Buscar álbuns...")
         )
     }
@@ -621,12 +871,17 @@ struct YouTubeLibraryAlbumsView: View {
                         .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            CachedCoverImage(url: item.coverURL, cornerRadius: 12)
+                            CachedCoverImage(url: item.coverURL, cornerRadius: 8)
                                 .aspectRatio(1, contentMode: .fit)
-                            Text(item.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                Text(item.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if item.isExplicit == true {
+                                    ExplicitBadge(useVibrancy: false)
+                                }
+                            }
                             if !item.subtitle.isEmpty {
                                 Text(item.subtitle)
                                     .font(.caption)
@@ -708,7 +963,7 @@ struct YouTubeLibrarySongsView: View {
         .barHeader(userStore.t("Canciones", "Songs", "Músicas"), hidesOnScroll: true)
         .searchable(
             text: $query,
-            placement: .navigationBarDrawer(displayMode: .always),
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: userStore.t("Buscar canciones...", "Search songs...", "Buscar músicas...")
         )
         .sheet(item: $trackForPlaylist) { track in
@@ -786,11 +1041,209 @@ struct YouTubeLibraryFavoritesView: View {
         .barHeader(userStore.t("Favoritas", "Favorites", "Favoritas"), hidesOnScroll: true)
         .searchable(
             text: $query,
-            placement: .navigationBarDrawer(displayMode: .always),
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: userStore.t("Buscar favoritas...", "Search favorites...", "Buscar favoritas...")
         )
         .sheet(item: $trackForPlaylist) { track in
             PlaylistPickerSheet(track: track)
+        }
+    }
+}
+
+
+// MARK: - Apple Music–style Single-Song Album View for Biblioteca › Recientes
+struct RecentTrackDetailView: View {
+    let track: PlayableTrack
+
+    @EnvironmentObject private var catalog: CatalogService
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var trackForPlaylist: PlayableTrack?
+
+    private var matchingBabydollNode: CatalogNode? {
+        guard track.code != "yt" else { return nil }
+        let allNodes = catalog.albums + catalog.singlesAndEPs + catalog.collaborations
+        let col = track.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allNodes.first { node in
+            node.tracks.contains(where: { $0.id == track.id })
+                || (!col.isEmpty && node.displayTitle.lowercased() == col)
+        }
+    }
+
+    private var formattedMinutes: String {
+        guard track.duration > 0 else { return "" }
+        let mins = max(1, Int((track.duration / 60.0).rounded()))
+        return mins == 1
+            ? userStore.t("1 minuto", "1 minute", "1 minuto")
+            : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos")
+    }
+
+    private var isDownloaded: Bool {
+        downloader.isDownloaded(track.id)
+    }
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 10)
+                    .frame(width: 240, height: 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+                    .shadow(color: .black.opacity(0.28), radius: 18, x: 0, y: 10)
+                    .padding(.top, 12)
+
+                VStack(spacing: 4) {
+                    Text(track.title)
+                        .font(.title2.weight(.bold))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+
+                    Text(track.artist)
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+
+                    if let year = track.year, !year.isEmpty {
+                        Text(year)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                // Apple Music–style action bar: Shuffle, Play, Download
+                HStack(spacing: 12) {
+                    Button {
+                        player.playShuffled(list: [track], applyShuffleFilter: false)
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 48, height: 48)
+                            .background(Color.primary.opacity(0.10), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        player.play(track: track, in: [track])
+                    } label: {
+                        Label(userStore.t("Reproducir", "Play", "Tocar"), systemImage: "play.fill")
+                            .font(.headline)
+                            .foregroundStyle(Color(UIColor.systemBackground))
+                            .padding(.horizontal, 28)
+                            .frame(height: 48)
+                            .background(Color.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if track.code == "yt" {
+                            downloader.downloadAndShare(track: track)
+                        } else {
+                            downloader.downloadBabydollTrack(track)
+                        }
+                    } label: {
+                        AppleMusicDownloadProgressIcon(
+                            isDownloading: downloader.isDownloading(track.id),
+                            isDownloaded: isDownloaded,
+                            progress: downloader.progress(for: track.id) ?? 0,
+                            size: 24
+                        )
+                        .frame(width: 48, height: 48)
+                        .background(Color.primary.opacity(0.10), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
+
+                // Single track row
+                VStack(spacing: 0) {
+                    Divider().padding(.horizontal, 18)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            player.play(track: track, in: [track])
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("1")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 20)
+
+                                Text(track.title)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Menu {
+                            TrackMenuContent(
+                                track: track,
+                                onPlay: { player.play(track: track, in: [track]) },
+                                onAddToPlaylist: { trackForPlaylist = track }
+                            )
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+
+                    Divider().padding(.horizontal, 18)
+                }
+                .padding(.top, 8)
+
+                // Metadata footer
+                VStack(alignment: .leading, spacing: 4) {
+                    let meta = [
+                        userStore.t("1 canción", "1 song", "1 música"),
+                        formattedMinutes
+                    ].filter { !$0.isEmpty }.joined(separator: ", ")
+                    Text(meta)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18)
+
+                // "Mostrar álbum completo" row (Apple Music style)
+                if let node = matchingBabydollNode {
+                    VStack(spacing: 0) {
+                        Divider().padding(.horizontal, 18)
+                        NavigationLink {
+                            DetailView(node: node)
+                        } label: {
+                            HStack {
+                                Text(userStore.t("Mostrar álbum completo", "Show Complete Album", "Mostrar álbum completo"))
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 14)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Divider().padding(.horizontal, 18)
+                    }
+                    .padding(.top, 6)
+                }
+            }
+            .padding(.bottom, 120)
+        }
+        .trackDockScroll()
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $trackForPlaylist) { tr in
+            PlaylistPickerSheet(track: tr)
         }
     }
 }

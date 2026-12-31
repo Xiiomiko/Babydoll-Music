@@ -1020,16 +1020,23 @@ final class AudioPlayerManager: ObservableObject {
     /// Starts playing the displayed artist top songs first, then continuously queues
     /// more songs and recommendations from the artist instead of looping the same list.
     func playArtistRadio(tracks: [PlayableTrack], artistName: String) {
-        guard let first = tracks.first else { return }
+        let normalizedTarget = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artistOnly = tracks.filter {
+            let a = $0.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normalizedTarget.isEmpty || a.contains(normalizedTarget) || normalizedTarget.contains(a)
+        }
+        let pool = artistOnly.isEmpty ? tracks : artistOnly
+        let shuffled = pool.shuffled()
+        guard let first = shuffled.first else { return }
         artistRadioTask?.cancel()
         artistRadioTask = nil
         isArtistRadioQueue = true
         artistRadioArtistName = artistName
         isFetchingRadioRecommendations = false
 
-        originalQueue = tracks
+        originalQueue = shuffled
         isShuffleEnabled = false
-        queue = tracks
+        queue = shuffled
         currentIndex = 0
         loadAndPlayCurrent()
         fetchAndAppendArtistRadioIfNeeded(seedTrack: first, playNextImmediately: false)
@@ -1058,7 +1065,15 @@ final class AudioPlayerManager: ObservableObject {
                   self.isArtistRadioQueue == expectedArtistRadio else { return }
 
             let currentIDs = Set(self.queue.map(\.id))
-            let newTracks = fetched.filter { !currentIDs.contains($0.id) }
+            let normalizedTarget = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let newTracks = fetched.filter { candidate in
+                guard !currentIDs.contains(candidate.id) else { return false }
+                if expectedArtistRadio && !normalizedTarget.isEmpty {
+                    let candArtist = candidate.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return candArtist.contains(normalizedTarget) || normalizedTarget.contains(candArtist)
+                }
+                return true
+            }
             if !newTracks.isEmpty {
                 self.queue.append(contentsOf: newTracks)
                 if !self.isShuffleEnabled {
@@ -1144,7 +1159,10 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue.remove(at: origIdx)
         }
         syncCurrentIndex()
+        preloadedNextTrackID = nil
+        preloadedNextItem = nil
         saveLastPlaybackState()
+        preloadNextTrack()
     }
 
     func moveQueueItem(from source: Int, to destination: Int) {
@@ -1165,6 +1183,8 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue = queue
         }
         syncCurrentIndex()
+        preloadedNextTrackID = nil
+        preloadedNextItem = nil
         saveLastPlaybackState()
         preloadNextTrack()
     }
@@ -1176,6 +1196,8 @@ final class AudioPlayerManager: ObservableObject {
         if !isShuffleEnabled {
             originalQueue = queue
         }
+        preloadedNextTrackID = nil
+        preloadedNextItem = nil
         saveLastPlaybackState()
     }
 
@@ -1385,13 +1407,19 @@ final class AudioPlayerManager: ObservableObject {
             // Check local Apple Music–style offline download first (supports both .m4a audio and .mp4 video)
             if let offlineURL = YouTubeDirectDownloader.shared.localFileURL(for: track.id) {
                 let isVideoFile = offlineURL.pathExtension.lowercased() == "mp4"
+                if let coverURL = YouTubeDirectDownloader.shared.localCoverURL(for: track.id),
+                   let localImg = UIImage(contentsOfFile: coverURL.path) {
+                    artworkImage = localImg
+                    artworkTrackID = track.id
+                }
                 teardownSeparateVideoPlayer()
+                updateNowPlayingInfo()
                 startItem(
                     url: offlineURL,
                     mimeOverride: nil,
                     recordPlay: recordPlay,
                     track: track,
-                    mimeHint: isVideoFile ? "video/mp4" : "audio/mp4",
+                    mimeHint: nil,
                     isMuxedVideo: isVideoFile
                 )
                 return
@@ -1489,13 +1517,19 @@ final class AudioPlayerManager: ObservableObject {
 
         if let offlineURL = YouTubeDirectDownloader.shared.localFileURL(for: track.id) {
             let isVideoFile = offlineURL.pathExtension.lowercased() == "mp4"
+            if let coverURL = YouTubeDirectDownloader.shared.localCoverURL(for: track.id),
+               let localImg = UIImage(contentsOfFile: coverURL.path) {
+                artworkImage = localImg
+                artworkTrackID = track.id
+            }
             teardownSeparateVideoPlayer()
+            updateNowPlayingInfo()
             startItem(
                 url: offlineURL,
                 mimeOverride: nil,
                 recordPlay: recordPlay,
                 track: track,
-                mimeHint: isVideoFile ? "video/mp4" : "audio/mp4",
+                mimeHint: nil,
                 isMuxedVideo: isVideoFile
             )
             return
@@ -1526,22 +1560,23 @@ final class AudioPlayerManager: ObservableObject {
         needsReload = false
 
         configureAudioSession()
-        // Si ya está en caché se abre del teléfono, al instante
+        // Si ya está en caché o descargado en disco se abre del teléfono, al instante y 100% offline
         // Never let an audio-only .m4a cache file or audio/mp4 MIME override hijack a live music video stream.
-        let cached = (!isMuxedVideo && !keepSeparateVideo && !track.isMusicVideo && mimeOverride == nil) ? AudioCache.shared.localURL(for: track.id) : nil
+        let cached = (!url.isFileURL && !isMuxedVideo && !keepSeparateVideo && !track.isMusicVideo && mimeOverride == nil) ? AudioCache.shared.localURL(for: track.id) : nil
+        let isLocalFile = (cached != nil) || url.isFileURL
         var options: [String: Any] = [
             // Local: timing exacto. Remoto: arranca de inmediato sin esperar escaneos HTTP extra.
-            AVURLAssetPreferPreciseDurationAndTimingKey: cached != nil
+            AVURLAssetPreferPreciseDurationAndTimingKey: isLocalFile
         ]
-        let isHLSStream = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        if cached == nil, !isMuxedVideo, !isHLSStream, let mime = mimeOverride ?? workingMime[track.id] {
+        let isHLSStream = !isLocalFile && (url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8"))
+        if !isLocalFile, !isMuxedVideo, !isHLSStream, let mime = mimeOverride ?? workingMime[track.id] {
             options[AVURLAssetOverrideMIMETypeKey] = mime
         }
-        if cached == nil, !httpHeaders.isEmpty {
+        if !isLocalFile, !httpHeaders.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
         }
         let item: AVPlayerItem
-        if !isMuxedVideo, !keepSeparateVideo, !track.isMusicVideo, mimeOverride == nil, let readyItem = takePreload(for: track.id) {
+        if !isLocalFile, !isMuxedVideo, !keepSeparateVideo, !track.isMusicVideo, mimeOverride == nil, let readyItem = takePreload(for: track.id) {
             // Ya está descargada/precargada: cambio instantáneo de reproductor
             let old = player
             activeIsA.toggle()
@@ -1580,7 +1615,7 @@ final class AudioPlayerManager: ObservableObject {
             } else {
                 item.preferredPeakBitRate = 0 // máxima calidad original
             }
-            item.preferredForwardBufferDuration = cached != nil ? 0 : 18.0
+            item.preferredForwardBufferDuration = isLocalFile ? 0 : 18.0
             if !isMuxedVideo {
                 EqualizerManager.shared.attachTap(to: item)
             }
@@ -1594,8 +1629,11 @@ final class AudioPlayerManager: ObservableObject {
                 activeVideoPlayer = nil
             }
         }
-        // En archivo local, reproducir sin esperar buffer artificial
-        player.automaticallyWaitsToMinimizeStalling = (cached == nil)
+        // En archivo local, reproducir sin esperar buffer artificial ni red
+        player.automaticallyWaitsToMinimizeStalling = !isLocalFile
+        if isLocalFile {
+            isBuffering = false
+        }
         player.volume = 1.0
         attachItemObservers(for: item)
         attachTimeObserver()

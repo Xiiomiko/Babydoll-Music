@@ -154,6 +154,8 @@ struct PlaylistsListView: View {
     @EnvironmentObject private var userStore: UserStore
     @EnvironmentObject private var catalog: CatalogService
     @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var modeStore = AppModeStore.shared
+    @ObservedObject private var yt = YouTubeMusicService.shared
     @AppStorage("bm.pl.grid") private var isGrid = false
     @AppStorage("bm.pl.sort") private var sort = 4
     @State private var onlyFavorites = false
@@ -227,8 +229,23 @@ struct PlaylistsListView: View {
             }
     }
 
+    private var favoriteSongsCount: Int {
+        if modeStore.mode == .youtube {
+            return yt.recentTracks.filter { userStore.isFavorite($0.id) }.count
+        }
+        return userStore.favoriteIDs.count
+    }
+
+    @ViewBuilder private var favoriteSongsDestination: some View {
+        if modeStore.mode == .youtube {
+            YouTubeLibraryFavoritesView()
+        } else {
+            FavoritesListView()
+        }
+    }
+
     @ViewBuilder private var content: some View {
-        if folders.isEmpty && playlists.isEmpty {
+        if folderID != nil && folders.isEmpty && playlists.isEmpty {
             VStack(spacing: 14) {
                 Image(systemName: "music.note.list").font(.system(size: 46))
                 Text(folderID == nil
@@ -244,6 +261,15 @@ struct PlaylistsListView: View {
             ScrollView {
                 if folderID != nil, !folderTracks.isEmpty { pills.padding(.horizontal, 20) }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible())], spacing: 20) {
+                    if folderID == nil {
+                        NavigationLink {
+                            favoriteSongsDestination
+                        } label: {
+                            cell(userStore.t("Canciones favoritas", "Favourite Songs", "Músicas favoritas")) {
+                                FavouriteSongsArtwork(size: 164, radius: 12)
+                            }
+                        }
+                    }
                     ForEach(folders) { folder in
                         NavigationLink { PlaylistsListView(folderID: folder.id) } label: {
                             cell(folder.name) { FolderArtwork(folder: folder, size: 164) }
@@ -262,6 +288,21 @@ struct PlaylistsListView: View {
             }
         } else {
             List {
+                if folderID == nil {
+                    NavigationLink {
+                        favoriteSongsDestination
+                    } label: {
+                        let favCount = favoriteSongsCount
+                        row(
+                            userStore.t("Canciones favoritas", "Favourite Songs", "Músicas favoritas"),
+                            favCount == 1
+                                ? userStore.t("1 canción", "1 song", "1 música")
+                                : userStore.t("\(favCount) canciones", "\(favCount) songs", "\(favCount) músicas")
+                        ) {
+                            FavouriteSongsArtwork(size: 64, radius: 10)
+                        }
+                    }
+                }
                 if folderID != nil, !folderTracks.isEmpty {
                     pills.listRowSeparator(.hidden)
                 }
@@ -639,7 +680,7 @@ private struct MoveToFolderSheet: View {
                 }
             }
             .listStyle(.plain)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic),
                         prompt: userStore.t("Buscar en playlists", "Search Playlists", "Buscar em playlists"))
             .navigationTitle(userStore.folders.first { $0.id == current }?.name
                              ?? userStore.t("Todas las playlists", "All Playlists", "Todas as playlists"))
@@ -847,7 +888,7 @@ private struct AddMusicSheet: View {
                 .foregroundStyle(.primary)
             }
             .listStyle(.plain)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic))
             .navigationTitle(userStore.t("Agregar música", "Add Music", "Adicionar música"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -856,5 +897,24 @@ private struct AddMusicSheet: View {
                 }
             }
         }
+    }
+}
+
+
+// MARK: - Apple Music–style Red Star Artwork for Canciones favoritas
+private struct FavouriteSongsArtwork: View {
+    let size: CGFloat
+    var radius: CGFloat = 10
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Color.white)
+            Image(systemName: "star.fill")
+                .font(.system(size: size * 0.52, weight: .bold))
+                .foregroundStyle(Color(red: 0.99, green: 0.14, blue: 0.25))
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.12), radius: 4, x: 0, y: 2)
     }
 }

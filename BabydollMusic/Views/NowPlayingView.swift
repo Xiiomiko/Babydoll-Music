@@ -400,6 +400,7 @@ private struct NowPlayingArtistMenu: View, Equatable {
     var titleFontWeight: Font.Weight = .bold
     var artistFontWeight: Font.Weight = .medium
     var textBlend: BlendMode = .plusLighter
+    var isExplicit: Bool = false
     var onGoToAlbum: () -> Void
     var onGoToArtist: () -> Void
 
@@ -416,7 +417,8 @@ private struct NowPlayingArtistMenu: View, Equatable {
         lhs.artistFontSize == rhs.artistFontSize &&
         lhs.titleFontWeight == rhs.titleFontWeight &&
         lhs.artistFontWeight == rhs.artistFontWeight &&
-        lhs.textBlend == rhs.textBlend
+        lhs.textBlend == rhs.textBlend &&
+        lhs.isExplicit == rhs.isExplicit
     }
 
     var body: some View {
@@ -425,7 +427,8 @@ private struct NowPlayingArtistMenu: View, Equatable {
                 text: title,
                 font: .system(size: titleFontSize, weight: titleFontWeight),
                 color: .white.opacity(titleOpacity),
-                blendMode: textBlend
+                blendMode: textBlend,
+                showExplicitBadge: isExplicit
             )
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: ceil(titleFontSize * 1.28))
@@ -858,6 +861,8 @@ struct NowPlayingView: View {
     @State private var volEdge: Int = 0
     @State private var lastHwVolWrite: TimeInterval = 0
     @State private var showQueue = false
+    @State private var queueHeaderCollapsed = false
+    @State private var showQueueHistory = false
     @State private var showLyrics = false
     @State private var showLyricsProviderSheet = false
     /// Borde inferior real de la mini cabecera, medido en pantalla.
@@ -1341,17 +1346,17 @@ struct NowPlayingView: View {
                                             Circle()
                                                 .fill(Color.white.opacity(0.88))
                                             Image(systemName: "quote.bubble.fill")
-                                                .font(.system(size: 17, weight: .semibold))
+                                                .font(.system(size: 20, weight: .semibold))
                                                 .blendMode(.destinationOut)
                                         }
                                         .compositingGroup()
                                     } else {
                                         Image(systemName: "quote.bubble")
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: 21, weight: .semibold))
                                             .foregroundStyle(Color.white.opacity(lyricsDisabledForVideo ? 0.28 : cal.queueBtnOpacity))
                                     }
                                 }
-                                .frame(width: 38, height: 38)
+                                .frame(width: 42, height: 42)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.88))
                             .disabled(lyricsDisabledForVideo)
@@ -1363,9 +1368,9 @@ struct NowPlayingView: View {
                                 AirPlayPickerBridge.present()
                             } label: {
                                 Image(systemName: player.audioOutputIcon)
-                                    .font(.system(size: 19, weight: .semibold))
+                                    .font(.system(size: 22, weight: .semibold))
                                     .foregroundStyle(Color.white.opacity(cal.airplayOpacity))
-                                    .frame(width: 46, height: 38)
+                                    .frame(width: 48, height: 42)
                                     .overlay(alignment: .bottom) {
                                         if !player.audioOutputName.isEmpty {
                                             Text(player.audioOutputName)
@@ -1374,7 +1379,7 @@ struct NowPlayingView: View {
                                                 .lineLimit(1)
                                                 .truncationMode(.tail)
                                                 .frame(width: 200)
-                                                .offset(y: 16)
+                                                .offset(y: 22)
                                         }
                                     }
                             }
@@ -1391,24 +1396,24 @@ struct NowPlayingView: View {
                                             Circle()
                                                 .fill(Color.white.opacity(0.88))
                                             Image(systemName: "list.bullet")
-                                                .font(.system(size: 18, weight: .semibold))
+                                                .font(.system(size: 21, weight: .semibold))
                                                 .blendMode(.destinationOut)
                                         }
                                         .compositingGroup()
                                     } else {
                                         Image(systemName: "list.bullet")
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: 21, weight: .semibold))
                                             .foregroundStyle(Color.white.opacity(cal.queueBtnOpacity))
                                     }
                                 }
-                                .frame(width: 38, height: 38)
+                                .frame(width: 42, height: 42)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.88))
                             .frame(maxWidth: .infinity)
                         }
                         .blendMode(cal.iconsBlend.blendMode)
                         .frame(maxWidth: cal.bottomIconsWidth)
-                        .offset(y: cal.bottomIconsOffsetY)
+                        .offset(y: cal.bottomIconsOffsetY - 6)
                         .padding(.bottom, max(bottomInset, 28) + 14)
                         }
                         .background(
@@ -1642,7 +1647,7 @@ struct NowPlayingView: View {
                                 }
                                 .frame(width: videoW, height: videoH)
                                 .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: edgeToEdge ? 0 : 18, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: edgeToEdge ? 0 : 10, style: .circular))
                                 .scaleEffect(visualScale)
                                 .shadow(
                                     color: .black.opacity(edgeToEdge ? 0 : 0.35),
@@ -1667,7 +1672,7 @@ struct NowPlayingView: View {
                                 CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
                                     .id(track.id)
                                     .transition(.opacity)
-                                    .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 12 : 16, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 6 : 10, style: .circular))
                                 AnimatedArtworkOverlay(
                                     artist: track.artist,
                                     album: track.collectionTitle,
@@ -1675,7 +1680,7 @@ struct NowPlayingView: View {
                                     enabled: userStore.animatedArtworkMode != .off && !showLyrics && !showQueue && !player.isPlayingVideoTrack,
                                     isVisible: isPresented && !showLyrics && !showQueue && !player.isPlayingVideoTrack
                                 )
-                                .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 12 : 16, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 6 : 10, style: .circular))
                             }
                         }
                         .animation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: player.isCrossfading ? 0.95 : 0.35), value: track.id)
@@ -1690,7 +1695,7 @@ struct NowPlayingView: View {
                                 x: (showQueue || showLyrics || isVideoHeroOverlay) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
                                 y: (showQueue || showLyrics || isVideoHeroOverlay) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
                             )
-                            .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : 1.0)
+                            .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : ((showQueue && (queueHeaderCollapsed || showQueueHistory)) ? 0.0 : 1.0))
                             .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : "big", in: artworkNS, isSource: false)
                             .popupTransitionTarget()
                             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
@@ -1845,11 +1850,15 @@ struct NowPlayingView: View {
         }
         if next {
             queueStaggerIn = false
+            queueHeaderCollapsed = false
+            showQueueHistory = false
             withAnimation(.timingCurve(0.24, 1.02, 0.36, 1.0, duration: 0.38)) {
                 queueStaggerIn = true
             }
         } else {
             queueStaggerIn = false
+            queueHeaderCollapsed = false
+            showQueueHistory = false
         }
     }
 
@@ -1861,6 +1870,8 @@ struct NowPlayingView: View {
             if next {
                 showQueue = false
                 queueStaggerIn = false
+                queueHeaderCollapsed = false
+                showQueueHistory = false
             }
         }
         if next {
@@ -1916,6 +1927,7 @@ struct NowPlayingView: View {
                 titleFontWeight: cal.titleFontWeight.fontWeight,
                 artistFontWeight: cal.artistFontWeight.fontWeight,
                 textBlend: cal.textBlend.blendMode,
+                isExplicit: track.isExplicit == true,
                 onGoToAlbum: { onGoToAlbum?(track) },
                 onGoToArtist: { onGoToArtist?() }
             )
@@ -2176,23 +2188,170 @@ struct NowPlayingView: View {
         }
     }
 
+    private struct QueueScrollOffsetKey: PreferenceKey {
+        static var defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            value = nextValue()
+        }
+    }
+
+    private func queueHistoryTracks(excluding current: PlayableTrack) -> [PlayableTrack] {
+        var seen = Set<String>([current.id])
+        var result: [PlayableTrack] = []
+        let prevQueue = player.queue.prefix(max(0, player.currentIndex)).reversed()
+        for t in prevQueue where seen.insert(t.id).inserted {
+            result.append(t)
+        }
+        if current.code == "yt" {
+            for t in YouTubeMusicService.shared.recentTracks where seen.insert(t.id).inserted {
+                result.append(t)
+            }
+        }
+        return Array(result.prefix(24))
+    }
+
     private func queueSection(track: PlayableTrack) -> some View {
-        VStack(spacing: 14) {
-            // Compact mini header (tap thumbnail anchor to return to full cover)
-            HStack(spacing: 12) {
-                Color.clear
-                    .frame(width: 56, height: 56)
-                    .matchedGeometryEffect(id: "thumb", in: artworkNS)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard showQueue || showLyrics else { return }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        if showLyrics {
-                            toggleLyrics()
-                        } else {
-                            toggleQueue()
+        let historyItems = queueHistoryTracks(excluding: track)
+        return VStack(spacing: 14) {
+            // Apple Music-style History drawer revealed when pulling up at top of queue
+            if showQueueHistory {
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text(userStore.t("Historial", "History", "Histórico"))
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .blendMode(cal.textBlend.blendMode)
+                            Spacer()
+                            if !historyItems.isEmpty {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                        if track.code == "yt" {
+                                            YouTubeMusicService.shared.clearRecentTracks()
+                                        }
+                                        showQueueHistory = false
+                                    }
+                                } label: {
+                                    Text(userStore.t("Borrar", "Clear", "Limpar"))
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                        .blendMode(cal.textBlend.blendMode)
+                                }
+                                .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
+                            }
+                        }
+                        .padding(.horizontal, 26)
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.14))
+                            .frame(height: 0.6)
+                            .blendMode(cal.iconsBlend.blendMode)
+                            .padding(.horizontal, 26)
+                    }
+
+                    if historyItems.isEmpty {
+                        Text(userStore.t("Sin historial reciente", "No recent history", "Sem histórico recente"))
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .blendMode(cal.textBlend.blendMode)
+                            .padding(.horizontal, 26)
+                            .padding(.vertical, 10)
+                    } else {
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(spacing: 4) {
+                                ForEach(historyItems) { hTrack in
+                                    HStack(spacing: 12) {
+                                        CachedCoverImage(url: hTrack.thumbURL ?? hTrack.coverURL, cornerRadius: 6)
+                                            .frame(width: 44, height: 44)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 4) {
+                                                Text(hTrack.title)
+                                                    .font(.system(size: 15, weight: .medium))
+                                                    .foregroundStyle(.white.opacity(0.92))
+                                                    .blendMode(cal.textBlend.blendMode)
+                                                    .lineLimit(1)
+                                                if hTrack.isExplicit == true {
+                                                    ExplicitBadge(useVibrancy: cal.textBlend.blendMode == .plusLighter)
+                                                }
+                                            }
+                                            Text(hTrack.artist)
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(.white.opacity(cal.queueSubtitleOpacity))
+                                                .blendMode(cal.textBlend.blendMode)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        if hTrack.code == "yt" {
+                                            YouTubeMusicService.shared.recordRecentTrack(hTrack)
+                                        }
+                                        player.play(track: hTrack, in: historyItems)
+                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                            showQueueHistory = false
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.top, 4)
+                            .padding(.bottom, 6)
+                        }
+                        .frame(maxHeight: 210)
+                        .mask {
+                            VStack(spacing: 0) {
+                                LinearGradient(
+                                    colors: [.clear, .white],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 14)
+                                Rectangle().fill(Color.white)
+                                LinearGradient(
+                                    colors: [.white, .clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 14)
+                            }
                         }
                     }
+                }
+                .padding(.top, 2)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Compact mini header (collapses smoothly when scrolling down into Up Next)
+            HStack(spacing: 12) {
+                Group {
+                    if showQueueHistory {
+                        CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
+                            .frame(width: 56, height: 56)
+                    } else {
+                        Color.clear
+                            .frame(width: 56, height: 56)
+                            .matchedGeometryEffect(id: "thumb", in: artworkNS)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard showQueue || showLyrics else { return }
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.65)
+                    if showQueueHistory {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showQueueHistory = false
+                        }
+                    } else if showLyrics {
+                        toggleLyrics()
+                    } else {
+                        toggleQueue()
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 0) {
                     let miniTitleSize: CGFloat = 16
@@ -2201,7 +2360,8 @@ struct NowPlayingView: View {
                         text: track.title,
                         font: .system(size: miniTitleSize, weight: cal.titleFontWeight.fontWeight),
                         color: .white.opacity(cal.titleOpacity),
-                        blendMode: cal.textBlend.blendMode
+                        blendMode: cal.textBlend.blendMode,
+                        showExplicitBadge: track.isExplicit == true
                     )
                     .frame(height: ceil(miniTitleSize * 1.28))
                     MarqueeText(
@@ -2215,6 +2375,40 @@ struct NowPlayingView: View {
                 // Reinicia la animación al abrir la cola y al cambiar de canción
                 .id("\(track.id)-\(showQueue)-\(showLyrics)")
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .leading) {
+                    Menu {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onGoToArtist?()
+                        } label: {
+                            Label {
+                                Text(userStore.t("Ir al artista", "Go to Artist", "Ir para o artista"))
+                                Text(track.artist)
+                            } icon: {
+                                Image(systemName: "music.mic")
+                            }
+                        }
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onGoToAlbum?(track)
+                        } label: {
+                            Label {
+                                Text(userStore.t("Ir al álbum", "Go to Album", "Ir para o álbum"))
+                                if !track.collectionTitle.isEmpty {
+                                    Text(track.collectionTitle)
+                                }
+                            } icon: {
+                                Image(systemName: "square.stack")
+                            }
+                        }
+                    } label: {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2251,7 +2445,22 @@ struct NowPlayingView: View {
                 .equatable()
             }
             .padding(.horizontal, 26)
-            .padding(.top, 2)
+            .padding(.top, queueHeaderCollapsed ? 0 : 2)
+            .frame(height: queueHeaderCollapsed ? 0 : nil)
+            .opacity(queueHeaderCollapsed ? 0 : 1)
+            .clipped()
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [.clear, .white],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: queueHeaderCollapsed ? 18 : 6)
+                    Rectangle().fill(Color.white)
+                }
+            }
+            .allowsHitTesting(!queueHeaderCollapsed)
             .modifier(GlobalFrameReader { frame in miniHeaderBottom = frame.maxY })
 
             // 4 mode pills matching .bm-q-btns in index.html (stagger 40ms)
@@ -2308,10 +2517,19 @@ struct NowPlayingView: View {
 
             // Header label (stagger 70ms)
             HStack {
-                Text(userStore.t("Siguiente en la cola", "Playing Next", "A seguir"))
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-                    .blendMode(cal.textBlend.blendMode)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(userStore.t("Seguir reproduciendo", "Playing Next", "A seguir"))
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .blendMode(cal.textBlend.blendMode)
+                    if !track.artist.isEmpty {
+                        Text(userStore.t("De \(track.artist)", "From \(track.artist)", "De \(track.artist)"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .blendMode(cal.textBlend.blendMode)
+                            .lineLimit(1)
+                    }
+                }
                 Spacer()
                 if player.currentIndex + 1 < player.queue.count {
                     Button {
@@ -2344,21 +2562,34 @@ struct NowPlayingView: View {
             // Queue list (stagger 90ms)
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
+                    GeometryReader { geo in
+                        Color.clear
+                            .preference(
+                                key: QueueScrollOffsetKey.self,
+                                value: geo.frame(in: .named("bmQueueScroll")).minY
+                            )
+                    }
+                    .frame(height: 0)
                     LazyVStack(spacing: 4) {
                         ForEach(queueEntries) { entry in
                             let idx = entry.index
                             let qTrack = entry.track
                             let isCurrent = idx == player.currentIndex && qTrack.id == track.id
                             HStack(spacing: 12) {
-                                CachedCoverImage(url: qTrack.thumbURL ?? qTrack.coverURL, cornerRadius: 8)
+                                CachedCoverImage(url: qTrack.thumbURL ?? qTrack.coverURL, cornerRadius: 6)
                                     .frame(width: 46, height: 46)
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(qTrack.title)
-                                        .font(.system(size: 15, weight: isCurrent ? .bold : .medium))
-                                        .foregroundStyle(isCurrent ? Color.white : .white.opacity(0.92))
-                                        .blendMode(cal.textBlend.blendMode)
-                                        .lineLimit(1)
+                                    HStack(spacing: 4) {
+                                        Text(qTrack.title)
+                                            .font(.system(size: 15, weight: isCurrent ? .bold : .medium))
+                                            .foregroundStyle(isCurrent ? Color.white : .white.opacity(0.92))
+                                            .blendMode(cal.textBlend.blendMode)
+                                            .lineLimit(1)
+                                        if qTrack.isExplicit == true {
+                                            ExplicitBadge(useVibrancy: cal.textBlend.blendMode == .plusLighter)
+                                        }
+                                    }
                                     Text(qTrack.artist)
                                         .font(.system(size: 13))
                                         .foregroundStyle(.white.opacity(cal.queueSubtitleOpacity))
@@ -2491,6 +2722,34 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 18)
                     .padding(.top, 16)
                     .padding(.bottom, 22)
+                }
+                .scrollBounceBehavior(.always, axes: .vertical)
+                .coordinateSpace(name: "bmQueueScroll")
+                .onPreferenceChange(QueueScrollOffsetKey.self) { offset in
+                    guard showQueue, !isDismissDragging else { return }
+                    if offset < -20 && !queueHeaderCollapsed {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                            queueHeaderCollapsed = true
+                            showQueueHistory = false
+                        }
+                    } else if offset > -4 && queueHeaderCollapsed {
+                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.65)
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                            queueHeaderCollapsed = false
+                        }
+                    } else if offset > 148 && !showQueueHistory && !queueHeaderCollapsed {
+                        // Detent matching Apple Music (~3 history rows): snap open with soft haptic
+                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.72)
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                            showQueueHistory = true
+                        }
+                    } else if offset < -12 && showQueueHistory {
+                        // Snap back down to anchored mini header
+                        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            showQueueHistory = false
+                        }
+                    }
                 }
                 .scrollDisabled(!showQueue)
                 .clipped()

@@ -283,7 +283,7 @@ struct HomeView: View {
                                         player.play(track: track, in: tracks)
                                     } label: {
                                         HStack(spacing: 12) {
-                                            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 9)
+                                            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                                                 .frame(width: 52, height: 52)
                                                 .overlay(
                                                     RoundedRectangle(cornerRadius: 9, style: .continuous)

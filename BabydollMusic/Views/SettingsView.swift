@@ -727,7 +727,7 @@ struct ShuffleFilterNodeView: View {
             Section {
                 HStack(spacing: 12) {
                     if let url = node.coverURL {
-                        CachedCoverImage(url: url, cornerRadius: 10)
+                        CachedCoverImage(url: url, cornerRadius: 6)
                             .frame(width: 54, height: 54)
                             .opacity(stats.switchOn ? 1.0 : 0.45)
                     } else {
@@ -804,7 +804,7 @@ private struct ShuffleFilterNodeRow: View {
     @ViewBuilder
     private var thumbnail: some View {
         if let url = node.coverURL, !isSectionIcon {
-            CachedCoverImage(url: url, cornerRadius: 8)
+            CachedCoverImage(url: url, cornerRadius: 6)
                 .frame(width: 44, height: 44)
         } else if isSectionIcon {
             ZStack {
@@ -1033,7 +1033,7 @@ struct ListeningStatsView: View {
                                     .font(.subheadline.weight(.bold).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .frame(width: 22)
-                                CachedCoverImage(url: entry.track.thumbURL ?? entry.track.coverURL, cornerRadius: 8)
+                                CachedCoverImage(url: entry.track.thumbURL ?? entry.track.coverURL, cornerRadius: 6)
                                     .frame(width: 44, height: 44)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.track.title)

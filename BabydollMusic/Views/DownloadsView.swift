@@ -2,6 +2,10 @@ import SwiftUI
 
 // MARK: - Apple Music–style Downloads Section (separated per mode: YouTube Music vs Babydoll Music)
 
+private func isDownloadedVideo(_ rec: DownloadedTrackRecord) -> Bool {
+    rec.track.isMusicVideo || rec.fileName.lowercased().hasSuffix(".mp4")
+}
+
 struct DownloadsLibraryView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
@@ -12,16 +16,24 @@ struct DownloadsLibraryView: View {
         downloader.downloadedTracks(for: modeStore.mode)
     }
 
+    private var audioTracks: [DownloadedTrackRecord] {
+        modeTracks.filter { !isDownloadedVideo($0) }
+    }
+
+    private var videoTracks: [DownloadedTrackRecord] {
+        modeTracks.filter { isDownloadedVideo($0) }
+    }
+
     private var playlistCount: Int {
         Set(modeTracks.compactMap { $0.playlistTitle }.filter { !$0.isEmpty }).count
     }
 
     private var artistCount: Int {
-        Set(modeTracks.map { $0.track.artist.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }).count
+        Set(audioTracks.map { $0.track.artist.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }).count
     }
 
     private var albumCount: Int {
-        Set(modeTracks.map { $0.albumGroupKey }).count
+        Set(audioTracks.map { $0.albumGroupKey }).count
     }
 
     var body: some View {
@@ -54,8 +66,16 @@ struct DownloadsLibraryView: View {
                 downloadsNavRow(
                     title: userStore.t("Canciones", "Songs", "Músicas"),
                     icon: "music.note",
-                    count: modeTracks.count,
+                    count: audioTracks.count,
                     destination: DownloadedSongsView(),
+                    showDivider: true
+                )
+
+                downloadsNavRow(
+                    title: userStore.t("Videos", "Videos", "Vídeos"),
+                    icon: "play.rectangle",
+                    count: videoTracks.count,
+                    destination: DownloadedVideosView(),
                     showDivider: false
                 )
 
@@ -101,19 +121,26 @@ struct DownloadsLibraryView: View {
                         showClearConfirm = true
                     } label: {
                         Image(systemName: "trash")
+                            .foregroundStyle(.red)
                     }
+                    .tint(.red)
                 }
             }
         }
-        .confirmationDialog(
+        .alert(
             userStore.t("¿Eliminar todas las descargas?", "Delete All Downloads?", "Excluir todos os downloads?"),
-            isPresented: $showClearConfirm,
-            titleVisibility: .visible
+            isPresented: $showClearConfirm
         ) {
             Button(userStore.t("Eliminar todo", "Delete All", "Excluir tudo"), role: .destructive) {
                 downloader.deleteAllDownloads(for: modeStore.mode)
             }
             Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {}
+        } message: {
+            Text(userStore.t(
+                "Se borrarán todos los archivos descargados de este modo.",
+                "All downloaded files in this mode will be removed.",
+                "Todos os arquivos baixados neste modo serão removidos."
+            ))
         }
     }
 
@@ -174,7 +201,7 @@ private struct OfflineTrackArtwork: View {
                 .resizable()
                 .scaledToFill()
                 .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
         } else {
             CachedCoverImage(url: record.track.thumbURL ?? record.track.coverURL, cornerRadius: cornerRadius)
                 .frame(width: size, height: size)
@@ -182,7 +209,7 @@ private struct OfflineTrackArtwork: View {
     }
 }
 
-// MARK: - Downloaded Songs
+// MARK: - Downloaded Songs (audio only — videos live in DownloadedVideosView)
 struct DownloadedSongsView: View {
     @EnvironmentObject private var userStore: UserStore
     @EnvironmentObject private var player: AudioPlayerManager
@@ -193,9 +220,12 @@ struct DownloadedSongsView: View {
     var recordsOverride: [DownloadedTrackRecord]? = nil
 
     private var records: [DownloadedTrackRecord] {
-        let base = recordsOverride ?? downloader.downloadedTracks(for: modeStore.mode)
-        let activeIDs = Set(downloader.downloadedTracks(for: modeStore.mode).map(\.id))
-        return base.filter { activeIDs.contains($0.id) }
+        let modeAll = downloader.downloadedTracks(for: modeStore.mode)
+        let activeIDs = Set(modeAll.map(\.id))
+        if let recordsOverride {
+            return recordsOverride.filter { activeIDs.contains($0.id) }
+        }
+        return modeAll.filter { !isDownloadedVideo($0) }
     }
 
     private var tracks: [PlayableTrack] {
@@ -215,7 +245,7 @@ struct DownloadedSongsView: View {
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
                     }
                     .buttonStyle(.plain)
 
@@ -226,7 +256,7 @@ struct DownloadedSongsView: View {
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -248,17 +278,10 @@ struct DownloadedSongsView: View {
                     HStack(spacing: 12) {
                         OfflineTrackArtwork(record: rec, size: 48, cornerRadius: 8)
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(rec.track.title)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if rec.track.isMusicVideo {
-                                    Image(systemName: "play.rectangle.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                            Text(rec.track.title)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.caption2)
@@ -279,14 +302,24 @@ struct DownloadedSongsView: View {
                     Button(role: .destructive) {
                         downloader.deleteDownload(trackID: rec.id)
                     } label: {
-                        Label(userStore.t("Eliminar", "Delete", "Excluir"), systemImage: "trash")
+                        Label {
+                            Text(userStore.t("Eliminar", "Delete", "Excluir"))
+                        } icon: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
                 .contextMenu {
                     Button(role: .destructive) {
                         downloader.deleteDownload(trackID: rec.id)
                     } label: {
-                        Label(userStore.t("Eliminar descarga", "Remove Download", "Remover download"), systemImage: "trash")
+                        Label {
+                            Text(userStore.t("Eliminar descarga", "Remove Download", "Remover download"))
+                        } icon: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
             }
@@ -301,7 +334,96 @@ struct DownloadedSongsView: View {
     }
 }
 
-// MARK: - Downloaded Albums
+// MARK: - Downloaded Videos (dedicated Apple-style Videos section)
+struct DownloadedVideosView: View {
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var modeStore = AppModeStore.shared
+    @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+
+    private var records: [DownloadedTrackRecord] {
+        downloader.downloadedTracks(for: modeStore.mode).filter { isDownloadedVideo($0) }
+    }
+
+    private var tracks: [PlayableTrack] {
+        records.map(\.track)
+    }
+
+    var body: some View {
+        List {
+            if records.isEmpty {
+                ContentUnavailableView(
+                    userStore.t("Sin videos descargados", "No Downloaded Videos", "Sem vídeos baixados"),
+                    systemImage: "play.rectangle"
+                )
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            } else {
+                ForEach(records) { rec in
+                    Button {
+                        player.play(track: rec.track, in: tracks)
+                    } label: {
+                        HStack(spacing: 12) {
+                            OfflineTrackArtwork(record: rec, size: 54, cornerRadius: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rec.track.title)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text(rec.track.artist)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            Text(formatSize(rec.fileSizeBytes))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            downloader.deleteDownload(trackID: rec.id)
+                        } label: {
+                            Label {
+                                Text(userStore.t("Eliminar", "Delete", "Excluir"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            downloader.deleteDownload(trackID: rec.id)
+                        } label: {
+                            Label {
+                                Text(userStore.t("Eliminar video", "Remove Video", "Remover vídeo"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .trackDockScroll()
+        .navigationTitle(userStore.t("Videos", "Videos", "Vídeos"))
+    }
+
+    private func formatSize(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+// MARK: - Downloaded Albums (audio only)
 struct DownloadedAlbumsView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
@@ -315,7 +437,8 @@ struct DownloadedAlbumsView: View {
     }
 
     private var groups: [AlbumGroup] {
-        let dict = Dictionary(grouping: downloader.downloadedTracks(for: modeStore.mode)) { $0.albumGroupKey }
+        let audio = downloader.downloadedTracks(for: modeStore.mode).filter { !isDownloadedVideo($0) }
+        let dict = Dictionary(grouping: audio) { $0.albumGroupKey }
         return dict.map { key, recs in
             let sorted = recs.sorted {
                 if $0.track.rawPos != $1.track.rawPos && $0.track.rawPos > 0 && $1.track.rawPos > 0 {
@@ -360,7 +483,7 @@ struct DownloadedAlbumsView: View {
                                         .frame(maxWidth: .infinity)
                                         .aspectRatio(1, contentMode: .fit)
                                         .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
                                 }
                                 Text(group.title)
                                     .font(.subheadline.weight(.medium))
@@ -377,7 +500,12 @@ struct DownloadedAlbumsView: View {
                             Button(role: .destructive) {
                                 downloader.deleteDownloads(trackIDs: group.records.map(\.id))
                             } label: {
-                                Label(userStore.t("Eliminar álbum", "Remove Album", "Remover álbum"), systemImage: "trash")
+                                Label {
+                                    Text(userStore.t("Eliminar álbum", "Remove Album", "Remover álbum"))
+                                } icon: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(.red)
+                                }
                             }
                         }
                     }
@@ -392,7 +520,7 @@ struct DownloadedAlbumsView: View {
     }
 }
 
-// MARK: - Downloaded Artists
+// MARK: - Downloaded Artists (audio only)
 struct DownloadedArtistsView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
@@ -405,7 +533,8 @@ struct DownloadedArtistsView: View {
     }
 
     private var groups: [ArtistGroup] {
-        let dict = Dictionary(grouping: downloader.downloadedTracks(for: modeStore.mode)) {
+        let audio = downloader.downloadedTracks(for: modeStore.mode).filter { !isDownloadedVideo($0) }
+        let dict = Dictionary(grouping: audio) {
             $0.track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return dict.compactMap { key, recs in
@@ -446,14 +575,24 @@ struct DownloadedArtistsView: View {
                         Button(role: .destructive) {
                             downloader.deleteDownloads(trackIDs: group.records.map(\.id))
                         } label: {
-                            Label(userStore.t("Eliminar", "Delete", "Excluir"), systemImage: "trash")
+                            Label {
+                                Text(userStore.t("Eliminar", "Delete", "Excluir"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
                     .contextMenu {
                         Button(role: .destructive) {
                             downloader.deleteDownloads(trackIDs: group.records.map(\.id))
                         } label: {
-                            Label(userStore.t("Eliminar descargas", "Remove Downloads", "Remover downloads"), systemImage: "trash")
+                            Label {
+                                Text(userStore.t("Eliminar descargas", "Remove Downloads", "Remover downloads"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
                 }
@@ -519,14 +658,24 @@ struct DownloadedPlaylistsView: View {
                         Button(role: .destructive) {
                             downloader.deleteDownloads(trackIDs: group.records.map(\.id))
                         } label: {
-                            Label(userStore.t("Eliminar", "Delete", "Excluir"), systemImage: "trash")
+                            Label {
+                                Text(userStore.t("Eliminar", "Delete", "Excluir"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
                     .contextMenu {
                         Button(role: .destructive) {
                             downloader.deleteDownloads(trackIDs: group.records.map(\.id))
                         } label: {
-                            Label(userStore.t("Eliminar playlist", "Remove Playlist", "Remover playlist"), systemImage: "trash")
+                            Label {
+                                Text(userStore.t("Eliminar playlist", "Remove Playlist", "Remover playlist"))
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
                         }
                     }
                 }

@@ -41,6 +41,8 @@ struct EqualizerView: View {
                 graphicConsoleSection
                 savedPresetsSection
             }
+
+            deviceAutoPresetSection
         }
         .navigationTitle(userStore.t("Ecualizador", "Equalizer", "Equalizador"))
         .navigationBarTitleDisplayMode(.inline)
@@ -55,6 +57,91 @@ struct EqualizerView: View {
                 "Guarda esta curva de 10 bandas para volver a usarla cuando quieras.",
                 "Save this 10-band curve to reuse it anytime.",
                 "Salve esta curva de 10 bandas para usar novamente."
+            ))
+        }
+    }
+
+    // MARK: - Auto-preset por dispositivo de salida
+
+    private var deviceAutoPresetSection: some View {
+        Section {
+            Toggle(
+                userStore.t("Auto-preset por dispositivo", "Auto-Preset by Device", "Auto-preset por dispositivo"),
+                isOn: $eq.autoRoutePresetEnabled
+            )
+            .tint(.green)
+
+            HStack(spacing: 12) {
+                Image(systemName: EqualizerManager.symbolName(for: eq.currentDevicePortType))
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(eq.currentDeviceName)
+                        .font(.body)
+                        .lineLimit(1)
+                    Text(
+                        userStore.t(
+                            "Preset activo: \(eq.activeDisplayName)",
+                            "Active preset: \(eq.activeDisplayName)",
+                            "Preset ativo: \(eq.activeDisplayName)"
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            Button {
+                eq.assignCurrentPresetToCurrentDevice()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                Label(
+                    userStore.t(
+                        "Asignar a \(eq.currentDeviceName)",
+                        "Assign to \(eq.currentDeviceName)",
+                        "Atribuir a \(eq.currentDeviceName)"
+                    ),
+                    systemImage: "link.badge.plus"
+                )
+            }
+
+            ForEach(eq.devicePresetRules) { rule in
+                HStack(spacing: 12) {
+                    Image(systemName: EqualizerManager.symbolName(for: rule.portTypeRaw))
+                        .foregroundStyle(rule.id == eq.currentDeviceKey ? Color.green : Color.secondary)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(rule.deviceName)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                        Text(eq.ruleDisplayName(rule))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if rule.id == eq.currentDeviceKey {
+                        Text(userStore.t("En uso", "Active", "Ativo"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        eq.deleteDeviceRule(id: rule.id)
+                    } label: {
+                        Label(userStore.t("Eliminar", "Delete", "Excluir"), systemImage: "trash")
+                    }
+                }
+            }
+        } header: {
+            Text(userStore.t("Dispositivo de audio", "Audio Device", "Dispositivo de áudio"))
+        } footer: {
+            Text(userStore.t(
+                "Al conectar tus auriculares, bocina Bluetooth o usar el altavoz del iPhone, se aplicará automáticamente el preset que le asignaste.",
+                "When connecting headphones, a Bluetooth speaker, or the iPhone speaker, the assigned preset is applied automatically.",
+                "Ao conectar fones, caixa Bluetooth ou o alto-falante do iPhone, o preset atribuído será aplicado automaticamente."
             ))
         }
     }

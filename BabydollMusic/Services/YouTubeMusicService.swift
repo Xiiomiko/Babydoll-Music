@@ -808,6 +808,11 @@ final class YouTubeMusicService: ObservableObject {
         UserDefaults.standard.removeObject(forKey: recentSearchItemsKey)
     }
 
+    func clearRecentTracks() {
+        recentTracks.removeAll()
+        UserDefaults.standard.removeObject(forKey: recentTracksKey)
+    }
+
     func removeRecentSearch(_ query: String) {
         recentSearches.removeAll { $0 == query }
         recentSearchItems.removeAll {
@@ -4244,7 +4249,13 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
 
     @Published private(set) var savedFolderName: String?
     @Published private(set) var activeTrackIDs: Set<String> = []
+    @Published private(set) var downloadProgress: [String: Double] = [:]
     @Published private(set) var downloadedTracks: [DownloadedTrackRecord] = []
+
+    func progress(for key: String) -> Double? {
+        guard activeTrackIDs.contains(key) else { return nil }
+        return downloadProgress[key] ?? 0.05
+    }
 
     private var onFolderPicked: ((URL?) -> Void)?
 
@@ -4371,7 +4382,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
         Task {
-            defer { activeTrackIDs.remove(track.id) }
+            defer { activeTrackIDs.remove(track.id); downloadProgress.removeValue(forKey: track.id) }
             do {
                 let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BabydollDownloads", isDirectory: true)
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -4636,7 +4647,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
         Task {
-            defer { activeTrackIDs.remove(track.id) }
+            defer { activeTrackIDs.remove(track.id); downloadProgress.removeValue(forKey: track.id) }
             do {
                 let tempURL = try await downloadTrackToTemp(track: track)
                 // Always persist locally for the Apple Music–style Descargas library & offline playback
@@ -4688,7 +4699,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
         Task {
-            defer { activeTrackIDs.remove(key) }
+            defer { activeTrackIDs.remove(key); downloadProgress.removeValue(forKey: key) }
             let trimmedAlbum = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             var savedPairs: [(track: PlayableTrack, url: URL)] = []
 
@@ -4715,6 +4726,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                     await persistCopyAndRecord(track: enriched, tempURL: url)
                     savedPairs.append((enriched, url))
                 }
+                downloadProgress[key] = Double(idx + 1) / Double(max(1, ytTracks.count))
             }
 
             guard !savedPairs.isEmpty else {
@@ -4809,7 +4821,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         return nil
     }
 
-    private func downloadRemoteFile(url: URL, userAgent: String, destination: URL) async throws -> URL {
+    private func downloadRemoteFile(url: URL, userAgent: String, destination: URL, progressKey: String? = nil) async throws -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path) {
             try? fm.removeItem(at: destination)
@@ -4853,6 +4865,10 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
             if data.isEmpty { break }
             try handle.write(contentsOf: data)
             offset += Int64(data.count)
+            if let progressKey, let total = totalLength, total > 0 {
+                let pct = min(0.98, max(0.02, Double(offset) / Double(total)))
+                downloadProgress[progressKey] = pct
+            }
 
             // Server ignored Range and returned the full body in one shot
             if http.statusCode == 200 { break }
@@ -4968,8 +4984,8 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                         try? FileManager.default.removeItem(at: audioTemp)
                         try? FileManager.default.removeItem(at: videoTemp)
                     }
-                    async let aTask = downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: audioTemp)
-                    async let vTask = downloadRemoteFile(url: videoOnly, userAgent: stream.muxedVideoUserAgent ?? stream.userAgent, destination: videoTemp)
+                    async let aTask = downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: audioTemp, progressKey: track.id)
+                    async let vTask = downloadRemoteFile(url: videoOnly, userAgent: stream.muxedVideoUserAgent ?? stream.userAgent, destination: videoTemp, progressKey: track.id)
                     let (localAudio, localVideo) = try await (aTask, vTask)
                     let metadata = await metaTask
                     return try await muxAudioAndVideo(audioURL: localAudio, videoURL: localVideo, outputURL: finalURL, metadata: metadata)

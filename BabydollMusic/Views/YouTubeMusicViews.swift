@@ -295,7 +295,7 @@ struct YouTubeHomeView: View {
                             .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                CachedCoverImage(url: item.coverURL, cornerRadius: 14)
+                                CachedCoverImage(url: item.coverURL, cornerRadius: 8)
                                     .frame(width: 158, height: 158)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -334,7 +334,7 @@ struct YouTubeHomeView: View {
 
     private func heroAlbumCard(item: YouTubeCollectionItem, width: CGFloat) -> some View {
         ZStack(alignment: .bottomLeading) {
-            CachedCoverImage(url: item.coverURL, cornerRadius: 18)
+            CachedCoverImage(url: item.coverURL, cornerRadius: 10)
                 .frame(width: width, height: width)
 
             LinearGradient(
@@ -347,7 +347,7 @@ struct YouTubeHomeView: View {
                 endPoint: .bottom
             )
             .frame(height: width * 0.50)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -370,7 +370,7 @@ struct YouTubeHomeView: View {
             .padding(.bottom, 13)
         }
         .frame(width: width, height: width)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(.white.opacity(0.09), lineWidth: 0.6)
@@ -402,7 +402,7 @@ struct YouTubeHomeView: View {
                                         player.play(track: track, in: tracks)
                                     } label: {
                                         HStack(spacing: 12) {
-                                            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 9)
+                                            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                                                 .frame(width: 52, height: 52)
                                                 .overlay(
                                                     RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -499,7 +499,7 @@ struct YouTubeHomeView: View {
     private func compactCard(track: PlayableTrack, width: CGFloat) -> some View {
         let cardWidth: CGFloat = track.isMusicVideo ? (width * 16.0 / 9.0).rounded() : width
         return VStack(alignment: .leading, spacing: 6) {
-            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 14)
+            CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                 .frame(width: cardWidth, height: width)
                 .clipped()
                 .overlay(
@@ -592,6 +592,7 @@ private struct YouTubeShelfListView: View {
                     YouTubeTrackRow(
                         track: track,
                         isCurrent: player.currentTrack?.id == track.id,
+                        useNeutralFavoriteStar: true,
                         onOpenArtist: { artist in
                             selectedArtist = artist
                         }
@@ -1085,7 +1086,8 @@ struct YouTubeArtistView: View {
                                 ForEach(Array(displayedTopSongs.enumerated()), id: \.element.id) { index, track in
                                     YouTubeTrackRow(
                                         track: track,
-                                        isCurrent: player.currentTrack?.id == track.id
+                                        isCurrent: player.currentTrack?.id == track.id,
+                                        useNeutralFavoriteStar: true
                                     ) {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         yt.recordRecentTrack(track)
@@ -1385,10 +1387,12 @@ struct YouTubeArtistView: View {
                     fillColor: actionAccent,
                     accessibilityLabel: userStore.t("Reproducir", "Play", "Reproduzir")
                 ) {
-                    guard let songs = page?.topSongs, let first = songs.first else { return }
+                    guard let songs = page?.topSongs, !songs.isEmpty else { return }
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    yt.recordRecentTrack(first)
                     player.playArtistRadio(tracks: songs, artistName: resolvedName)
+                    if let started = player.currentTrack {
+                        yt.recordRecentTrack(started)
+                    }
                 }
                 .disabled(page?.topSongs.isEmpty ?? true)
                 .opacity((page?.topSongs.isEmpty ?? true) ? 0.5 : 1.0)
@@ -1439,7 +1443,7 @@ struct YouTubeArtistView: View {
             .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
         } label: {
             HStack(spacing: 16) {
-                CachedCoverImage(url: release.coverURL, cornerRadius: 12)
+                CachedCoverImage(url: release.coverURL, cornerRadius: 8)
                     .frame(width: 86, height: 86)
                     .clipped()
 
@@ -1509,7 +1513,7 @@ struct YouTubeArtistView: View {
                         .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            CachedCoverImage(url: item.coverURL, cornerRadius: 12)
+                            CachedCoverImage(url: item.coverURL, cornerRadius: 8)
                                 .frame(width: 156, height: 156)
                                 .clipped()
                                 .albumZoomSource(id: zoomID, in: albumZoomNS)
@@ -1566,7 +1570,7 @@ struct YouTubeArtistView: View {
                         player.play(track: video, in: sortedVideos)
                     } label: {
                         VStack(alignment: .leading, spacing: 7) {
-                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 12)
+                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 8)
                                 .frame(width: 210, height: 118)
                                 .clipped()
                             VStack(alignment: .leading, spacing: 2) {
@@ -1974,7 +1978,7 @@ struct YouTubeCollectionView: View {
 
                 VStack(spacing: 14) {
                     if !hasAnimatedHero {
-                    CachedCoverImage(url: coverURL, cornerRadius: 18)
+                    CachedCoverImage(url: coverURL, cornerRadius: 10)
                         .frame(width: 248, height: 248)
                         .shadow(color: .black.opacity(0.36), radius: 24, x: 0, y: 12)
                         .overlay(
@@ -2184,7 +2188,7 @@ struct YouTubeCollectionView: View {
                                         player.play(track: video, in: albumVideos)
                                     } label: {
                                         VStack(alignment: .leading, spacing: 7) {
-                                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 12)
+                                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 8)
                                                 .frame(width: 268, height: 151)
                                                 .clipped()
                                             VStack(alignment: .leading, spacing: 2) {
@@ -2504,10 +2508,10 @@ struct YouTubeArtistVideosGridView: View {
                         player.play(track: video, in: displayedVideos)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 10)
+                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 6)
                                 .aspectRatio(16.0 / 9.0, contentMode: .fill)
                                 .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .circular))
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 4) {
                                     Text(video.title)
@@ -2901,6 +2905,7 @@ private struct YouTubeTrackRow: View {
 
     let track: PlayableTrack
     let isCurrent: Bool
+    var useNeutralFavoriteStar: Bool = false
     var onOpenArtist: ((YouTubeArtistRef) -> Void)? = nil
     let action: () -> Void
 
@@ -2909,12 +2914,17 @@ private struct YouTubeTrackRow: View {
             HStack(spacing: 4) {
                 // Tight reserved fixed-width gutter on the far left matching Apple Music
                 Image(systemName: "star.fill")
-                    .font(.system(size: 8.0, weight: .semibold))
-                    .foregroundStyle(.white.opacity(userStore.isFavorite(track.id) ? 0.62 : 0.0))
-                    .blendMode(.plusLighter)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(
+                        useNeutralFavoriteStar
+                            ? Color.white.opacity(userStore.isFavorite(track.id) ? 0.62 : 0.0)
+                            : Color(red: 1.0, green: 0.84, blue: 0.04).opacity(userStore.isFavorite(track.id) ? 1.0 : 0.0)
+                    )
+                    .blendMode(useNeutralFavoriteStar ? .plusLighter : .normal)
                     .frame(width: 10, alignment: .center)
+                    .offset(x: -5)
 
-                CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 8)
+                CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                     .frame(width: 48, height: 48)
                     .clipped()
             }
@@ -3047,6 +3057,24 @@ struct YouTubeArtistsTabView: View {
     }
 
     /// Combines followed artists + unique artists discovered from recent tracks & home shelves (never generic labels)
+    private static func splitIndividualArtists(_ raw: String) -> [String] {
+        let separators = [
+            " y ", " & ", ", ", " and ", " e ",
+            " feat. ", " feat ", " ft. ", " ft ",
+            " x ", " × ", " / "
+        ]
+        var parts = [raw]
+        for sep in separators {
+            parts = parts.flatMap { chunk in
+                chunk.components(separatedBy: sep)
+            }
+        }
+        let cleaned = parts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+        return cleaned.isEmpty ? [raw.trimmingCharacters(in: .whitespacesAndNewlines)] : cleaned
+    }
+
     private var suggestedArtists: [YouTubeArtistRef] {
         var seen = Set<String>()
         var list: [YouTubeArtistRef] = []
@@ -3056,26 +3084,29 @@ struct YouTubeArtistsTabView: View {
                 list.append(a)
             }
         }
+        let blocked: Set<String> = [
+            "youtube music", "canción", "cancion", "song", "video",
+            "varios artistas", "various artists", "disney"
+        ]
         let allTracks = yt.recentTracks + yt.homeShelves.flatMap { $0.tracks }
         for track in allTracks {
-            let name = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = name.lowercased()
-            guard !key.isEmpty,
-                  key != "youtube music",
-                  key != "canción",
-                  key != "cancion",
-                  key != "song",
-                  key != "video",
-                  seen.insert(key).inserted else { continue }
-            list.append(
-                YouTubeArtistRef(
-                    id: "sug_\(key)",
-                    name: name,
-                    browseId: yt.cachedArtistBrowseId(for: track),
-                    avatarURL: track.coverURL ?? track.thumbURL
+            let individuals = Self.splitIndividualArtists(track.artist)
+            let isSingle = individuals.count == 1
+            for name in individuals {
+                let key = name.lowercased()
+                guard !key.isEmpty,
+                      !blocked.contains(key),
+                      seen.insert(key).inserted else { continue }
+                list.append(
+                    YouTubeArtistRef(
+                        id: "sug_\(key)",
+                        name: name,
+                        browseId: isSingle ? yt.cachedArtistBrowseId(for: track) : nil,
+                        avatarURL: track.coverURL ?? track.thumbURL
+                    )
                 )
-            )
-            if list.count >= 24 { break }
+                if list.count >= 24 { return list }
+            }
         }
         return list
     }
@@ -3087,7 +3118,7 @@ struct YouTubeArtistsTabView: View {
                 .navigationBarTitleDisplayMode(.large)
                 .searchable(
                     text: $query,
-                    placement: .navigationBarDrawer(displayMode: .always),
+                    placement: .navigationBarDrawer(displayMode: .automatic),
                     prompt: userStore.t("Buscar artistas...", "Search artists...", "Buscar artistas...")
                 )
         } else {
@@ -3096,7 +3127,7 @@ struct YouTubeArtistsTabView: View {
                     .barHeader(userStore.t("Artistas", "Artists", "Artistas"), hidesOnScroll: true)
                     .searchable(
                         text: $query,
-                        placement: .navigationBarDrawer(displayMode: .always),
+                        placement: .navigationBarDrawer(displayMode: .automatic),
                         prompt: userStore.t("Buscar artistas...", "Search artists...", "Buscar artistas...")
                     )
                     .toolbar {
@@ -3211,9 +3242,17 @@ struct YouTubeArtistsTabView: View {
             )
         } label: {
             HStack(spacing: 12) {
-                ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 26)
-                    .frame(width: 52, height: 52)
-                    .clipShape(Circle())
+                HStack(spacing: 4) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04).opacity(isFollowed ? 1.0 : 0.0))
+                        .frame(width: 10, alignment: .center)
+                        .offset(x: -5)
+
+                    ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 26)
+                        .frame(width: 52, height: 52)
+                        .clipShape(Circle())
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(artist.name)
                         .font(.body.weight(.semibold))
@@ -3229,7 +3268,7 @@ struct YouTubeArtistsTabView: View {
             .padding(.vertical, 2)
         }
         .listRowBackground(Color.clear)
-        .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 78 }
     }
 }
 
@@ -3590,9 +3629,9 @@ struct BabydollArtistDetailView: View {
                     iconSize: 30,
                     accessibilityLabel: userStore.t("Reproducir", "Play", "Reproduzir")
                 ) {
-                    guard let first = topSongs.first else { return }
+                    guard !entry.tracks.isEmpty else { return }
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    player.play(track: first, in: topSongs)
+                    player.playArtistRadio(tracks: entry.tracks, artistName: entry.name)
                 }
                 .disabled(topSongs.isEmpty)
                 .opacity(topSongs.isEmpty ? 0.5 : 1.0)
@@ -3619,7 +3658,7 @@ struct BabydollArtistDetailView: View {
                 .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
         } label: {
             HStack(spacing: 16) {
-                CachedCoverImage(url: node.cardCoverURL, cornerRadius: 12)
+                CachedCoverImage(url: node.cardCoverURL, cornerRadius: 8)
                     .frame(width: 86, height: 86)
                     .clipped()
 
@@ -3741,7 +3780,7 @@ private struct YouTubeArtistCollectionGridView: View {
                         .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            CachedCoverImage(url: item.coverURL, cornerRadius: 12)
+                            CachedCoverImage(url: item.coverURL, cornerRadius: 8)
                                 .aspectRatio(1, contentMode: .fit)
                                 .clipped()
                             VStack(alignment: .leading, spacing: 1.5) {
@@ -3886,7 +3925,7 @@ private struct BabydollArtistCollectionGridView: View {
                             .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            CachedCoverImage(url: node.cardCoverURL, cornerRadius: 12)
+                            CachedCoverImage(url: node.cardCoverURL, cornerRadius: 8)
                                 .aspectRatio(1, contentMode: .fit)
                                 .clipped()
                             VStack(alignment: .leading, spacing: 1.5) {

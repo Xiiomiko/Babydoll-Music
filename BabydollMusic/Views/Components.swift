@@ -36,7 +36,7 @@ struct CachedCoverImage: View {
                 }
             }
             .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
         .task(id: allURLs.map(\.absoluteString).joined(separator: "|")) {
             let candidates = allURLs
             guard !candidates.isEmpty else {
@@ -1752,7 +1752,7 @@ struct HeroAlbumCardView: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            CachedCoverImage(url: node.cardCoverURL, fallbackURLs: node.candidateCoverURLs(preferLarge: true), cornerRadius: 20)
+            CachedCoverImage(url: node.cardCoverURL, fallbackURLs: node.candidateCoverURLs(preferLarge: true), cornerRadius: 10)
                 .frame(width: width, height: width)
 
             // Bottom progressive dark gradient overlay for overlay typography
@@ -1766,7 +1766,7 @@ struct HeroAlbumCardView: View {
                 endPoint: .bottom
             )
             .frame(height: width * 0.48)
-            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(node.displayTitle)
@@ -1783,7 +1783,7 @@ struct HeroAlbumCardView: View {
             .padding(.bottom, 15)
         }
         .frame(width: width, height: width)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(.white.opacity(0.08), lineWidth: 0.6)
@@ -1804,7 +1804,7 @@ struct CollectionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            CachedCoverImage(url: node.cardCoverURL, fallbackURLs: node.candidateCoverURLs(preferLarge: false), cornerRadius: 14)
+            CachedCoverImage(url: node.cardCoverURL, fallbackURLs: node.candidateCoverURLs(preferLarge: false), cornerRadius: 8)
                 .frame(width: width, height: width)
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -1852,7 +1852,7 @@ struct VideoCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .bottomTrailing) {
-                CachedCoverImage(url: video.bestCoverURL, cornerRadius: 14, placeholderIcon: "film")
+                CachedCoverImage(url: video.bestCoverURL, cornerRadius: 8, placeholderIcon: "film")
                     .frame(width: width, height: width * 0.5625)
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -2041,11 +2041,11 @@ struct TrackRowView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "star.fill")
                         .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(useVibrancy ? .white.opacity(userStore.isFavorite(track.id) ? 0.58 : 0.0) : .secondary.opacity(userStore.isFavorite(track.id) ? 0.85 : 0.0))
-                        .blendMode(useVibrancy ? .plusLighter : .normal)
+                        .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04).opacity(userStore.isFavorite(track.id) ? 1.0 : 0.0))
                         .frame(width: 10, alignment: .center)
+                        .offset(x: -5)
 
-                    CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 8)
+                    CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                         .frame(width: 48, height: 48)
                 }
             } else if let indexNumber {
@@ -2053,9 +2053,9 @@ struct TrackRowView: View {
                     if userStore.isFavorite(track.id) {
                         Image(systemName: "star.fill")
                             .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.55))
-                            .blendMode(.plusLighter)
+                            .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
                             .frame(width: 10, alignment: .center)
+                            .offset(x: -5)
                     } else {
                         Color.clear
                             .frame(width: 10, height: 10)
@@ -2657,6 +2657,7 @@ struct MarqueeText: View {
     let font: Font
     let color: Color
     var blendMode: BlendMode = .normal
+    var showExplicitBadge: Bool = false
     var spacing: CGFloat = 44
     var speed: Double = 36.0       // pts / second
     var pauseDuration: Double = 2.4
@@ -2690,14 +2691,24 @@ struct MarqueeText: View {
                         let edgeFade = Double(min(1, max(0, min(travelled, cycleDistance - travelled) / 12)))
 
                         HStack(spacing: spacing) {
-                            Text(text)
-                                .font(font)
-                                .foregroundStyle(color)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Text(text)
-                                .font(font)
-                                .foregroundStyle(color)
-                                .fixedSize(horizontal: true, vertical: false)
+                            HStack(spacing: 5) {
+                                Text(text)
+                                    .font(font)
+                                    .foregroundStyle(color)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if showExplicitBadge {
+                                    ExplicitBadge(useVibrancy: blendMode == .plusLighter)
+                                }
+                            }
+                            HStack(spacing: 5) {
+                                Text(text)
+                                    .font(font)
+                                    .foregroundStyle(color)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if showExplicitBadge {
+                                    ExplicitBadge(useVibrancy: blendMode == .plusLighter)
+                                }
+                            }
                         }
                         .offset(x: xOffset)
                         .frame(width: availW, alignment: .leading)
@@ -2722,11 +2733,16 @@ struct MarqueeText: View {
                     // Apply blendMode OUTSIDE .mask so vibrancy blends against the real background instead of isolated transparent black
                     .blendMode(blendMode)
                 } else {
-                    Text(text)
-                        .font(font)
-                        .foregroundStyle(color)
-                        .lineLimit(1)
-                        .blendMode(blendMode)
+                    HStack(spacing: 5) {
+                        Text(text)
+                            .font(font)
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                        if showExplicitBadge {
+                            ExplicitBadge(useVibrancy: blendMode == .plusLighter)
+                        }
+                    }
+                    .blendMode(blendMode)
                 }
             }
             .frame(width: availW, height: geo.size.height, alignment: .leading)
@@ -2740,9 +2756,14 @@ struct MarqueeText: View {
         }
         .background {
             // Invisible single-line measurement copy
-            Text(text)
-                .font(font)
-                .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 5) {
+                Text(text)
+                    .font(font)
+                    .fixedSize(horizontal: true, vertical: false)
+                if showExplicitBadge {
+                    ExplicitBadge(useVibrancy: false)
+                }
+            }
                 .hidden()
                 .background(
                     GeometryReader { mGeo in
@@ -2790,4 +2811,45 @@ enum CrossfadeMenuIcon {
         }
         return img.withRenderingMode(.alwaysTemplate)
     }()
+}
+
+
+// MARK: - Apple Music–style circular download progress indicator (stop square + ring)
+struct AppleMusicDownloadProgressIcon: View {
+    let isDownloading: Bool
+    let isDownloaded: Bool
+    let progress: Double
+    var size: CGFloat = 22
+    var lineWidth: CGFloat = 2.2
+    var tint: Color = .primary
+
+    var body: some View {
+        ZStack {
+            if isDownloading {
+                Circle()
+                    .stroke(tint.opacity(0.24), lineWidth: lineWidth)
+                    .frame(width: size, height: size)
+
+                Circle()
+                    .trim(from: 0, to: max(0.06, min(1.0, progress)))
+                    .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .frame(width: size, height: size)
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 0.15), value: progress)
+
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(tint)
+                    .frame(width: size * 0.34, height: size * 0.34)
+            } else if isDownloaded {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: size * 0.85, weight: .semibold))
+                    .foregroundStyle(tint)
+            } else {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: size * 0.72, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+        }
+        .frame(width: size, height: size)
+    }
 }

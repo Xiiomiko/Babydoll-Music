@@ -103,6 +103,14 @@ struct CustomEQPreset: Codable, Identifiable, Equatable {
     var gains: [Float]
 }
 
+struct AudioDevicePresetRule: Codable, Identifiable, Equatable {
+    var id: String
+    var deviceName: String
+    var portTypeRaw: String
+    var builtInPresetRaw: String?
+    var customPresetID: UUID?
+}
+
 // MARK: - RBJ Biquad DSP Filter (64-bit Double Precision, Lock-Free Audio Thread)
 
 private struct BiquadCoeffs {
@@ -416,6 +424,8 @@ final class EqualizerManager: ObservableObject {
         static let toneY = "bm_eq_tone_y"
         static let toneMode = "bm_eq_tone_mode"
         static let balance = "bm_eq_balance"
+        static let autoRouteEnabled = "bm_eq_auto_route_enabled"
+        static let deviceRules = "bm_eq_device_rules"
     }
 
     private let defaults = UserDefaults.standard
@@ -516,6 +526,21 @@ final class EqualizerManager: ObservableObject {
         }
     }
 
+    @Published var autoRoutePresetEnabled: Bool = true {
+        didSet {
+            guard !isSyncingFromDefaults else { return }
+            defaults.set(autoRoutePresetEnabled, forKey: Keys.autoRouteEnabled)
+            if autoRoutePresetEnabled {
+                refreshCurrentAudioRoute(applyRuleIfEnabled: true)
+            }
+        }
+    }
+
+    @Published private(set) var currentDeviceKey: String = AVAudioSession.Port.builtInSpeaker.rawValue
+    @Published private(set) var currentDeviceName: String = "Altavoz del iPhone"
+    @Published private(set) var currentDevicePortType: String = AVAudioSession.Port.builtInSpeaker.rawValue
+    @Published private(set) var devicePresetRules: [AudioDevicePresetRule] = []
+
     var isEffectivelyActive: Bool {
         guard isEnabled else { return false }
         if mode == .tone {
@@ -568,10 +593,25 @@ final class EqualizerManager: ObservableObject {
 
         pushToDSP()
 
+        self.autoRoutePresetEnabled = defaults.object(forKey: Keys.autoRouteEnabled) as? Bool ?? true
+        if let rawRules = defaults.data(forKey: Keys.deviceRules),
+           let decodedRules = try? JSONDecoder().decode([AudioDevicePresetRule].self, from: rawRules) {
+            self.devicePresetRules = decodedRules
+        }
+        refreshCurrentAudioRoute(applyRuleIfEnabled: true)
+
+        NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshCurrentAudioRoute(applyRuleIfEnabled: true)
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.reloadFromSettingsBundle()
+                self?.refreshCurrentAudioRoute(applyRuleIfEnabled: false)
             }
             .store(in: &cancellables)
     }
@@ -675,7 +715,128 @@ final class EqualizerManager: ObservableObject {
         if activeCustomPresetID == preset.id {
             activeCustomPresetID = nil
         }
+        devicePresetRules.removeAll { $0.customPresetID == preset.id }
+        persistDeviceRules()
         persistSavedPresets()
+    }
+
+    // MARK: - Auto-preset por dispositivo de salida de audio
+
+    static func symbolName(for portTypeRaw: String) -> String {
+        switch AVAudioSession.Port(rawValue: portTypeRaw) {
+        case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP:
+            return "headphones"
+        case .headphones:
+            return "headphones"
+        case .airPlay:
+            return "airplayaudio"
+        case .carAudio:
+            return "car.fill"
+        case .builtInSpeaker:
+            return "iphone.gen3"
+        case .usbAudio:
+            return "cable.connector"
+        default:
+            return "hifispeaker.fill"
+        }
+    }
+
+    func refreshCurrentAudioRoute(applyRuleIfEnabled: Bool) {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard let output = outputs.first else {
+            currentDeviceKey = AVAudioSession.Port.builtInSpeaker.rawValue
+            currentDeviceName = "Altavoz del iPhone"
+            currentDevicePortType = AVAudioSession.Port.builtInSpeaker.rawValue
+            return
+        }
+        let portType = output.portType
+        let cleanName: String
+        if portType == .builtInSpeaker {
+            cleanName = "Altavoz del iPhone"
+        } else {
+            let raw = output.portName.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanName = raw.isEmpty ? "Dispositivo de audio" : raw
+        }
+        let uid = output.uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key: String
+        if portType == .builtInSpeaker {
+            key = AVAudioSession.Port.builtInSpeaker.rawValue
+        } else if !uid.isEmpty {
+            key = uid
+        } else {
+            key = "\(portType.rawValue):\(cleanName)"
+        }
+
+        let routeChanged = (key != currentDeviceKey)
+        currentDeviceKey = key
+        currentDeviceName = cleanName
+        currentDevicePortType = portType.rawValue
+
+        if applyRuleIfEnabled && autoRoutePresetEnabled && (routeChanged || true) {
+            if let rule = devicePresetRules.first(where: { $0.id == key }) {
+                applyDeviceRule(rule)
+            }
+        }
+    }
+
+    private func applyDeviceRule(_ rule: AudioDevicePresetRule) {
+        if let customID = rule.customPresetID,
+           let custom = savedPresets.first(where: { $0.id == customID }) {
+            if mode != .graphic { mode = .graphic }
+            if activeCustomPresetID != custom.id || selectedPreset != .custom || !isEnabled {
+                applyCustomPreset(custom)
+            }
+            return
+        }
+        if let raw = rule.builtInPresetRaw,
+           let builtIn = EQPreset(rawValue: raw) {
+            if mode != .graphic { mode = .graphic }
+            if selectedPreset != builtIn || (builtIn != .off && !isEnabled) {
+                selectedPreset = builtIn
+            }
+        }
+    }
+
+    func assignCurrentPresetToCurrentDevice() {
+        refreshCurrentAudioRoute(applyRuleIfEnabled: false)
+        let customID: UUID? = (isEnabled && selectedPreset == .custom) ? activeCustomPresetID : nil
+        let builtInRaw: String? = isEnabled
+            ? (customID == nil ? selectedPreset.rawValue : nil)
+            : EQPreset.off.rawValue
+
+        let rule = AudioDevicePresetRule(
+            id: currentDeviceKey,
+            deviceName: currentDeviceName,
+            portTypeRaw: currentDevicePortType,
+            builtInPresetRaw: builtInRaw,
+            customPresetID: customID
+        )
+        devicePresetRules.removeAll { $0.id == rule.id }
+        devicePresetRules.insert(rule, at: 0)
+        persistDeviceRules()
+    }
+
+    func deleteDeviceRule(id: String) {
+        devicePresetRules.removeAll { $0.id == id }
+        persistDeviceRules()
+    }
+
+    func ruleDisplayName(_ rule: AudioDevicePresetRule) -> String {
+        if let customID = rule.customPresetID,
+           let found = savedPresets.first(where: { $0.id == customID }) {
+            return found.name
+        }
+        if let raw = rule.builtInPresetRaw,
+           let builtIn = EQPreset(rawValue: raw) {
+            return builtIn.displayName
+        }
+        return "Desactivado"
+    }
+
+    private func persistDeviceRules() {
+        if let encoded = try? JSONEncoder().encode(devicePresetRules) {
+            defaults.set(encoded, forKey: Keys.deviceRules)
+        }
     }
 
     private func persistSavedPresets() {

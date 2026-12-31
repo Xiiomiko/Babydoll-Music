@@ -1,5 +1,12 @@
 import SwiftUI
 
+private struct SearchResultsScrollKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct SearchView: View {
     @EnvironmentObject private var catalog: CatalogService
     @EnvironmentObject private var userStore: UserStore
@@ -28,6 +35,7 @@ struct SearchView: View {
     @State private var ytAlbums: [YouTubeCollectionItem] = []
     @State private var ytFilterTab: SearchFilterTab = .topResults
     @State private var ytHasSubmittedSearch = false
+    @State private var ytSearchScrolled = false
     @State private var ytSuggestions: [String] = []
     @State private var ytSongsContinuation: String?
     @State private var ytIsLoadingMore = false
@@ -288,10 +296,7 @@ struct SearchView: View {
                 ? userStore.t("Buscar en tu biblioteca...", "Search your library...", "Buscar na sua biblioteca...")
                 : userStore.t("Artistas, álbumes, canciones...", "Artists, albums, songs...", "Artistas, álbuns, músicas...")
         )
-        .searchScopes($scope, activation: .onSearchPresentation) {
-            Text(userStore.t("Catálogo", "Catalog", "Catálogo")).tag(SearchScope.catalog)
-            Text(userStore.t("Tu biblioteca", "Your Library", "Sua biblioteca")).tag(SearchScope.library)
-        }
+        // Scope picker swaps cleanly into the filter pill bar on submit (matching Apple Music)
         .onSubmit(of: .search) {
             saveRecent(trimmedQuery)
             if isYouTube {
@@ -309,6 +314,7 @@ struct SearchView: View {
             } else {
                 ytHasSubmittedSearch = false
                 ytFilterTab = .topResults
+                ytSearchScrolled = false
             }
             if trimmed.isEmpty {
                 ytArtists = []
@@ -498,7 +504,7 @@ struct SearchView: View {
         .frame(maxWidth: .infinity)
         .compositingGroup()
         .saturation(1.38)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
     }
 
     private func searchSectionHeader(_ title: String) -> some View {
@@ -522,7 +528,7 @@ struct SearchView: View {
                                 .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                         } label: {
                             HStack(spacing: 12) {
-                                CachedCoverImage(url: node.thumbCoverURL ?? node.cardCoverURL, cornerRadius: 8)
+                                CachedCoverImage(url: node.thumbCoverURL ?? node.cardCoverURL, cornerRadius: 6)
                                     .frame(width: 48, height: 48)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(node.displayTitle)
@@ -568,7 +574,7 @@ struct SearchView: View {
                             if let url = video.telegramURL { openURL(url) }
                         } label: {
                             HStack(spacing: 12) {
-                                CachedCoverImage(url: video.bestCoverURL, cornerRadius: 8, placeholderIcon: "film")
+                                CachedCoverImage(url: video.bestCoverURL, cornerRadius: 6, placeholderIcon: "film")
                                     .frame(width: 64, height: 36)
                                 Text(video.title)
                                     .foregroundStyle(.primary)
@@ -649,7 +655,7 @@ struct SearchView: View {
                                     .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                                        CachedCoverImage(url: album.coverURL, cornerRadius: 6)
                                             .frame(width: 48, height: 48)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(album.title)
@@ -714,7 +720,7 @@ struct SearchView: View {
                                         .albumZoomDestination(sourceID: zoomID, in: albumZoomNS)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        CachedCoverImage(url: node.thumbCoverURL ?? node.cardCoverURL, cornerRadius: 8)
+                                        CachedCoverImage(url: node.thumbCoverURL ?? node.cardCoverURL, cornerRadius: 6)
                                             .frame(width: 48, height: 48)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(node.displayTitle)
@@ -771,6 +777,19 @@ struct SearchView: View {
             // Unified Apple Music-style flat list with identical row geometry & typography across
             // artists, albums, and songs. Filter pills only appear after pressing Enter/Search.
             List {
+                Color.clear
+                    .frame(height: 0)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: SearchResultsScrollKey.self,
+                                value: geo.frame(in: .named("bmSearchResultsScroll")).minY
+                            )
+                        }
+                    )
                 // Live magnifying-glass suggestions while typing (matches Apple Music)
                 if !ytHasSubmittedSearch && !ytSuggestions.isEmpty {
                     ForEach(ytSuggestions, id: \.self) { suggestion in
@@ -892,6 +911,15 @@ struct SearchView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
+            .coordinateSpace(name: "bmSearchResultsScroll")
+            .onPreferenceChange(SearchResultsScrollKey.self) { minY in
+                let isScrolled = minY < -6
+                if ytSearchScrolled != isScrolled {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        ytSearchScrolled = isScrolled
+                    }
+                }
+            }
             .nativeTopEdge()
             .safeAreaInset(edge: .top, spacing: 0) {
                 if ytHasSubmittedSearch {
@@ -921,7 +949,30 @@ struct SearchView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                     }
-                    .background(.ultraThinMaterial)
+                    .background {
+                        if ytSearchScrolled {
+                            Rectangle()
+                                .fill(.bar)
+                                .ignoresSafeArea(edges: .top)
+                                .transition(.opacity)
+                        }
+                    }
+                } else if searching {
+                    Picker("", selection: $scope) {
+                        Text(userStore.t("Catálogo", "Catalog", "Catálogo")).tag(SearchScope.catalog)
+                        Text(userStore.t("Tu biblioteca", "Your Library", "Sua biblioteca")).tag(SearchScope.library)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background {
+                        if ytSearchScrolled {
+                            Rectangle()
+                                .fill(.bar)
+                                .ignoresSafeArea(edges: .top)
+                                .transition(.opacity)
+                        }
+                    }
                 }
             }
             .trackDockScroll()
@@ -974,7 +1025,7 @@ struct SearchView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                CachedCoverImage(url: album.coverURL, cornerRadius: 6)
                     .frame(width: 48, height: 48)
                     .clipped()
                 VStack(alignment: .leading, spacing: 2) {
@@ -1000,7 +1051,7 @@ struct SearchView: View {
 
     private func searchTrackRow(_ track: PlayableTrack, queue: [PlayableTrack]) -> some View {
         HStack(spacing: 12) {
-            CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 8)
+            CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 6)
                 .frame(width: 48, height: 48)
                 .clipped()
             VStack(alignment: .leading, spacing: 2) {
@@ -1340,7 +1391,7 @@ struct SearchView: View {
                 }
             } label: {
                 HStack(spacing: 12) {
-                    CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                    CachedCoverImage(url: album.coverURL, cornerRadius: 6)
                         .frame(width: 48, height: 48)
                         .clipped()
                     VStack(alignment: .leading, spacing: 2) {
@@ -1380,7 +1431,7 @@ struct SearchView: View {
                 player.play(track: track, in: [track])
             } label: {
                 HStack(spacing: 12) {
-                    CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 8)
+                    CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 6)
                         .frame(width: 48, height: 48)
                         .clipped()
                     VStack(alignment: .leading, spacing: 2) {
@@ -1490,7 +1541,7 @@ struct SearchView: View {
             }
             .compositingGroup()
             .saturation(1.4)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .circular))
     }
 
     // MARK: - Helpers
@@ -2316,7 +2367,7 @@ struct SearchCategoryDetailView: View {
                             .onAppear { yt.recordRecentAlbum(album) }
                         } label: {
                             ZStack(alignment: .bottomLeading) {
-                                CachedCoverImage(url: album.coverURL, cornerRadius: 16)
+                                CachedCoverImage(url: album.coverURL, cornerRadius: 10)
                                     .frame(width: 304, height: 192)
                                     .clipped()
 
@@ -2344,7 +2395,7 @@ struct SearchCategoryDetailView: View {
                                 .padding(14)
                             }
                             .frame(width: 304, height: 192)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.97))
                     }
@@ -2374,7 +2425,7 @@ struct SearchCategoryDetailView: View {
                             .onAppear { yt.recordRecentAlbum(album) }
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                CachedCoverImage(url: album.coverURL, cornerRadius: 12)
+                                CachedCoverImage(url: album.coverURL, cornerRadius: 8)
                                     .frame(width: 156, height: 156)
                                     .clipped()
                                 HStack(spacing: 4) {
