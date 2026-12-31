@@ -1290,12 +1290,14 @@ final class AudioPlayerManager: ObservableObject {
 
         configureAudioSession()
         // Si ya está en caché se abre del teléfono, al instante
-        let cached = mimeOverride == nil ? AudioCache.shared.localURL(for: track.id) : nil
+        // Never let an audio-only .m4a cache file or audio/mp4 MIME override hijack a live music video stream.
+        let cached = (!isMuxedVideo && mimeOverride == nil) ? AudioCache.shared.localURL(for: track.id) : nil
         var options: [String: Any] = [
             // Local: timing exacto. Remoto: arranca de inmediato sin esperar escaneos HTTP extra.
             AVURLAssetPreferPreciseDurationAndTimingKey: cached != nil
         ]
-        if cached == nil, let mime = mimeOverride ?? workingMime[track.id] {
+        let isHLSStream = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+        if cached == nil, !isMuxedVideo, !isHLSStream, let mime = mimeOverride ?? workingMime[track.id] {
             options[AVURLAssetOverrideMIMETypeKey] = mime
         }
         if cached == nil, !httpHeaders.isEmpty {

@@ -1619,7 +1619,7 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitlePT: "As maiores músicas do momento, todas em um só lugar.",
             query: "Sabrina Carpenter",
             albumQuery: "Ariana Grande",
-            seedArtists: ["Sabrina Carpenter", "Bruno Mars", "Dua Lipa", "The Weeknd", "Ariana Grande", "Billie Eilish", "Taylor Swift", "Olivia Rodrigo"],
+            seedArtists: ["Bruno Mars", "Tate McRae", "The Weeknd", "Sabrina Carpenter", "Dua Lipa", "Lady Gaga", "Benson Boone", "SZA", "Kendrick Lamar", "Charli xcx"],
             icon: "sparkles",
             accentColor: Color(red: 0.92, green: 0.74, blue: 0.08),
             secondaryColor: Color(red: 0.48, green: 0.34, blue: 0.04)
@@ -1634,7 +1634,7 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitlePT: "As mais ouvidas e os lançamentos que dominam as paradas.",
             query: "Bad Bunny",
             albumQuery: "The Weeknd",
-            seedArtists: ["Bad Bunny", "The Weeknd", "Kendrick Lamar", "Lady Gaga", "Sabrina Carpenter", "SZA", "Billie Eilish", "Taylor Swift"],
+            seedArtists: ["Bad Bunny", "Rosé", "Lady Gaga", "The Weeknd", "Kendrick Lamar", "Karol G", "Sabrina Carpenter", "Travis Scott", "SZA", "Billie Eilish"],
             icon: "chart.bar.fill",
             accentColor: Color(red: 0.56, green: 0.58, blue: 0.10),
             secondaryColor: Color(red: 0.22, green: 0.24, blue: 0.06)
@@ -1679,7 +1679,7 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitlePT: "Os álbuns e músicas que definiram este ano no mundo todo.",
             query: "Ariana Grande",
             albumQuery: "Olivia Rodrigo",
-            seedArtists: ["Billie Eilish", "Kendrick Lamar", "Bad Bunny", "Olivia Rodrigo", "Ariana Grande", "SZA", "Charli xcx", "Chappell Roan", "Sabrina Carpenter", "Taylor Swift"],
+            seedArtists: ["Kendrick Lamar", "Chappell Roan", "Lady Gaga", "Bad Bunny", "Tate McRae", "SZA", "Tyler, The Creator", "Charli xcx", "Sabrina Carpenter", "Billie Eilish"],
             icon: "crown.fill",
             accentColor: Color(red: 0.52, green: 0.64, blue: 0.72),
             secondaryColor: Color(red: 0.18, green: 0.24, blue: 0.30)
@@ -1739,7 +1739,7 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitlePT: "Estrelas globais, refrões marcantes e grandes produções.",
             query: "Ariana Grande",
             albumQuery: "Olivia Rodrigo",
-            seedArtists: ["Ariana Grande", "Olivia Rodrigo", "Taylor Swift", "Chappell Roan", "Gracie Abrams", "Lady Gaga", "Charli xcx", "Sabrina Carpenter", "Billie Eilish", "Dua Lipa"],
+            seedArtists: ["Ariana Grande", "Olivia Rodrigo", "Taylor Swift", "Gracie Abrams", "Chappell Roan", "Dua Lipa", "Tate McRae", "Charli xcx", "Sabrina Carpenter", "Troye Sivan"],
             icon: "star.fill",
             accentColor: Color(red: 0.88, green: 0.16, blue: 0.30),
             secondaryColor: Color(red: 0.38, green: 0.06, blue: 0.16)
@@ -1910,8 +1910,8 @@ final class SearchBrowseCache: ObservableObject {
     @Published private(set) var coverURLs: [String: URL] = [:]
     private var payloads: [String: Payload] = [:]
     private var loadingCovers = Set<String>()
-    private let coverDefaultsKey = "bm_search_cat_covers_v2"
-    private let coverTimestampKey = "bm_search_cat_covers_ts_v2"
+    private let coverDefaultsKey = "bm_search_cat_covers_v3"
+    private let coverTimestampKey = "bm_search_cat_covers_ts_v3"
     private let coverTTL: TimeInterval = 24 * 60 * 60
     private var coverTimestamps: [String: TimeInterval] = [:]
 
@@ -2000,7 +2000,7 @@ final class SearchBrowseCache: ObservableObject {
             return cached
         }
         let yt = YouTubeMusicService.shared
-        let seeds = prioritizedSeeds(for: category, count: 5)
+        let seeds = prioritizedSeeds(for: category, count: 8)
 
         typealias SeedResult = (seed: String, artist: YouTubeArtistRef?, albums: [YouTubeCollectionItem], tracks: [PlayableTrack])
         var seedResults: [SeedResult] = []
@@ -2408,7 +2408,7 @@ struct SearchCategoryDetailView: View {
                 .padding(.horizontal, 18)
 
             VStack(spacing: 0) {
-                ForEach(Array(tracks.prefix(15).enumerated()), id: \.offset) { index, track in
+                ForEach(Array(tracks.prefix(25).enumerated()), id: \.offset) { index, track in
                     TrackRowView(
                         track: track,
                         showArtwork: true,

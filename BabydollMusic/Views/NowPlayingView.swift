@@ -1,3 +1,4 @@
+import AVKit
 import AVFoundation
 import UIKit
 import CoreText
@@ -812,6 +813,7 @@ struct NowPlayingView: View {
 
     @Namespace private var artworkNS
     @State private var isDragging = false
+    @State private var showFullscreenVideo = false
     @State private var isDraggingVol = false
     @State private var volDragStart: Float?
     @State private var volDragValue: Float = 0
@@ -1493,11 +1495,29 @@ struct NowPlayingView: View {
                                player.isVideoModeActive,
                                let videoPlayer = player.activeVideoPlayer,
                                !(showLyrics || showQueue) {
-                                NowPlayingVideoPlayerView(player: videoPlayer)
-                                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .transition(.opacity)
+                                ZStack(alignment: .bottomTrailing) {
+                                    NowPlayingVideoPlayerView(player: videoPlayer)
+                                        .frame(width: safeW, height: safeW * 9.0 / 16.0)
+                                        .clipped()
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        showFullscreenVideo = true
+                                    } label: {
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(8)
+                                            .background(.black.opacity(0.45), in: Circle())
+                                    }
+                                    .padding(10)
+                                }
+                                .frame(width: safeW, height: safeW * 9.0 / 16.0)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    showFullscreenVideo = true
+                                }
+                                .transition(.opacity)
                             } else {
                                 CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
                                     .id(track.id)
@@ -1529,7 +1549,7 @@ struct NowPlayingView: View {
                             .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : "big", in: artworkNS, isSource: false)
                             .popupTransitionTarget()
                             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
-                            .allowsHitTesting(false)
+                            .allowsHitTesting(player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue))
                     }
                 } else {
                     Button(userStore.t("Cerrar", "Close", "Fechar")) {
@@ -1540,6 +1560,12 @@ struct NowPlayingView: View {
                 }
             }
             .frame(width: outerGeo.size.width, height: outerGeo.size.height)
+            .fullScreenCover(isPresented: $showFullscreenVideo) {
+                if let videoPlayer = player.activeVideoPlayer {
+                    FullscreenVideoPlayerView(player: videoPlayer)
+                        .ignoresSafeArea()
+                }
+            }
             // Calibrador visual (apagado: `NowPlayingCalibrator.isEnabled == false`).
             .overlay(alignment: .topTrailing) {
                 if NowPlayingCalibrator.isEnabled {
@@ -4445,5 +4471,27 @@ private struct NowPlayingVideoPlayerView: UIViewRepresentable {
     final class VideoContainerView: UIView {
         override static var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
+
+// MARK: - Native iOS Fullscreen Video Player (supports landscape rotation & native controls)
+private struct FullscreenVideoPlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.showsPlaybackControls = true
+        controller.entersFullScreenWhenPlaybackBegins = false
+        controller.exitsFullScreenWhenPlaybackEnds = false
+        controller.allowsPictureInPicturePlayback = true
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if uiViewController.player !== player {
+            uiViewController.player = player
+        }
     }
 }
