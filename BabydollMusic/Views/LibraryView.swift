@@ -267,7 +267,7 @@ struct LibraryView: View {
                 var tracks: [PlayableTrack] = []
                 for id in userStore.recentAlbumIDs {
                     if let node = allNodes.first(where: { $0.id == id }),
-                       let firstTrack = node.tracks.first {
+                       let firstTrack = node.allTracksRecursive().first {
                         tracks.append(firstTrack)
                     }
                 }
@@ -587,7 +587,7 @@ struct CollectionGridView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                let allTracks = items.flatMap(\.tracks)
+                let allTracks: [PlayableTrack] = items.flatMap { $0.allTracksRecursive() }
                 if !allTracks.isEmpty {
                     ListPlayActionsRow(
                         playTitle: userStore.t("Reproducir", "Play", "Tocar"),
@@ -630,7 +630,7 @@ struct CollectionGridView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .lineLimit(1)
                                     .foregroundStyle(.primary)
-                                if node.tracks.contains(where: { $0.isExplicit == true }) {
+                                if node.allTracksRecursive().contains(where: { $0.isExplicit == true }) {
                                     ExplicitBadge(useVibrancy: false)
                                 }
                             }
@@ -1065,10 +1065,16 @@ struct RecentTrackDetailView: View {
         guard track.code != "yt" else { return nil }
         let allNodes = catalog.albums + catalog.singlesAndEPs + catalog.collaborations
         let col = track.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return allNodes.first { node in
-            node.tracks.contains(where: { $0.id == track.id })
-                || (!col.isEmpty && node.displayTitle.lowercased() == col)
+        for node in allNodes {
+            let tracks = node.allTracksRecursive()
+            if tracks.contains(where: { $0.id == track.id }) {
+                return node
+            }
+            if !col.isEmpty && node.displayTitle.lowercased() == col {
+                return node
+            }
         }
+        return nil
     }
 
     private var formattedMinutes: String {
@@ -1182,6 +1188,7 @@ struct RecentTrackDetailView: View {
                         Menu {
                             TrackMenuContent(
                                 track: track,
+                                player: player,
                                 onPlay: { player.play(track: track, in: [track]) },
                                 onAddToPlaylist: { trackForPlaylist = track }
                             )

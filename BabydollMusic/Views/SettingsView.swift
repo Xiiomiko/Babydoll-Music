@@ -160,6 +160,39 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+
+                    Toggle(
+                        userStore.t("Amplificador de volumen", "Volume Booster", "Reforço de volume"),
+                        isOn: $eqManager.volumeBoostEnabled
+                    )
+                    .tint(.green)
+
+                    if eqManager.volumeBoostEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(userStore.t("Refuerzo", "Boost", "Reforço"))
+                                    .font(.subheadline)
+                                Spacer()
+                                Text("+\(String(format: "%.1f", eqManager.volumeBoostDB)) dB")
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 10) {
+                                Text("0 dB").font(.caption2).foregroundStyle(.secondary)
+                                Slider(value: $eqManager.volumeBoostDB, in: 0...9, step: 0.5)
+                                    .tint(.green)
+                                Text("+9 dB").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Text(userStore.t(
+                                "Usa limitador suave para subir el volumen de canciones bajitas sin distorsión brusca.",
+                                "Uses a soft limiter to boost quiet tracks without harsh distortion.",
+                                "Usa limitador suave para aumentar músicas baixas sem distorção brusca."
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
                 } header: {
                     Text(userStore.t("Reproducción", "Playback", "Reprodução"))
                 } footer: {

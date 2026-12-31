@@ -245,6 +245,7 @@ private struct EQSnapshot {
     var toneY: Double = 0
     var toneMode: ToneFocusMode = .wide
     var balance: Double = 0
+    var volumeBoostDB: Double = 0
     var version: UInt64 = 0
 }
 
@@ -269,7 +270,8 @@ private final class EQSharedParams {
         toneX: Double,
         toneY: Double,
         toneMode: ToneFocusMode,
-        balance: Double
+        balance: Double,
+        volumeBoostDB: Double
     ) {
         os_unfair_lock_lock(lock)
         snapshot.enabled = enabled
@@ -283,6 +285,7 @@ private final class EQSharedParams {
         snapshot.toneY = max(-100, min(100, toneY))
         snapshot.toneMode = toneMode
         snapshot.balance = max(-1.0, min(1.0, balance))
+        snapshot.volumeBoostDB = max(0.0, min(9.0, volumeBoostDB))
         snapshot.version &+= 1
         os_unfair_lock_unlock(lock)
     }
@@ -370,31 +373,36 @@ private final class EQTapContext {
         }
 
         let hasBalance = abs(leftGain - 1.0) > 0.001 || abs(rightGain - 1.0) > 0.001
-        self.isAllBypass = !anyActive && !hasBalance
+        let hasBoost = snap.volumeBoostDB > 0.05
+        self.isAllBypass = !anyActive && !hasBalance && !hasBoost
 
-        if !anyActive {
+        if !anyActive && !hasBoost {
             self.preampLinear = 1.0
             return
         }
 
-        // Exact cumulative peak gain compensation (log-spaced 20 Hz .. 18 kHz)
-        let minF = 20.0
-        let maxF = min(18000.0, sr * 0.45)
-        let steps = 40
-        var peakDB = 0.0
-        let logRatio = log(maxF / minF)
-        for s in 0...steps {
-            let f = minF * exp(logRatio * (Double(s) / Double(steps)))
-            var sumDB = 0.0
-            for b in 0..<10 {
-                if !coeffs[b].isBypass {
-                    sumDB += coeffs[b].magnitudeDB(at: f, sampleRate: sr)
+        var eqPreampDB = 0.0
+        if anyActive {
+            // Exact cumulative peak gain compensation (log-spaced 20 Hz .. 18 kHz)
+            let minF = 20.0
+            let maxF = min(18000.0, sr * 0.45)
+            let steps = 40
+            var peakDB = 0.0
+            let logRatio = log(maxF / minF)
+            for s in 0...steps {
+                let f = minF * exp(logRatio * (Double(s) / Double(steps)))
+                var sumDB = 0.0
+                for b in 0..<10 {
+                    if !coeffs[b].isBypass {
+                        sumDB += coeffs[b].magnitudeDB(at: f, sampleRate: sr)
+                    }
                 }
+                if sumDB > peakDB { peakDB = sumDB }
             }
-            if sumDB > peakDB { peakDB = sumDB }
+            eqPreampDB = peakDB > 0.25 ? -(peakDB + 0.5) : 0.0
         }
-        let preampDB = peakDB > 0.25 ? -(peakDB + 0.5) : 0.0
-        self.preampLinear = pow(10.0, preampDB / 20.0)
+        let totalPreampDB = eqPreampDB + (hasBoost ? snap.volumeBoostDB : 0.0)
+        self.preampLinear = pow(10.0, totalPreampDB / 20.0)
     }
 
     func resetStates() {
@@ -426,6 +434,8 @@ final class EqualizerManager: ObservableObject {
         static let balance = "bm_eq_balance"
         static let autoRouteEnabled = "bm_eq_auto_route_enabled"
         static let deviceRules = "bm_eq_device_rules"
+        static let volumeBoostEnabled = "bm_eq_volume_boost_enabled"
+        static let volumeBoostDB = "bm_eq_volume_boost_db"
     }
 
     private let defaults = UserDefaults.standard
@@ -434,6 +444,29 @@ final class EqualizerManager: ObservableObject {
     private var isSyncingFromDefaults = false
     private let trackedItems = NSHashTable<AVPlayerItem>.weakObjects()
     private var lastSyncedActiveState: Bool = false
+
+    @Published var volumeBoostEnabled: Bool {
+        didSet {
+            guard !isSyncingFromDefaults else { return }
+            defaults.set(volumeBoostEnabled, forKey: Keys.volumeBoostEnabled)
+            pushToDSP()
+            syncAudioMixOnTrackedItems()
+        }
+    }
+
+    @Published var volumeBoostDB: Double {
+        didSet {
+            let clamped = max(0.0, min(9.0, volumeBoostDB))
+            if abs(clamped - volumeBoostDB) > 0.001 {
+                volumeBoostDB = clamped
+                return
+            }
+            guard !isSyncingFromDefaults else { return }
+            defaults.set(volumeBoostDB, forKey: Keys.volumeBoostDB)
+            pushToDSP()
+            syncAudioMixOnTrackedItems()
+        }
+    }
 
     @Published var isEnabled: Bool {
         didSet {
@@ -542,6 +575,7 @@ final class EqualizerManager: ObservableObject {
     @Published private(set) var devicePresetRules: [AudioDevicePresetRule] = []
 
     var isEffectivelyActive: Bool {
+        if volumeBoostEnabled && volumeBoostDB > 0.05 { return true }
         guard isEnabled else { return false }
         if mode == .tone {
             return abs(toneY) >= 0.5 || abs(balance) >= 0.005
@@ -579,6 +613,9 @@ final class EqualizerManager: ObservableObject {
         self.toneY = max(-100, min(100, defaults.double(forKey: Keys.toneY)))
         self.toneMode = ToneFocusMode(rawValue: defaults.string(forKey: Keys.toneMode) ?? "") ?? .wide
         self.balance = max(-1.0, min(1.0, defaults.double(forKey: Keys.balance)))
+        self.volumeBoostEnabled = defaults.object(forKey: Keys.volumeBoostEnabled) as? Bool ?? false
+        let storedBoost = defaults.object(forKey: Keys.volumeBoostDB) as? Double ?? 3.0
+        self.volumeBoostDB = max(0.0, min(9.0, storedBoost))
         self.isEnabled = initialEnabled && (initialMode == .tone || initialPreset != .off)
         self.selectedPreset = initialPreset
         self.gains = initialGains
@@ -853,7 +890,8 @@ final class EqualizerManager: ObservableObject {
             toneX: toneX,
             toneY: toneY,
             toneMode: toneMode,
-            balance: balance
+            balance: balance,
+            volumeBoostDB: volumeBoostEnabled ? volumeBoostDB : 0.0
         )
     }
 

@@ -1065,7 +1065,7 @@ final class AudioPlayerManager: ObservableObject {
                   self.isArtistRadioQueue == expectedArtistRadio else { return }
 
             let currentIDs = Set(self.queue.map(\.id))
-            let normalizedTarget = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normalizedTarget = (artistName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let newTracks = fetched.filter { candidate in
                 guard !currentIDs.contains(candidate.id) else { return false }
                 if expectedArtistRadio && !normalizedTarget.isEmpty {
