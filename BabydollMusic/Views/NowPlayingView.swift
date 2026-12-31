@@ -483,6 +483,8 @@ private struct NowPlayingArtistMenu: View, Equatable {
 }
 
 private struct NowPlayingMoreMenu: View, Equatable {
+    @EnvironmentObject private var userStore: UserStore
+
     let track: PlayableTrack
     let player: AudioPlayerManager
     let isFavorite: Bool
@@ -490,10 +492,14 @@ private struct NowPlayingMoreMenu: View, Equatable {
     let crossfadeDuration: Double
     var iconOpacity: Double = 1.0
     var iconsBlend: BlendMode = .normal
+    var isVideoTrack: Bool = false
+    var videoQuality: VideoQualityOption = .auto
+    var videoQualityTitle: String? = nil
     var lyricsProviderTitle: String? = nil
     var onPlay: () -> Void
     var onAddToPlaylist: () -> Void
     var onChangeLyricsProvider: (() -> Void)? = nil
+    var onSelectVideoQuality: ((VideoQualityOption) -> Void)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.track.id == rhs.track.id &&
@@ -502,6 +508,9 @@ private struct NowPlayingMoreMenu: View, Equatable {
         lhs.crossfadeDuration == rhs.crossfadeDuration &&
         lhs.iconOpacity == rhs.iconOpacity &&
         lhs.iconsBlend == rhs.iconsBlend &&
+        lhs.isVideoTrack == rhs.isVideoTrack &&
+        lhs.videoQuality == rhs.videoQuality &&
+        lhs.videoQualityTitle == rhs.videoQualityTitle &&
         lhs.lyricsProviderTitle == rhs.lyricsProviderTitle
     }
 
@@ -518,11 +527,34 @@ private struct NowPlayingMoreMenu: View, Equatable {
                         track: track,
                         player: player,
                         onPlay: onPlay,
-                        onAddToPlaylist: onAddToPlaylist
+                        onAddToPlaylist: onAddToPlaylist,
+                        showPlayAction: false
                     )
                     .tint(.white)
 
-                    if let onChangeLyricsProvider {
+                    if isVideoTrack, let onSelectVideoQuality {
+                        Divider()
+                        Menu {
+                            Picker(
+                                videoQualityTitle ?? "Calidad",
+                                selection: Binding(
+                                    get: { videoQuality },
+                                    set: { onSelectVideoQuality($0) }
+                                )
+                            ) {
+                                ForEach(VideoQualityOption.allCases) { option in
+                                    Text(option.title(language: userStore.language))
+                                        .tag(option)
+                                }
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Label(
+                                "\(videoQualityTitle ?? "Calidad"): \(videoQuality.shortLabel(language: userStore.language))",
+                                systemImage: "film.stack"
+                            )
+                        }
+                    } else if !isVideoTrack, let onChangeLyricsProvider {
                         Divider()
                         Button {
                             onChangeLyricsProvider()
@@ -1911,12 +1943,16 @@ struct NowPlayingView: View {
                 crossfadeDuration: userStore.crossfadeDuration,
                 iconOpacity: cal.moreBtnOpacity,
                 iconsBlend: cal.iconsBlend.blendMode,
+                isVideoTrack: player.isPlayingVideoTrack,
+                videoQuality: player.videoQuality,
+                videoQualityTitle: userStore.t("Calidad", "Quality", "Qualidade"),
                 lyricsProviderTitle: userStore.t("Proveedor de letras", "Lyrics provider", "Provedor de letras"),
                 onPlay: {
                     if !player.isPlaying { player.togglePlayPause() }
                 },
                 onAddToPlaylist: { trackForPlaylist = track },
-                onChangeLyricsProvider: { showLyricsProviderSheet = true }
+                onChangeLyricsProvider: { showLyricsProviderSheet = true },
+                onSelectVideoQuality: { player.setVideoQuality($0) }
             )
             .equatable()
         }
@@ -2194,12 +2230,16 @@ struct NowPlayingView: View {
                     crossfadeDuration: userStore.crossfadeDuration,
                     iconOpacity: cal.moreBtnOpacity,
                     iconsBlend: cal.iconsBlend.blendMode,
+                    isVideoTrack: player.isPlayingVideoTrack,
+                    videoQuality: player.videoQuality,
+                    videoQualityTitle: userStore.t("Calidad", "Quality", "Qualidade"),
                     lyricsProviderTitle: userStore.t("Proveedor de letras", "Lyrics provider", "Provedor de letras"),
                     onPlay: {
                         if !player.isPlaying { player.togglePlayPause() }
                     },
                     onAddToPlaylist: { trackForPlaylist = track },
-                    onChangeLyricsProvider: { showLyricsProviderSheet = true }
+                    onChangeLyricsProvider: { showLyricsProviderSheet = true },
+                    onSelectVideoQuality: { player.setVideoQuality($0) }
                 )
                 .equatable()
             }
@@ -2239,7 +2279,7 @@ struct NowPlayingView: View {
                     }
                 }
 
-                let crossfadeDisabledForVideo = player.isPlayingVideoTrack
+                let crossfadeDisabledForVideo = player.isCrossfadeUnavailableForVideo
                 queueModeCustomPill(active: userStore.crossfadeEnabled && !crossfadeDisabledForVideo, applyCutout: false) {
                     CrossfadeIconView(size: 20, isCutout: userStore.crossfadeEnabled && !crossfadeDisabledForVideo)
                 } action: {

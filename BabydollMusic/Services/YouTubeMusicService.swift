@@ -416,6 +416,66 @@ private actor YouTubeVisitorIdentity {
     }
 }
 
+enum VideoQualityOption: String, CaseIterable, Identifiable {
+    case auto
+    case p1080
+    case p720
+    case p360
+
+    static let storageKey = "bm.yt.videoQuality.v1"
+
+    var id: String { rawValue }
+
+    static var current: VideoQualityOption {
+        guard let raw = UserDefaults.standard.string(forKey: storageKey),
+              let option = VideoQualityOption(rawValue: raw) else {
+            return .auto
+        }
+        return option
+    }
+
+    var preferredMaximumResolution: CGSize {
+        switch self {
+        case .auto: return .zero
+        case .p1080: return CGSize(width: 1920, height: 1080)
+        case .p720: return CGSize(width: 1280, height: 720)
+        case .p360: return CGSize(width: 640, height: 360)
+        }
+    }
+
+    var preferredPeakBitRate: Double {
+        switch self {
+        case .auto: return 0
+        case .p1080: return 6_000_000
+        case .p720: return 3_000_000
+        case .p360: return 1_000_000
+        }
+    }
+
+    func title(language: AppLanguage) -> String {
+        switch self {
+        case .auto:
+            switch language {
+            case .es: return "Automático"
+            case .en: return "Auto"
+            case .pt: return "Automático"
+            }
+        case .p1080: return "1080p"
+        case .p720: return "720p"
+        case .p360: return "360p"
+        }
+    }
+
+    func shortLabel(language: AppLanguage) -> String {
+        switch self {
+        case .auto: return "Auto"
+        case .p1080: return "1080p"
+        case .p720: return "720p"
+        case .p360: return "360p"
+        }
+    }
+}
+
 // MARK: - YouTube Music Service (completely isolated from R2)
 
 @MainActor
@@ -2755,6 +2815,10 @@ final class YouTubeMusicService: ObservableObject {
         return nil
     }
 
+    func invalidateStreamCache(for videoId: String) {
+        streamCache.removeValue(forKey: videoId)
+    }
+
     func resolveStream(videoId: String) async throws -> ResolvedYouTubeStream {
         if let cached = streamCache[videoId], cached.isValid {
             if let d = cached.duration, d.isFinite, d > 0 {
@@ -2842,8 +2906,9 @@ final class YouTubeMusicService: ObservableObject {
     }
 
 
-    private static func pickMuxedVideoURL(from streamingData: [String: Any]) -> URL? {
+    private static func pickMuxedVideoURL(from streamingData: [String: Any], quality: VideoQualityOption = .current) -> URL? {
         let muxedFormats = (streamingData["formats"] as? [[String: Any]]) ?? []
+        let preferLow = (quality == .p360)
         return muxedFormats
             .filter { fmt in
                 guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
@@ -2853,31 +2918,60 @@ final class YouTubeMusicService: ObservableObject {
             .sorted { a, b in
                 let ia = (a["itag"] as? Int) ?? 0
                 let ib = (b["itag"] as? Int) ?? 0
-                if ia == 22 && ib != 22 { return true }
-                if ib == 22 && ia != 22 { return false }
-                if ia == 18 && ib != 18 { return true }
-                if ib == 18 && ia != 18 { return false }
+                if preferLow {
+                    if ia == 18 && ib != 18 { return true }
+                    if ib == 18 && ia != 18 { return false }
+                    if ia == 22 && ib != 22 { return true }
+                    if ib == 22 && ia != 22 { return false }
+                } else {
+                    if ia == 22 && ib != 22 { return true }
+                    if ib == 22 && ia != 22 { return false }
+                    if ia == 18 && ib != 18 { return true }
+                    if ib == 18 && ia != 18 { return false }
+                }
                 return ((a["bitrate"] as? Int) ?? 0) > ((b["bitrate"] as? Int) ?? 0)
             }
             .first
             .flatMap { ($0["url"] as? String).flatMap(URL.init(string:)) }
     }
 
-    private static func pickVideoOnlyURL(from streamingData: [String: Any]) -> URL? {
+    private static func pickVideoOnlyURL(from streamingData: [String: Any], quality: VideoQualityOption = .current) -> URL? {
         let adaptive = (streamingData["adaptiveFormats"] as? [[String: Any]]) ?? []
         let mp4Video = adaptive.filter { fmt in
             guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
                   let raw = fmt["url"] as? String, !raw.isEmpty else { return false }
             return mime.hasPrefix("video/mp4") && mime.contains("avc1")
         }
-        let rank: [Int: Int] = [
-            137: 0, // 1080p H.264 (max sharpness)
-            299: 1, // 1080p60 H.264
-            136: 2, // 720p H.264 fallback
-            298: 3, // 720p60 H.264 fallback
-            135: 4, // 480p H.264
-            134: 5  // 360p H.264
-        ]
+        let rank: [Int: Int]
+        switch quality {
+        case .auto, .p1080:
+            rank = [
+                137: 0, // 1080p H.264 (max sharpness)
+                299: 1, // 1080p60 H.264
+                136: 2, // 720p H.264 fallback
+                298: 3, // 720p60 H.264 fallback
+                135: 4, // 480p H.264
+                134: 5  // 360p H.264
+            ]
+        case .p720:
+            rank = [
+                136: 0, // 720p H.264
+                298: 1, // 720p60 H.264
+                135: 2, // 480p H.264
+                134: 3, // 360p H.264
+                137: 4, // 1080p H.264
+                299: 5  // 1080p60 H.264
+            ]
+        case .p360:
+            rank = [
+                134: 0, // 360p H.264
+                135: 1, // 480p H.264
+                136: 2, // 720p H.264
+                298: 3, // 720p60 H.264
+                137: 4, // 1080p H.264
+                299: 5  // 1080p60 H.264
+            ]
+        }
         return mp4Video
             .sorted { a, b in
                 let ia = (a["itag"] as? Int) ?? 0
@@ -4143,9 +4237,10 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
             return
         }
         onFolderPicked = completion
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
         picker.delegate = self
         picker.allowsMultipleSelection = false
+        picker.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
         top.present(picker, animated: true)
     }
 
@@ -4153,6 +4248,30 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         UserDefaults.standard.removeObject(forKey: folderBookmarkKey)
         UserDefaults.standard.removeObject(forKey: folderNameKey)
         savedFolderName = nil
+    }
+
+    @discardableResult
+    func savePickedFolderURL(_ url: URL) -> Result<String, Error> {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let folderName = url.lastPathComponent.isEmpty ? "Archivos" : url.lastPathComponent
+        do {
+            let data = try createBookmarkData(for: url)
+            UserDefaults.standard.set(data, forKey: folderBookmarkKey)
+            UserDefaults.standard.set(folderName, forKey: folderNameKey)
+            savedFolderName = folderName
+            return .success(folderName)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func createBookmarkData(for url: URL) throws -> Data {
+        do {
+            return try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        } catch {
+            return try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
     }
 
     nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -4165,22 +4284,35 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
             return
         }
         let accessed = url.startAccessingSecurityScopedResource()
-        let bookmarkData = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let result: Result<Data, Error>
+        do {
+            if let minimal = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+                result = .success(minimal)
+            } else {
+                result = .success(try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+            }
+        } catch {
+            result = .failure(error)
+        }
         if accessed {
             url.stopAccessingSecurityScopedResource()
         }
         let folderName = url.lastPathComponent.isEmpty ? "Archivos" : url.lastPathComponent
         Task { @MainActor in
-            if let data = bookmarkData {
+            switch result {
+            case .success(let data):
                 UserDefaults.standard.set(data, forKey: self.folderBookmarkKey)
                 UserDefaults.standard.set(folderName, forKey: self.folderNameKey)
                 self.savedFolderName = folderName
-            } else {
-                self.saveFolderBookmark(url)
+                let cb = self.onFolderPicked
+                self.onFolderPicked = nil
+                cb?(url)
+            case .failure(let error):
+                self.presentErrorAlert(message: error.localizedDescription)
+                let cb = self.onFolderPicked
+                self.onFolderPicked = nil
+                cb?(nil)
             }
-            let cb = self.onFolderPicked
-            self.onFolderPicked = nil
-            cb?(url)
         }
     }
 
@@ -4193,14 +4325,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
     }
 
     private func saveFolderBookmark(_ url: URL) {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        if let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-            UserDefaults.standard.set(data, forKey: folderBookmarkKey)
-            let name = url.lastPathComponent.isEmpty ? "Archivos" : url.lastPathComponent
-            UserDefaults.standard.set(name, forKey: folderNameKey)
-            savedFolderName = name
-        }
+        _ = savePickedFolderURL(url)
     }
 
     private func resolveSavedFolderURL() -> URL? {
@@ -4319,11 +4444,22 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         let accessed = folderURL.startAccessingSecurityScopedResource()
         defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
         let dest = folderURL.appendingPathComponent(fileURL.lastPathComponent)
-        let fm = FileManager.default
-        if fm.fileExists(atPath: dest.path) {
-            try fm.removeItem(at: dest)
+        let coordinator = NSFileCoordinator()
+        var coordError: NSError?
+        var writeError: Error?
+        coordinator.coordinate(writingItemAt: dest, options: .forReplacing, error: &coordError) { targetURL in
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: targetURL.path) {
+                    try fm.removeItem(at: targetURL)
+                }
+                try fm.copyItem(at: fileURL, to: targetURL)
+            } catch {
+                writeError = error
+            }
         }
-        try fm.copyItem(at: fileURL, to: dest)
+        if let coordError { throw coordError }
+        if let writeError { throw writeError }
         return dest.lastPathComponent
     }
 

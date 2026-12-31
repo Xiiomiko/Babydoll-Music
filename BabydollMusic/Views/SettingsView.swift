@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var userStore: UserStore
@@ -17,6 +18,8 @@ struct SettingsView: View {
     @State private var draftName = ""
     @State private var cacheSizeText = ""
     @State private var showCacheCleared = false
+    @State private var showFolderPicker = false
+    @State private var folderPickerError: String? = nil
 
     private var sleepTimerBinding: Binding<Int> {
         Binding(
@@ -302,7 +305,7 @@ struct SettingsView: View {
                 // 6. Comunidad y descargas
                 Section(userStore.t("Comunidad y descargas", "Community & Downloads", "Comunidade e downloads")) {
                     Button {
-                        ytDownloader.pickFolder()
+                        showFolderPicker = true
                     } label: {
                         HStack {
                             Label(
@@ -375,6 +378,32 @@ struct SettingsView: View {
                 Button("OK", role: .cancel) {}
             }
             .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
+            .fileImporter(
+                isPresented: $showFolderPicker,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    if case .failure(let error) = ytDownloader.savePickedFolderURL(url) {
+                        folderPickerError = error.localizedDescription
+                    }
+                case .failure(let error):
+                    folderPickerError = error.localizedDescription
+                }
+            }
+            .alert(
+                userStore.t("No se pudo guardar la carpeta", "Couldn't Save Folder", "Não foi possível salvar a pasta"),
+                isPresented: Binding(
+                    get: { folderPickerError != nil },
+                    set: { if !$0 { folderPickerError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(folderPickerError ?? "")
+            }
             .alert(
                 userStore.t("Cambiar nombre", "Change Name", "Alterar nome"),
                 isPresented: $showRenameAlert

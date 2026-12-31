@@ -1892,6 +1892,7 @@ struct TrackMenuContent: View {
     var onPlay: () -> Void
     var onAddToPlaylist: (() -> Void)? = nil
     var onRemoveFromPlaylist: (() -> Void)? = nil
+    var showPlayAction: Bool = true
 
     var body: some View {
         // Top quick-action icon row rendered natively in Liquid Glass on iOS 26/27 (matches Apple Music!)
@@ -1931,8 +1932,10 @@ struct TrackMenuContent: View {
         .tint(.primary)
 
         Section {
-            Button(action: onPlay) {
-                Label(userStore.t("Reproducir", "Play", "Tocar"), systemImage: "play.fill")
+            if showPlayAction {
+                Button(action: onPlay) {
+                    Label(userStore.t("Reproducir", "Play", "Tocar"), systemImage: "play.fill")
+                }
             }
 
             Button {
@@ -1970,17 +1973,19 @@ struct TrackMenuContent: View {
                 }
             }
 
-            Button {
-                userStore.crossfadeEnabled.toggle()
-            } label: {
-                Label {
-                    Text(
-                        userStore.crossfadeEnabled
-                            ? "Crossfade: \(Int(userStore.crossfadeDuration)) s"
-                            : userStore.t("Crossfade: Apagado", "Crossfade: Off", "Crossfade: Desligado")
-                    )
-                } icon: {
-                    Image(uiImage: CrossfadeMenuIcon.image)
+            if !track.isMusicVideo && !(player.currentTrack?.id == track.id && player.isNextTrackVideo) {
+                Button {
+                    userStore.crossfadeEnabled.toggle()
+                } label: {
+                    Label {
+                        Text(
+                            userStore.crossfadeEnabled
+                                ? "Crossfade: \(Int(userStore.crossfadeDuration)) s"
+                                : userStore.t("Crossfade: Apagado", "Crossfade: Off", "Crossfade: Desligado")
+                        )
+                    } icon: {
+                        Image(uiImage: CrossfadeMenuIcon.image)
+                    }
                 }
             }
         }

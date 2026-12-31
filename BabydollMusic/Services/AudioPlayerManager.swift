@@ -37,10 +37,73 @@ final class AudioPlayerManager: ObservableObject {
     }
     @Published private(set) var activeVideoPlayer: AVPlayer? = nil
     @Published private(set) var lastVideoDiagnosticNote: String? = nil
+    @Published var videoQuality: VideoQualityOption = VideoQualityOption.current
     private var separateVideoPlayer: AVPlayer? = nil
+
+    func setVideoQuality(_ quality: VideoQualityOption) {
+        videoQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: VideoQualityOption.storageKey)
+
+        // Apply immediately to active video player item (switches HLS adaptively in place)
+        if let vp = activeVideoPlayer, let item = vp.currentItem {
+            item.preferredMaximumResolution = quality.preferredMaximumResolution
+            item.preferredPeakBitRate = quality.preferredPeakBitRate
+            if let urlAsset = item.asset as? AVURLAsset {
+                let u = urlAsset.url
+                let isHLS = u.pathExtension.lowercased() == "m3u8" || u.absoluteString.lowercased().contains(".m3u8")
+                if !isHLS, !u.isFileURL, let track = currentTrack, track.isMusicVideo, track.code == "yt" {
+                    let resumeTime = exactPlaybackTime()
+                    let wasPlaying = isPlaying
+                    Task { @MainActor [weak self] in
+                        YouTubeMusicService.shared.invalidateStreamCache(for: track.msgID)
+                        guard let self, self.currentTrack?.id == track.id else { return }
+                        do {
+                            let stream = try await YouTubeMusicService.shared.resolveStream(videoId: track.msgID)
+                            guard self.currentTrack?.id == track.id else { return }
+                            if let muxed = stream.muxedVideoURL {
+                                self.teardownSeparateVideoPlayer()
+                                self.startItem(
+                                    url: muxed,
+                                    mimeOverride: nil,
+                                    recordPlay: false,
+                                    track: track,
+                                    httpHeaders: ["User-Agent": stream.muxedVideoUserAgent ?? stream.userAgent],
+                                    mimeHint: "video/mp4",
+                                    isMuxedVideo: true
+                                )
+                                if resumeTime > 0.3 {
+                                    self.seek(to: resumeTime)
+                                }
+                                if !wasPlaying {
+                                    self.pause()
+                                }
+                            } else if let videoOnly = stream.videoOnlyURL {
+                                self.startSeparateVideoPlayer(
+                                    url: videoOnly,
+                                    userAgent: stream.muxedVideoUserAgent ?? stream.userAgent
+                                )
+                            }
+                        } catch {
+                            self.lastVideoDiagnosticNote = "QualitySwitch error: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     var isPlayingVideoTrack: Bool {
         currentTrack?.isMusicVideo == true
+    }
+
+    var isNextTrackVideo: Bool {
+        guard let nextIdx = nextAutoIndex(),
+              queue.indices.contains(nextIdx) else { return false }
+        return queue[nextIdx].isMusicVideo
+    }
+
+    var isCrossfadeUnavailableForVideo: Bool {
+        isPlayingVideoTrack || isNextTrackVideo
     }
     @Published private(set) var isBuffering = false
     @Published private(set) var playbackError: String?
@@ -1411,7 +1474,12 @@ final class AudioPlayerManager: ObservableObject {
                 asset = AVURLAsset(url: url, options: options)
             }
             item = AVPlayerItem(asset: asset)
-            item.preferredPeakBitRate = 0 // máxima calidad original
+            if isMuxedVideo {
+                item.preferredMaximumResolution = videoQuality.preferredMaximumResolution
+                item.preferredPeakBitRate = videoQuality.preferredPeakBitRate
+            } else {
+                item.preferredPeakBitRate = 0 // máxima calidad original
+            }
             item.preferredForwardBufferDuration = cached != nil ? 0 : 18.0
             if !isMuxedVideo {
                 EqualizerManager.shared.attachTap(to: item)
@@ -1461,7 +1529,8 @@ final class AudioPlayerManager: ObservableObject {
         ]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
-        item.preferredPeakBitRate = 0
+        item.preferredMaximumResolution = videoQuality.preferredMaximumResolution
+        item.preferredPeakBitRate = videoQuality.preferredPeakBitRate
         item.preferredForwardBufferDuration = 12.0
         let vp = AVPlayer(playerItem: item)
         vp.isMuted = true
