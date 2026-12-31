@@ -557,12 +557,56 @@ private struct NowPlayingMoreMenu: View, Equatable {
                                 systemImage: "film.stack"
                             )
                         }
-                    } else if !isVideoTrack, let onChangeLyricsProvider {
-                        Divider()
-                        Button {
-                            onChangeLyricsProvider()
-                        } label: {
-                            Label(lyricsProviderTitle ?? "Proveedor de letras", systemImage: "quote.bubble")
+                    } else if !isVideoTrack {
+                        if let onChangeLyricsProvider {
+                            Divider()
+                            Button {
+                                onChangeLyricsProvider()
+                            } label: {
+                                Label(lyricsProviderTitle ?? "Proveedor de letras", systemImage: "quote.bubble")
+                            }
+                        }
+                        if track.code == "yt" {
+                            let curOffset = LyricsService.shared.syncOffset(for: track.id)
+                            let isOffsetActive = abs(curOffset) >= 0.05
+                            Menu {
+                                Text(String(format: "Sincronización: %+.1f s", curOffset))
+                                Divider()
+                                Button {
+                                    LyricsService.shared.adjustSyncOffset(by: 0.5, for: track.id)
+                                } label: {
+                                    Label("Adelantar letra (+0.5 s)", systemImage: "forward.frame")
+                                }
+                                Button {
+                                    LyricsService.shared.adjustSyncOffset(by: -0.5, for: track.id)
+                                } label: {
+                                    Label("Atrasar letra (-0.5 s)", systemImage: "backward.frame")
+                                }
+                                Button {
+                                    LyricsService.shared.adjustSyncOffset(by: 1.5, for: track.id)
+                                } label: {
+                                    Label("Adelantar (+1.5 s)", systemImage: "goforward")
+                                }
+                                Button {
+                                    LyricsService.shared.adjustSyncOffset(by: -1.5, for: track.id)
+                                } label: {
+                                    Label("Atrasar (-1.5 s)", systemImage: "gobackward")
+                                }
+                                if isOffsetActive {
+                                    Button(role: .destructive) {
+                                        LyricsService.shared.resetSyncOffset(for: track.id)
+                                    } label: {
+                                        Label("Restablecer (0.0 s)", systemImage: "arrow.counterclockwise")
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    isOffsetActive
+                                        ? String(format: "Sincronización (%+.1f s)", curOffset)
+                                        : "Sincronización de letra",
+                                    systemImage: "timer"
+                                )
+                            }
                         }
                     }
 
@@ -1450,34 +1494,62 @@ struct NowPlayingView: View {
                             } label: {
                                 Group {
                                     if lyricsShowTranslation && !lyricsIsTranslating {
-                                        ZStack {
-                                            Circle()
-                                                .fill(Color.white.opacity(0.88))
+                                        if #available(iOS 26.0, *) {
                                             Image(systemName: "translate")
-                                                .font(.system(size: 16, weight: .semibold))
-                                                .blendMode(.destinationOut)
-                                        }
-                                        .compositingGroup()
-                                    } else {
-                                        ZStack {
-                                            Circle()
-                                                .fill(Color.white.opacity(0.22))
-                                            if lyricsIsTranslating {
-                                                ProgressView()
-                                                    .progressViewStyle(.circular)
-                                                    .tint(Color.white.opacity(0.92))
-                                                    .scaleEffect(0.75)
-                                            } else {
+                                                .font(.system(size: 17, weight: .semibold))
+                                                .foregroundStyle(Color.black.opacity(0.85))
+                                                .frame(width: 42, height: 42)
+                                                .background(Circle().fill(Color.white.opacity(0.90)))
+                                                .glassEffect(.clear.interactive(), in: Circle())
+                                        } else {
+                                            ZStack {
+                                                Circle()
+                                                    .fill(Color.white.opacity(0.88))
                                                 Image(systemName: "translate")
                                                     .font(.system(size: 16, weight: .semibold))
-                                                    .foregroundStyle(Color.white.opacity(0.92))
+                                                    .blendMode(.destinationOut)
                                             }
+                                            .compositingGroup()
+                                            .frame(width: 38, height: 38)
+                                            .blendMode(cal.iconsBlend.blendMode)
+                                        }
+                                    } else {
+                                        if #available(iOS 26.0, *) {
+                                            Group {
+                                                if lyricsIsTranslating {
+                                                    ProgressView()
+                                                        .progressViewStyle(.circular)
+                                                        .tint(.white)
+                                                        .scaleEffect(0.78)
+                                                } else {
+                                                    Image(systemName: "translate")
+                                                        .font(.system(size: 17, weight: .semibold))
+                                                        .foregroundStyle(.white.opacity(0.96))
+                                                }
+                                            }
+                                            .frame(width: 42, height: 42)
+                                            .glassEffect(.clear.interactive(), in: Circle())
+                                        } else {
+                                            ZStack {
+                                                Circle()
+                                                    .fill(Color.white.opacity(0.22))
+                                                if lyricsIsTranslating {
+                                                    ProgressView()
+                                                        .progressViewStyle(.circular)
+                                                        .tint(Color.white.opacity(0.92))
+                                                        .scaleEffect(0.75)
+                                                } else {
+                                                    Image(systemName: "translate")
+                                                        .font(.system(size: 16, weight: .semibold))
+                                                        .foregroundStyle(Color.white.opacity(0.92))
+                                                }
+                                            }
+                                            .frame(width: 38, height: 38)
+                                            .blendMode(cal.iconsBlend.blendMode)
                                         }
                                     }
                                 }
-                                .frame(width: 38, height: 38)
                                 .contentShape(Circle())
-                                .blendMode(cal.iconsBlend.blendMode)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.88))
                             .disabled(lyricsIsTranslating)
@@ -1499,11 +1571,7 @@ struct NowPlayingView: View {
                                         .fixedSize()
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 7)
-                                        .background(
-                                            Capsule()
-                                                .fill(Color.white.opacity(0.22))
-                                        )
-                                        .blendMode(cal.iconsBlend.blendMode)
+                                        .modifier(LyricsLiquidGlassCapsuleModifier(fallbackBlend: cal.iconsBlend.blendMode))
                                         .modifier(GlobalFrameReader { frame in
                                             if !hideBtn {
                                                 translationToastFrame = frame
@@ -1528,85 +1596,7 @@ struct NowPlayingView: View {
                             .animation(.easeOut(duration: 0.20), value: lyricsTranslationMessage)
                         }
                     }
-                    .overlay(alignment: .bottomTrailing) {
-                        if showLyrics && lyricsHasLoadedLines, let currentTrack = player.currentTrack, currentTrack.code == "yt" {
-                            let hideBtn = showLyrics && lyricsControlsHidden
-                            let btnBottomPad = progressBarTop > 0
-                                ? max(0, outerGeo.frame(in: .global).maxY - progressBarTop) + 22
-                                : (bottomControlsHeight + 22)
-                            let curOffset = lyricsService.syncOffset(for: currentTrack.id)
-                            let isOffsetActive = abs(curOffset) >= 0.05
-                            Menu {
-                                Text(String(format: "Sincronización: %+.1f s", curOffset))
-                                Divider()
-                                Button {
-                                    lyricsService.adjustSyncOffset(by: 0.5, for: currentTrack.id)
-                                } label: {
-                                    Label("Adelantar letra (+0.5 s)", systemImage: "forward.frame")
-                                }
-                                Button {
-                                    lyricsService.adjustSyncOffset(by: -0.5, for: currentTrack.id)
-                                } label: {
-                                    Label("Atrasar letra (-0.5 s)", systemImage: "backward.frame")
-                                }
-                                Button {
-                                    lyricsService.adjustSyncOffset(by: 1.5, for: currentTrack.id)
-                                } label: {
-                                    Label("Adelantar (+1.5 s)", systemImage: "goforward")
-                                }
-                                Button {
-                                    lyricsService.adjustSyncOffset(by: -1.5, for: currentTrack.id)
-                                } label: {
-                                    Label("Atrasar (-1.5 s)", systemImage: "gobackward")
-                                }
-                                if isOffsetActive {
-                                    Button(role: .destructive) {
-                                        lyricsService.resetSyncOffset(for: currentTrack.id)
-                                    } label: {
-                                        Label("Restablecer (0.0 s)", systemImage: "arrow.counterclockwise")
-                                    }
-                                }
-                            } label: {
-                                Group {
-                                    if isOffsetActive {
-                                        ZStack {
-                                            Circle()
-                                                .fill(Color.white.opacity(0.88))
-                                            Image(systemName: "timer")
-                                                .font(.system(size: 16, weight: .semibold))
-                                                .blendMode(.destinationOut)
-                                        }
-                                        .compositingGroup()
-                                    } else {
-                                        ZStack {
-                                            Circle()
-                                                .fill(Color.white.opacity(0.22))
-                                            Image(systemName: "timer")
-                                                .font(.system(size: 16, weight: .semibold))
-                                                .foregroundStyle(Color.white.opacity(0.92))
-                                        }
-                                    }
-                                }
-                                .frame(width: 38, height: 38)
-                                .contentShape(Circle())
-                                .blendMode(cal.iconsBlend.blendMode)
-                                .modifier(GlobalFrameReader { frame in
-                                    if !hideBtn {
-                                        syncButtonFrame = frame
-                                    }
-                                })
-                            }
-                            .tint(.white)
-                            .accessibilityLabel("Ajustar sincronización de letra")
-                            .padding(.trailing, 26)
-                            .padding(.bottom, btnBottomPad)
-                            .opacity(hideBtn ? 0 : 1)
-                            .offset(y: hideBtn ? 180 : 0)
-                            .allowsHitTesting(!hideBtn)
-                            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34), value: hideBtn)
-                            .animation(.easeOut(duration: 0.22), value: isOffsetActive)
-                        }
-                    }
+
                     .background(
                         PopupInteractionGestureBridge(
                             isPresented: isPresented,
@@ -1889,8 +1879,9 @@ struct NowPlayingView: View {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
                 guard !isDragging, !isDraggingVol else { return }
-                // En cola o letras solo desde arriba, para no cerrar al deslizar la lista
-                guard (!showQueue && !showLyrics) || value.startLocation.y < 200 else { return }
+                // En cola solo desde la barra superior (grabber/mini cabecera) para permitir deslizar y revelar el Historial
+                let topLimit: CGFloat = showQueue ? 95 : 200
+                guard (!showQueue && !showLyrics) || value.startLocation.y < topLimit else { return }
                 if !isDismissDragging {
                     guard value.translation.height > 8,
                           value.translation.height > abs(value.translation.width) * 1.25 else { return }
@@ -2202,19 +2193,22 @@ struct NowPlayingView: View {
                 queueHeaderCollapsed = true
                 showQueueHistory = false
             }
-        } else if offset > -4 && queueHeaderCollapsed {
+        }
+        if offset > -4 && queueHeaderCollapsed {
             UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.65)
             withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
                 queueHeaderCollapsed = false
             }
-        } else if offset > 68 && !showQueueHistory && !queueHeaderCollapsed {
-            // Pull down at top of queue (rubber-band ~68pt): reveal History with soft haptic
+        }
+        if offset > 42 && !showQueueHistory {
+            // Pull down at top of queue (rubber-band ~42pt): reveal History with soft haptic
             UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.72)
             withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                queueHeaderCollapsed = false
                 showQueueHistory = true
             }
-        } else if offset < -12 && showQueueHistory {
-            // Scroll down slightly to close History and return to anchored mini header
+        } else if offset < -14 && showQueueHistory {
+            // Scroll up slightly to close History and return to anchored mini header
             UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                 showQueueHistory = false
@@ -2246,9 +2240,8 @@ struct NowPlayingView: View {
                     VStack(spacing: 8) {
                         HStack {
                             Text(userStore.t("Historial", "History", "Histórico"))
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .blendMode(cal.textBlend.blendMode)
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(.white)
                             Spacer()
                             if !historyItems.isEmpty {
                                 Button {
@@ -2261,20 +2254,14 @@ struct NowPlayingView: View {
                                     }
                                 } label: {
                                     Text(userStore.t("Borrar", "Clear", "Limpar"))
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.68))
+                                        .font(.system(size: 15.5, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.72))
                                         .blendMode(cal.textBlend.blendMode)
                                 }
                                 .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
                             }
                         }
                         .padding(.horizontal, 26)
-
-                        Rectangle()
-                            .fill(Color.white.opacity(0.14))
-                            .frame(height: 0.6)
-                            .blendMode(cal.iconsBlend.blendMode)
-                            .padding(.horizontal, 26)
                     }
 
                     if historyItems.isEmpty {
@@ -2289,8 +2276,8 @@ struct NowPlayingView: View {
                             LazyVStack(spacing: 4) {
                                 ForEach(historyItems) { hTrack in
                                     HStack(spacing: 12) {
-                                        CachedCoverImage(url: hTrack.thumbURL ?? hTrack.coverURL, cornerRadius: 6)
-                                            .frame(width: 44, height: 44)
+                                        CachedCoverImage(url: hTrack.thumbURL ?? hTrack.coverURL, cornerRadius: 7)
+                                            .frame(width: 46, height: 46)
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 4) {
                                                 Text(hTrack.title)
@@ -2641,8 +2628,11 @@ struct NowPlayingView: View {
                                         }
                                         .onDrag {
                                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            player.isReorderingQueue = true
                                             draggingEntryID = entry.id
                                             return NSItemProvider(object: entry.id as NSString)
+                                        } preview: {
+                                            Color.clear.frame(width: 1, height: 1)
                                         }
                                 }
                             }
@@ -2651,26 +2641,20 @@ struct NowPlayingView: View {
                             .background {
                                 let isDragging = draggingEntryID == entry.id
                                 if isDragging {
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(.ultraThinMaterial)
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Color.white.opacity(0.15))
+                                        .blendMode(.plusLighter)
                                         .overlay(
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .fill(Color.white.opacity(0.10))
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                                         )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
-                                        )
-                                        .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 6)
                                 } else if isCurrent {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(Color.white.opacity(cal.queueRowActiveBg))
                                         .blendMode(cal.iconsBlend.blendMode)
                                 }
                             }
-                            .scaleEffect(draggingEntryID == entry.id ? 1.02 : 1.0)
                             .zIndex(draggingEntryID == entry.id ? 10 : 0)
-                            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: draggingEntryID == entry.id)
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2773,7 +2757,11 @@ struct NowPlayingView: View {
                                 delegate: QueueDropDelegate(
                                     isActive: { draggingEntryID != nil },
                                     onEnter: { moveDraggedEntry(over: entry.id) },
-                                    onDrop: { draggingEntryID = nil }
+                                    onDrop: {
+                                        draggingEntryID = nil
+                                        player.isReorderingQueue = false
+                                        player.publishWidgetNow()
+                                    }
                                 )
                             )
                             .scrollTransition(.interactive, axis: .vertical) { content, phase in
@@ -2842,6 +2830,7 @@ struct NowPlayingView: View {
                 }
                 .onChange(of: player.currentTrack?.id) { _, _ in
                     draggingEntryID = nil
+                    player.isReorderingQueue = false
                     if showQueue, let targetID = queueEntries.first(where: { $0.index == player.currentIndex })?.id {
                         withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                             proxy.scrollTo(targetID, anchor: .center)
@@ -2866,7 +2855,7 @@ struct NowPlayingView: View {
               let to = entries.first(where: { $0.id == targetID }),
               from.track.id != to.track.id else { return }
         UISelectionFeedbackGenerator().selectionChanged()
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
             player.moveQueueItem(from: from.index, to: to.index)
         }
     }
@@ -4615,6 +4604,21 @@ private struct LyricsWordFlowLayout: Layout {
 /// the bottom player chrome (matching Apple Podcasts transcript behavior).
 /// Reliable iOS 18+ scroll-offset observer for the Queue ScrollView so collapsing
 /// the mini header / artwork and pulling down to reveal History fire on every frame.
+private struct LyricsLiquidGlassCapsuleModifier: ViewModifier {
+    let fallbackBlend: BlendMode
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.clear, in: Capsule())
+        } else {
+            content
+                .background(Capsule().fill(Color.white.opacity(0.22)))
+                .blendMode(fallbackBlend)
+        }
+    }
+}
+
 private struct QueueScrollObserverModifier: ViewModifier {
     let onOffsetChange: (CGFloat) -> Void
 

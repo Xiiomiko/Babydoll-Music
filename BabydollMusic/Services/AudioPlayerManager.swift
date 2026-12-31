@@ -18,6 +18,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var queue: [PlayableTrack] = [] {
         didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
     }
+    var isReorderingQueue: Bool = false
     @Published private(set) var currentIndex: Int = 0 {
         didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
     }
@@ -2013,8 +2014,12 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    func publishWidgetNow() {
+        publishWidget()
+    }
+
     private func publishWidget() {
-        guard let track = currentTrack else { return }
+        guard !isReorderingQueue, let track = currentTrack else { return }
         WidgetPublisher.publish(track: track, playing: isPlaying, art: artworkImage,
                                 queue: queue, index: currentIndex)
     }
