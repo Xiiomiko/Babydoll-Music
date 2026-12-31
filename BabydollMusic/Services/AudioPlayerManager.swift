@@ -30,6 +30,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published var isVideoModeActive: Bool = true
     @Published private(set) var activeVideoPlayer: AVPlayer? = nil
+    private var separateVideoPlayer: AVPlayer? = nil
 
     var isPlayingVideoTrack: Bool {
         currentTrack?.isMusicVideo == true
@@ -270,6 +271,9 @@ final class AudioPlayerManager: ObservableObject {
                 }
                 if secs.isFinite && secs >= 0 {
                     self.updatePlayStats(currentSeconds: secs, nowUptime: ProcessInfo.processInfo.systemUptime)
+                }
+                if secs.isFinite && secs >= 0 {
+                    self.syncSeparateVideoPlayer(audioSeconds: secs)
                 }
                 self.preloadWhenCurrentIsReady()
                 self.checkAutoCrossfade()
@@ -1006,6 +1010,7 @@ final class AudioPlayerManager: ObservableObject {
         guard currentTrack != nil else { return }
         if isPlaying {
             player.pause()
+            separateVideoPlayer?.pause()
             if isCrossfading { standbyPlayer.pause() }
             isPlaying = false
             updateNowPlayingInfo()
@@ -1025,6 +1030,7 @@ final class AudioPlayerManager: ObservableObject {
                 seek(to: 0)
             }
             player.play()
+            if isVideoModeActive { separateVideoPlayer?.play() }
             if isCrossfading { standbyPlayer.play() }
             isPlaying = true
             updateNowPlayingInfo()
@@ -1056,6 +1062,7 @@ final class AudioPlayerManager: ObservableObject {
             loadAndPlayCurrent()
         } else {
             player.pause()
+            separateVideoPlayer?.pause()
             isPlaying = false
             seek(to: 0)
             updateNowPlayingInfo()
@@ -1102,6 +1109,9 @@ final class AudioPlayerManager: ObservableObject {
         updateNowPlayingInfo()
         let isReady = player.currentItem?.status == .readyToPlay
         let tol: CMTime = isReady ? .zero : CMTime(seconds: 0.25, preferredTimescale: 600)
+        if let vp = separateVideoPlayer {
+            vp.seek(to: target, toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
+        }
         player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self, self.seekGeneration == gen else { return }
@@ -1232,16 +1242,33 @@ final class AudioPlayerManager: ObservableObject {
                         self.duration = resolvedDur
                     }
                     if track.isMusicVideo, let videoURL = stream.muxedVideoURL {
+                        self.teardownSeparateVideoPlayer()
                         self.startItem(
                             url: videoURL,
                             mimeOverride: nil,
                             recordPlay: recordPlay,
                             track: track,
-                            httpHeaders: ["User-Agent": stream.userAgent],
+                            httpHeaders: ["User-Agent": stream.muxedVideoUserAgent ?? stream.userAgent],
                             mimeHint: "video/mp4",
                             isMuxedVideo: true
                         )
+                    } else if track.isMusicVideo, let videoOnlyURL = stream.videoOnlyURL {
+                        self.startItem(
+                            url: stream.url,
+                            mimeOverride: nil,
+                            recordPlay: recordPlay,
+                            track: track,
+                            httpHeaders: ["User-Agent": stream.userAgent],
+                            mimeHint: stream.mimeType,
+                            isMuxedVideo: false,
+                            keepSeparateVideo: true
+                        )
+                        self.startSeparateVideoPlayer(
+                            url: videoOnlyURL,
+                            userAgent: stream.muxedVideoUserAgent ?? stream.userAgent
+                        )
                     } else {
+                        self.teardownSeparateVideoPlayer()
                         self.startItem(
                             url: stream.url,
                             mimeOverride: nil,
@@ -1280,7 +1307,8 @@ final class AudioPlayerManager: ObservableObject {
         track: PlayableTrack,
         httpHeaders: [String: String] = [:],
         mimeHint: String? = nil,
-        isMuxedVideo: Bool = false
+        isMuxedVideo: Bool = false,
+        keepSeparateVideo: Bool = false
     ) {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -1311,7 +1339,10 @@ final class AudioPlayerManager: ObservableObject {
             old.pause()
             old.replaceCurrentItem(with: nil)
             old.volume = 0
-            activeVideoPlayer = nil
+            if !keepSeparateVideo {
+                teardownSeparateVideoPlayer()
+            }
+            activeVideoPlayer = keepSeparateVideo ? separateVideoPlayer : nil
             item = readyItem
         } else {
             discardPreload()
@@ -1341,9 +1372,11 @@ final class AudioPlayerManager: ObservableObject {
             }
             player.replaceCurrentItem(with: item)
             if isMuxedVideo {
+                teardownSeparateVideoPlayer()
                 activeVideoPlayer = player
                 isVideoModeActive = true
-            } else {
+            } else if !keepSeparateVideo {
+                teardownSeparateVideoPlayer()
                 activeVideoPlayer = nil
             }
         }
@@ -1360,6 +1393,66 @@ final class AudioPlayerManager: ObservableObject {
         }
         updateNowPlayingInfo()
         loadArtwork(for: track)
+    }
+
+
+    private func teardownSeparateVideoPlayer() {
+        if let vp = separateVideoPlayer {
+            vp.pause()
+            vp.replaceCurrentItem(with: nil)
+            if activeVideoPlayer === vp {
+                activeVideoPlayer = nil
+            }
+            separateVideoPlayer = nil
+        }
+    }
+
+    private func startSeparateVideoPlayer(url: URL, userAgent: String) {
+        teardownSeparateVideoPlayer()
+        let options: [String: Any] = [
+            AVURLAssetPreferPreciseDurationAndTimingKey: false,
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": userAgent]
+        ]
+        let asset = AVURLAsset(url: url, options: options)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredPeakBitRate = 0
+        item.preferredForwardBufferDuration = 12.0
+        let vp = AVPlayer(playerItem: item)
+        vp.isMuted = true
+        vp.allowsExternalPlayback = false
+        vp.automaticallyWaitsToMinimizeStalling = true
+        separateVideoPlayer = vp
+        activeVideoPlayer = vp
+        isVideoModeActive = true
+        let audioSecs = exactPlaybackTime()
+        if audioSecs > 0.2 {
+            let t = CMTime(seconds: audioSecs, preferredTimescale: 600)
+            vp.seek(to: t, toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
+        }
+        if isPlaying {
+            vp.play()
+        }
+    }
+
+    private func syncSeparateVideoPlayer(audioSeconds: Double) {
+        guard let vp = separateVideoPlayer,
+              let item = vp.currentItem,
+              item.status == .readyToPlay else { return }
+        let shouldPlay = isPlaying && isVideoModeActive && player.timeControlStatus == .playing
+        if shouldPlay {
+            if vp.timeControlStatus == .paused {
+                vp.play()
+            }
+        } else if vp.timeControlStatus != .paused {
+            vp.pause()
+        }
+        if shouldPlay {
+            let videoSecs = CMTimeGetSeconds(vp.currentTime())
+            if videoSecs.isFinite && abs(videoSecs - audioSeconds) > 0.4 {
+                let target = CMTime(seconds: audioSeconds, preferredTimescale: 600)
+                vp.seek(to: target, toleranceBefore: CMTime(seconds: 0.2, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 600))
+            }
+        }
     }
 
     private func attachItemObservers(for item: AVPlayerItem) {

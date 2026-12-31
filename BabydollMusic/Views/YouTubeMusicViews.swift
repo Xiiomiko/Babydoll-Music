@@ -1123,7 +1123,7 @@ struct YouTubeArtistView: View {
                         }
                     }
 
-                    let artistVideosList = page.videos.isEmpty ? fallbackArtistVideos : page.videos
+                    let artistVideosList = fallbackArtistVideos.count > page.videos.count ? fallbackArtistVideos : page.videos
                     if !artistVideosList.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             NavigationLink {
@@ -1133,7 +1133,17 @@ struct YouTubeArtistView: View {
                                     videos: artistVideosList
                                 )
                             } label: {
-                                artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"))
+                                HStack(spacing: 0) {
+                                    artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"), showChevron: false)
+                                    HStack(spacing: 3) {
+                                        Text(userStore.t("Ver todo", "See All", "Ver tudo"))
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white.opacity(0.65))
+                                    .padding(.trailing, 18)
+                                }
                             }
                             .buttonStyle(.plain)
 
@@ -1635,10 +1645,11 @@ struct YouTubeArtistView: View {
         do {
             let loaded = try await yt.fetchArtist(name: artistName, browseId: browseId)
             page = loaded
-            if loaded.videos.isEmpty && !loaded.name.isEmpty {
+            if loaded.videos.count < 12 && !loaded.name.isEmpty {
                 let targetName = loaded.name
+                let seed = loaded.videos
                 Task {
-                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: [], limit: 20)
+                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
                     if !fetched.isEmpty {
                         fallbackArtistVideos = fetched
                     }
@@ -2540,7 +2551,7 @@ struct YouTubeArtistVideosGridView: View {
             guard !artistName.isEmpty, !isLoadingMore else { return }
             isLoadingMore = true
             defer { isLoadingMore = false }
-            let fetched = await yt.fetchArtistAllVideos(artistName: artistName, seedVideos: videos, limit: 40)
+            let fetched = await yt.fetchArtistAllVideos(artistName: artistName, seedVideos: videos, limit: 60)
             if !fetched.isEmpty {
                 allVideos = fetched
             }

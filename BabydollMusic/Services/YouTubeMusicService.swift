@@ -67,6 +67,8 @@ struct ResolvedYouTubeStream: Sendable {
     let duration: Double?
     let expiresAt: Date
     let muxedVideoURL: URL?
+    let muxedVideoUserAgent: String?
+    let videoOnlyURL: URL?
 
     var isValid: Bool {
         Date().addingTimeInterval(300) < expiresAt
@@ -833,7 +835,7 @@ final class YouTubeMusicService: ObservableObject {
         "música", "musica", "music", "desconocido", "unknown"
     ]
 
-    private static func normalizeArtistKey(_ raw: String) -> String {
+    nonisolated private static func normalizeArtistKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "es"))
             .lowercased()
@@ -1408,6 +1410,46 @@ final class YouTubeMusicService: ObservableObject {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Strictly verifies that a video's artist/channel belongs to the official artist (blocking fan accounts, lyrics channels, etc.).
+    nonisolated static func isOfficialArtistMatch(videoArtist: String, targetArtist: String) -> Bool {
+        let aKey = normalizeArtistKey(targetArtist)
+        let rawLow = normalizeFilterText(videoArtist)
+        let vKey = normalizeArtistKey(videoArtist)
+        guard !aKey.isEmpty, !vKey.isEmpty else { return false }
+
+        let fanNoise: Set<String> = [
+            "fan", "fans", "fanpage", "updates", "update", "daily", "news",
+            "lyrics", "lyric", "edits", "edit", "archive", "charts", "chart",
+            "stan", "club", "brasil", "brazil", "mexico", "peru", "chile",
+            "spain", "espana", "arg", "argentina", "colombia", "latam", "world",
+            "clips", "moments", "karaoke", "cover", "covers", "tribute", "reaction",
+            "reactions", "hq", "hd", "tv", "radio", "podcast", "network"
+        ]
+
+        let aCompact = aKey.replacingOccurrences(of: " ", with: "")
+        let vCompact = vKey.replacingOccurrences(of: " ", with: "")
+
+        // Exact match or official VEVO/Official/Music suffix (handles both "ArianaGrandeVEVO" and "Ariana Grande VEVO")
+        if vCompact == aCompact || vCompact == "\(aCompact)vevo" || vCompact == "\(aCompact)official" || vCompact == "\(aCompact)music" {
+            return true
+        }
+
+        // Check multi-artist credits (e.g. "Ariana Grande, The Weeknd" or "Lady Gaga & Ariana Grande")
+        let sepPattern = #"(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\band\b|\by\b)"#
+        let parts = rawLow
+            .replacingOccurrences(of: sepPattern, with: "|", options: .regularExpression)
+            .components(separatedBy: "|")
+            .map { normalizeArtistKey($0).replacingOccurrences(of: " ", with: "") }
+            .filter { !$0.isEmpty }
+        if parts.contains(where: { $0 == aCompact || $0 == "\(aCompact)vevo" || $0 == "\(aCompact)official" }) {
+            let tokens = Set(rawLow.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+            if tokens.isDisjoint(with: fanNoise) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Fetches official music videos strictly belonging to a specific album.
     /// Separates LIVE/TOUR albums from STUDIO albums and filters out unrelated TV appearances (e.g. SNL).
     func fetchAlbumVideos(artist: String, albumTitle: String, trackTitles: [String] = [], albumYear: String? = nil, limit: Int = 8) async -> [PlayableTrack] {
@@ -1479,15 +1521,12 @@ final class YouTubeMusicService: ObservableObject {
 
         var seen = Set<String>()
         let unique = gathered.filter { seen.insert($0.id).inserted }
-        let matched = unique.filter { v in
-            let vKey = Self.normalizeArtistKey(v.artist)
-            let artistOK = vKey == aKey || vKey.contains(aKey) || aKey.contains(vKey)
-            guard artistOK else { return false }
+        let coreAlbumTokens = albumNorm
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 4 && !["the", "live", "album", "tour", "deluxe", "edition", "expanded", "with", "from"].contains($0) }
 
-            // Era / release-year guard when both album and video years are known
-            if let ay = targetYearInt, let vy = Int(v.year ?? ""), abs(vy - ay) > 1 {
-                return false
-            }
+        let matched = unique.filter { v in
+            guard Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: a) else { return false }
 
             let vLow = Self.normalizeFilterText(v.title)
             let videoIsLive = vLow.range(of: #"\b(live|en vivo|tour|concert|unplugged)\b"#, options: .regularExpression) != nil
@@ -1516,21 +1555,35 @@ final class YouTubeMusicService: ObservableObject {
             let vBase = Self.normalizeVideoBaseTitle(v.title)
             guard !vBase.isEmpty else { return false }
 
-            if !trackNorms.isEmpty {
-                let matchesTrack = trackNorms.contains { tn in
-                    vBase == tn || (tn.count >= 4 && vBase.contains(tn))
+            let matchesTrack = !trackNorms.isEmpty && trackNorms.contains { tn in
+                vBase == tn || (tn.count >= 4 && vBase.contains(tn))
+            }
+            let matchesSubtitle = !subtitleParts.isEmpty && subtitleParts.contains(where: { vBase == $0 || vBase.contains($0) })
+            let matchesAlbumTitle = albumNorm.count >= 3 && (vBase == albumNorm || vLow.contains(albumNorm))
+            let matchesCoreTokens = coreAlbumTokens.count >= 1 && coreAlbumTokens.allSatisfy { vLow.contains($0) }
+
+            // Date / Era guard: videos must start from the album's release year onward,
+            // allowing up to 1 year prior ONLY for matching album tracks / lead singles.
+            if let ay = targetYearInt {
+                if let vy = Int(v.year ?? "") {
+                    if vy < ay - 1 {
+                        return false
+                    }
+                    if vy == ay - 1 && !(matchesTrack || matchesSubtitle || matchesCoreTokens) {
+                        return false
+                    }
+                } else if isLiveAlbum {
+                    // For live/tour albums, reject undated videos unless they explicitly reference this tour/album.
+                    if !(matchesAlbumTitle || matchesSubtitle || matchesCoreTokens) {
+                        return false
+                    }
                 }
-                if matchesTrack { return true }
             }
-            // Allow edition subtitle / short film match (e.g. deluxe companion films for any artist)
-            if !subtitleParts.isEmpty && subtitleParts.contains(where: { vBase == $0 || vBase.contains($0) }) {
-                return true
+
+            if isLiveAlbum {
+                return matchesAlbumTitle || matchesSubtitle || matchesCoreTokens || matchesTrack
             }
-            // For non-live albums, allow exact album title match
-            if !isLiveAlbum && albumNorm.count >= 3 && vBase == albumNorm {
-                return true
-            }
-            return false
+            return matchesTrack || matchesSubtitle || matchesAlbumTitle
         }
 
         let sorted = matched.sorted { lhs, rhs in
@@ -1545,20 +1598,20 @@ final class YouTubeMusicService: ObservableObject {
     }
 
     /// Fetches all available official music videos for an artist, merged with their page carousel and sorted newest-first by release year.
-    func fetchArtistAllVideos(artistName: String, seedVideos: [PlayableTrack], limit: Int = 40) async -> [PlayableTrack] {
+    func fetchArtistAllVideos(artistName: String, seedVideos: [PlayableTrack], limit: Int = 60) async -> [PlayableTrack] {
         let a = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !a.isEmpty else { return seedVideos }
 
-        let aKey = Self.normalizeArtistKey(a)
-        let searched = await searchVideos(query: a, limit: limit)
-        let officialOnly = searched.filter { v in
-            let vKey = Self.normalizeArtistKey(v.artist)
-            return vKey == aKey || vKey.contains(aKey) || aKey.contains(vKey)
-        }
+        async let q1 = searchVideos(query: a, limit: limit)
+        async let q2 = searchVideos(query: "\(a) official video", limit: limit)
+        let (r1, r2) = await (q1, q2)
+
+        let strictSeeds = seedVideos.filter { Self.isOfficialArtistMatch(videoArtist: $0.artist, targetArtist: a) }
+        let officialOnly = (r1 + r2).filter { Self.isOfficialArtistMatch(videoArtist: $0.artist, targetArtist: a) }
 
         var seen = Set<String>()
         var combined: [PlayableTrack] = []
-        for v in seedVideos + officialOnly {
+        for v in strictSeeds + officialOnly {
             if seen.insert(v.id).inserted {
                 combined.append(v)
             }
@@ -2578,27 +2631,58 @@ final class YouTubeMusicService: ObservableObject {
             .flatMap { ($0["url"] as? String).flatMap(URL.init(string:)) }
     }
 
-    /// Fallback player request using the iOS client to obtain an HLS or muxed MP4 video stream when VISIONOS omits video formats.
-    private func fetchIOSVideoStreamURL(videoId: String, apiKey: String, visitorData: String?) async -> URL? {
+    private static func pickVideoOnlyURL(from streamingData: [String: Any]) -> URL? {
+        let adaptive = (streamingData["adaptiveFormats"] as? [[String: Any]]) ?? []
+        let mp4Video = adaptive.filter { fmt in
+            guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
+                  let raw = fmt["url"] as? String, !raw.isEmpty else { return false }
+            return mime.hasPrefix("video/mp4") && mime.contains("avc1")
+        }
+        let rank: [Int: Int] = [
+            136: 0, // 720p H.264 (great balance of quality & fast start)
+            298: 1, // 720p60 H.264
+            137: 2, // 1080p H.264
+            299: 3, // 1080p60 H.264
+            135: 4, // 480p H.264
+            134: 5  // 360p H.264
+        ]
+        return mp4Video
+            .sorted { a, b in
+                let ia = (a["itag"] as? Int) ?? 0
+                let ib = (b["itag"] as? Int) ?? 0
+                let ra = rank[ia] ?? 99
+                let rb = rank[ib] ?? 99
+                if ra != rb { return ra < rb }
+                return ((a["bitrate"] as? Int) ?? 0) > ((b["bitrate"] as? Int) ?? 0)
+            }
+            .first
+            .flatMap { ($0["url"] as? String).flatMap(URL.init(string:)) }
+    }
+
+    /// Fallback player request using the iOS client to obtain an HLS, muxed MP4, or adaptive H.264 video stream when VISIONOS omits video formats.
+    private func fetchIOSVideoStreamURL(videoId: String, apiKey: String, visitorData: String?) async -> (url: URL, userAgent: String, isMuxed: Bool)? {
         guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
             return nil
         }
+        let iosVersion = "20.10.3"
+        let iosUA = "com.google.ios.youtube/\(iosVersion) (iPhone17,2; U; CPU iOS 18_3_2 like Mac OS X;)"
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)", forHTTPHeaderField: "User-Agent")
+        req.setValue(iosUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
         req.setValue("5", forHTTPHeaderField: "X-YouTube-Client-Name")
-        req.setValue("19.29.1", forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue(iosVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
         if let visitorData, !visitorData.isEmpty {
             req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
         var client: [String: Any] = [
             "clientName": "IOS",
-            "clientVersion": "19.29.1",
+            "clientVersion": iosVersion,
             "deviceMake": "Apple",
-            "deviceModel": "iPhone16,2",
+            "deviceModel": "iPhone17,2",
             "osName": "iPhone",
-            "osVersion": "17.5.1.21F90",
+            "osVersion": "18.3.2.22D82",
             "hl": "es",
             "gl": "US"
         ]
@@ -2612,15 +2696,25 @@ final class YouTubeMusicService: ObservableObject {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let sData = json["streamingData"] as? [String: Any] else {
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let playability = json["playabilityStatus"] as? [String: Any],
+           let status = playability["status"] as? String,
+           status != "OK" {
+            return nil
+        }
+        guard let sData = json["streamingData"] as? [String: Any] else {
             return nil
         }
         if let muxed = Self.pickMuxedVideoURL(from: sData) {
-            return muxed
+            return (muxed, iosUA, true)
         }
         if let hlsRaw = sData["hlsManifestUrl"] as? String, let hlsURL = URL(string: hlsRaw) {
-            return hlsURL
+            return (hlsURL, iosUA, true)
+        }
+        if let videoOnly = Self.pickVideoOnlyURL(from: sData) {
+            return (videoOnly, iosUA, false)
         }
         return nil
     }
@@ -2740,13 +2834,28 @@ final class YouTubeMusicService: ObservableObject {
 
         let expiresIn = Double((streamingData["expiresInSeconds"] as? String) ?? "") ?? 18000
         var muxedVideoURL: URL? = Self.pickMuxedVideoURL(from: streamingData)
+        var muxedVideoUserAgent: String? = muxedVideoURL != nil ? liveUA : nil
+        var videoOnlyURL: URL? = nil
         if muxedVideoURL == nil,
            let hlsRaw = streamingData["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hlsRaw) {
             muxedVideoURL = hlsURL
+            muxedVideoUserAgent = liveUA
         }
         if muxedVideoURL == nil {
-            muxedVideoURL = await fetchIOSVideoStreamURL(videoId: videoId, apiKey: liveKey, visitorData: visitorData)
+            videoOnlyURL = Self.pickVideoOnlyURL(from: streamingData)
+            if videoOnlyURL != nil {
+                muxedVideoUserAgent = liveUA
+            }
+        }
+        if muxedVideoURL == nil && videoOnlyURL == nil,
+           let iosStream = await fetchIOSVideoStreamURL(videoId: videoId, apiKey: liveKey, visitorData: visitorData) {
+            if iosStream.isMuxed {
+                muxedVideoURL = iosStream.url
+            } else {
+                videoOnlyURL = iosStream.url
+            }
+            muxedVideoUserAgent = iosStream.userAgent
         }
 
         return ResolvedYouTubeStream(
@@ -2758,7 +2867,9 @@ final class YouTubeMusicService: ObservableObject {
             contentLength: contentLength,
             duration: resolvedDuration,
             expiresAt: Date().addingTimeInterval(max(600, expiresIn)),
-            muxedVideoURL: muxedVideoURL
+            muxedVideoURL: muxedVideoURL,
+            muxedVideoUserAgent: muxedVideoUserAgent,
+            videoOnlyURL: videoOnlyURL
         )
     }
 
@@ -3102,7 +3213,7 @@ final class YouTubeMusicService: ObservableObject {
                     let title = (textFromRuns(basic?["title"]) ?? "").folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
                     let items = carousel["contents"] as? [Any] ?? []
 
-                    if title.contains("álbum") || title.contains("album") {
+                    if title.contains("album") {
                         if albumsMore == nil {
                             albumsMore = extractMoreBrowseEndpoint(from: basic)
                         }
@@ -3119,16 +3230,18 @@ final class YouTubeMusicService: ObservableObject {
                     } else if title.contains("video") {
                         for entry in items {
                             if let vid = parseTwoRowItem(entry, artistByTrack: &artistByTrack, artistByName: &artistByName), seenVideos.insert(vid.id).inserted {
+                                let resolvedArtist = (vid.artist == "YouTube Music" || vid.artist.isEmpty) ? name : vid.artist
+                                guard Self.isOfficialArtistMatch(videoArtist: resolvedArtist, targetArtist: name) else { continue }
                                 let tagged = PlayableTrack(
                                     id: vid.id, code: vid.code, rawPos: vid.rawPos, msgID: vid.msgID,
-                                    title: vid.title, artist: vid.artist, collectionTitle: "Video musical",
+                                    title: vid.title, artist: resolvedArtist, collectionTitle: "Video musical",
                                     year: vid.year, duration: vid.duration, coverURL: vid.coverURL,
                                     thumbURL: vid.thumbURL, isExplicit: vid.isExplicit
                                 )
                                 videos.append(tagged)
                             }
                         }
-                    } else if title.contains("también") || title.contains("similar") || title.contains("fan") {
+                    } else if title.contains("tambien") || title.contains("similar") || title.contains("fan") || title.contains("oyente") || title.contains("gusta") || title.contains("related") || title.contains("parecid") {
                         let selfKey = Self.normalizeArtistKey(name)
                         for entry in items {
                             if let a = parseArtistTwoRowItem(entry) {

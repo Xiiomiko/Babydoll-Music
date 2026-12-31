@@ -530,6 +530,40 @@ private struct NowPlayingMoreMenu: View, Equatable {
                             Label(lyricsProviderTitle ?? "Proveedor de letras", systemImage: "quote.bubble")
                         }
                     }
+
+                    if track.isMusicVideo {
+                        Divider()
+                        Button {
+                            let statusStr: String
+                            let errStr: String
+                            if let item = player.activeVideoPlayer?.currentItem {
+                                switch item.status {
+                                case .readyToPlay: statusStr = "readyToPlay"
+                                case .failed: statusStr = "failed"
+                                default: statusStr = "unknown"
+                                }
+                                errStr = item.error?.localizedDescription ?? "none"
+                            } else {
+                                statusStr = "noItem"
+                                errStr = "none"
+                            }
+                            let diag = """
+                            videoId: \(track.msgID)
+                            title: \(track.title)
+                            artist: \(track.artist)
+                            collectionTitle: \(track.collectionTitle)
+                            isMusicVideo: \(track.isMusicVideo)
+                            activeVideoPlayer: \(player.activeVideoPlayer != nil)
+                            isVideoModeActive: \(player.isVideoModeActive)
+                            itemStatus: \(statusStr)
+                            itemError: \(errStr)
+                            playbackError: \(player.playbackError ?? "none")
+                            """
+                            UIPasteboard.general.string = diag
+                        } label: {
+                            Label("Copiar diagnóstico de video", systemImage: "doc.on.clipboard")
+                        }
+                    }
                 } label: {
                     Color.clear
                         .frame(width: 34, height: 34)
