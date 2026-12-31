@@ -1422,6 +1422,8 @@ actor AnimatedArtworkService {
         let description: String?
         let genre: String?
         let releaseYear: String?
+        let artistName: String?
+        let isExplicit: Bool?
     }
 
     private struct CachedAlbumMetadata: Codable {
@@ -1429,7 +1431,7 @@ actor AnimatedArtworkService {
         let expiresAt: TimeInterval
     }
 
-    private static let albumMetaCacheKey = "bm_album_meta_cache_v1"
+    private static let albumMetaCacheKey = "bm_album_meta_cache_v3"
 
     /// Fetches real Apple Music album metadata (`primaryGenreName`, 4-digit `releaseYear`)
     /// and editorial description in the app's active language (`es`, `en`, or `pt`).
@@ -1520,7 +1522,11 @@ actor AnimatedArtworkService {
                 }
             }
 
-            let meta = AlbumEditorialMetadata(description: editorialText, genre: genre, releaseYear: releaseYear)
+            let rawMatchedArtist = (matched["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let artistNameCredit = (rawMatchedArtist?.isEmpty == false) ? rawMatchedArtist : nil
+            let explicitness = (matched["collectionExplicitness"] as? String)?.lowercased()
+            let isExplicit: Bool? = explicitness == "explicit" ? true : nil
+            let meta = AlbumEditorialMetadata(description: editorialText, genre: genre, releaseYear: releaseYear, artistName: artistNameCredit, isExplicit: isExplicit)
 
             var store: [String: CachedAlbumMetadata] = [:]
             if let existing = UserDefaults.standard.data(forKey: Self.albumMetaCacheKey),

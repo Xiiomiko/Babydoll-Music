@@ -784,7 +784,7 @@ struct ArtistAvatarImage: View {
     }
 }
 
-private struct ArtistSolidBottomBackground: View {
+struct ArtistSolidBottomBackground: View {
     let imageURL: URL?
     var videoURL: URL? = nil
 
@@ -901,6 +901,12 @@ struct InlineArtistHeroArtwork: View {
                 } else if let animatedVideoURL {
                     let videoTotalH = stretchHeight + CGFloat(SplitHeroTuning.shared.reflectionHeight)
                     let videoMaskStart = (stretchHeight * 0.96) / max(1, videoTotalH)
+                    // Keep the static cover image underneath so reopening never flashes blank while video loads.
+                    if let imageURL {
+                        DirectMirroredStaticArtwork(url: imageURL, reflectionHeight: reflectionH)
+                            .frame(width: geo.size.width, height: stretchHeight, alignment: .top)
+                            .opacity(fadeOpacity)
+                    }
                     // Apply fadeOpacity ONLY to the video layer underneath so the CABackdropLayer
                     // inside UniformBlurView never sits inside an ancestor with alpha < 1.0
                     // (which dropped the blur midway through the scroll right as fade began).
@@ -1584,9 +1590,26 @@ struct YouTubeCollectionView: View {
     let browseId: String
     let coverURL: URL?
 
-    @State private var tracks: [PlayableTrack] = []
-    @State private var isLoading = true
+    @State private var tracks: [PlayableTrack]
+    @State private var isLoading: Bool
     @State private var loadError: String?
+
+    init(
+        title: String,
+        artist: String,
+        subtitle: String,
+        browseId: String,
+        coverURL: URL?
+    ) {
+        self.title = title
+        self.artist = artist
+        self.subtitle = subtitle
+        self.browseId = browseId
+        self.coverURL = coverURL
+        let cached = YouTubeMusicService.shared.cachedCollectionTracks(for: browseId) ?? []
+        _tracks = State(initialValue: cached)
+        _isLoading = State(initialValue: cached.isEmpty)
+    }
     @State private var trackForPlaylist: PlayableTrack?
     @ObservedObject private var heroTuning = SplitHeroTuning.shared
     @State private var animatedAlbumURL: URL?
@@ -1596,7 +1619,13 @@ struct YouTubeCollectionView: View {
     @State private var albumDescription: String? = nil
     @State private var albumGenre: String? = nil
     @State private var albumReleaseYear: String? = nil
+    @State private var albumArtistName: String? = nil
     @State private var showAlbumDescriptionSheet = false
+
+    private var displayedArtist: String {
+        if let a = albumArtistName, !a.isEmpty { return a }
+        return artist
+    }
 
     private var resolvedAlbumYear: String? {
         if let y = albumReleaseYear, !y.isEmpty { return y }
@@ -1641,11 +1670,20 @@ struct YouTubeCollectionView: View {
         let hasAnimatedHero = heroVideoURL != nil || userStore.animatedArtworkMode == .forceExpanded
 
         ZStack(alignment: .top) {
-            DynamicAmbientBackground(
-                url: coverURL,
-                isAnimating: true,
-                tuning: cal.albumAnimated
-            )
+            Group {
+                if hasAnimatedHero {
+                    ArtistSolidBottomBackground(
+                        imageURL: coverURL,
+                        videoURL: heroVideoURL
+                    )
+                } else {
+                    DynamicAmbientBackground(
+                        url: coverURL,
+                        isAnimating: true,
+                        tuning: cal.albumAnimated
+                    )
+                }
+            }
             .overlay(
                 Color.black.opacity(hasAnimatedHero ? heroTuning.ambientDim : 0.0)
                     .allowsHitTesting(false)
@@ -1683,9 +1721,10 @@ struct YouTubeCollectionView: View {
                             }
                             VStack(spacing: 4) {
                                 Text(title)
-                                    .font(.system(size: 26, weight: .bold))
+                                    .font(.system(size: 23, weight: .bold))
                                     .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(heroTuning.textShadowOpacity), radius: CGFloat(heroTuning.textShadowRadius), x: 0, y: 2)
+                                    .blendMode(.plusLighter)
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal, 20)
 
@@ -1697,9 +1736,9 @@ struct YouTubeCollectionView: View {
                                             fallbackAvatarURL: coverURL
                                         )
                                     } label: {
-                                        Text(artist)
-                                            .font(.system(size: 16, weight: .semibold))
-                                            .foregroundStyle(.white.opacity(0.84))
+                                        Text(displayedArtist)
+                                            .font(.system(size: 18, weight: .medium))
+                                            .foregroundStyle(.white)
                                             .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.85), radius: CGFloat(heroTuning.textShadowRadius * 0.75), x: 0, y: 1)
                                             .blendMode(.plusLighter)
                                     }
@@ -1746,6 +1785,7 @@ struct YouTubeCollectionView: View {
                             .font(.system(size: 23, weight: .bold))
                             .foregroundStyle(.white)
                             .shadow(color: .black.opacity(0.26), radius: 10, x: 0, y: 2)
+                            .blendMode(.plusLighter)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 20)
 
@@ -1757,9 +1797,9 @@ struct YouTubeCollectionView: View {
                                     fallbackAvatarURL: coverURL
                                 )
                             } label: {
-                                Text(artist)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.84))
+                                Text(displayedArtist)
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(0.20), radius: 8, x: 0, y: 1)
                                     .blendMode(.plusLighter)
                             }
@@ -1845,7 +1885,7 @@ struct YouTubeCollectionView: View {
                         VStack(spacing: 12) {
                             ZStack(alignment: .bottomTrailing) {
                                 Text(desc)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.56))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
@@ -1856,8 +1896,8 @@ struct YouTubeCollectionView: View {
                                             LinearGradient(
                                                 stops: [
                                                     .init(color: .black, location: 0.0),
-                                                    .init(color: .black, location: 0.78),
-                                                    .init(color: .clear, location: 0.88),
+                                                    .init(color: .black, location: 0.84),
+                                                    .init(color: .clear, location: 0.90),
                                                     .init(color: .clear, location: 1.0)
                                                 ],
                                                 startPoint: .leading,
@@ -1868,7 +1908,7 @@ struct YouTubeCollectionView: View {
                                     .blendMode(.plusLighter)
 
                                 Text(userStore.t("MÁS", "MORE", "MAIS"))
-                                    .font(.system(size: 13, weight: .bold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.leading, 6)
                             }
@@ -1886,19 +1926,33 @@ struct YouTubeCollectionView: View {
                     .buttonStyle(.plain)
                 }
 
-                if isLoading {
+                if isLoading && tracks.isEmpty {
                     ProgressView()
                         .controlSize(.large)
                         .padding(.vertical, 40)
-                } else if let error = loadError {
-                    ContentUnavailableView(
-                        userStore.t("No disponible", "Unavailable", "Indisponível"),
-                        systemImage: "exclamationmark.triangle",
-                        description: Text(error)
-                    )
+                } else if tracks.isEmpty {
+                    ContentUnavailableView {
+                        Label(
+                            userStore.t("No disponible", "Unavailable", "Indisponível"),
+                            systemImage: "exclamationmark.triangle"
+                        )
+                    } description: {
+                        Text(loadError ?? userStore.t(
+                            "No se pudieron cargar las canciones.",
+                            "Could not load tracks.",
+                            "Não foi possível carregar as músicas."
+                        ))
+                    } actions: {
+                        Button(userStore.t("Reintentar", "Retry", "Tentar novamente")) {
+                            Task { await load() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.white.opacity(0.22))
+                    }
+                    .padding(.vertical, 24)
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                        ForEach(Array(tracks.enumerated()), id: \.offset) { idx, track in
                             TrackRowView(
                                 track: track,
                                 indexNumber: idx + 1,
@@ -2060,7 +2114,7 @@ struct YouTubeCollectionView: View {
             if let desc = albumDescription {
                 AlbumDescriptionSheet(
                     title: title,
-                    artist: artist,
+                    artist: displayedArtist,
                     descriptionText: desc,
                     accentColor: sampledAlbumColor
                 )
@@ -2071,6 +2125,7 @@ struct YouTubeCollectionView: View {
                 albumDescription = nil
                 albumGenre = nil
                 albumReleaseYear = nil
+                albumArtistName = nil
                 return
             }
             let meta = await AnimatedArtworkService.shared.fetchAlbumMetadata(
@@ -2080,54 +2135,69 @@ struct YouTubeCollectionView: View {
             )
             albumGenre = meta?.genre
             albumReleaseYear = meta?.releaseYear
+            albumArtistName = meta?.artistName
             albumDescription = isSingleOrBundle ? nil : meta?.description
         }
         .task {
-            let albumItem = YouTubeCollectionItem(
-                id: browseId,
-                title: title,
-                subtitle: subtitle,
-                browseId: browseId,
-                coverURL: coverURL,
-                artist: artist.isEmpty ? nil : artist
-            )
-            yt.recordRecentAlbum(albumItem)
+            await load()
+        }
+    }
+
+    private func load() async {
+        let albumItem = YouTubeCollectionItem(
+            id: browseId,
+            title: title,
+            subtitle: subtitle,
+            browseId: browseId,
+            coverURL: coverURL,
+            artist: artist.isEmpty ? nil : artist
+        )
+        yt.recordRecentAlbum(albumItem)
+        if tracks.isEmpty {
             isLoading = true
-            defer { isLoading = false }
-            if let coverURL {
-                Task {
-                    if let img = await ImageCache.shared.loadFirstAvailable(urls: [coverURL]),
-                       let sampled = ArtistInfoSheet.sampleBottomColor(from: img) {
-                        sampledAlbumColor = sampled
-                    }
+        }
+        loadError = nil
+        defer { isLoading = false }
+        if let coverURL {
+            Task {
+                if let img = await ImageCache.shared.loadFirstAvailable(urls: [coverURL]),
+                   let sampled = ArtistInfoSheet.sampleBottomColor(from: img) {
+                    sampledAlbumColor = sampled
                 }
             }
-            do {
-                tracks = try await yt.fetchCollectionTracks(
-                    browseId: browseId,
-                    fallbackTitle: title,
-                    fallbackArtist: artist,
-                    fallbackCover: coverURL
-                )
-            } catch {
+        }
+        do {
+            let fetched = try await yt.fetchCollectionTracks(
+                browseId: browseId,
+                fallbackTitle: title,
+                fallbackArtist: artist,
+                fallbackCover: coverURL
+            )
+            if !fetched.isEmpty {
+                tracks = fetched
+            } else if tracks.isEmpty {
+                loadError = nil
+            }
+        } catch {
+            if tracks.isEmpty {
                 loadError = error.localizedDescription
             }
-            // Wait until tracks are known so Single/Bundle releases never steal the studio album's animated cover
-            guard userStore.animatedArtworkMode != .off, !artist.isEmpty, !isSingleOrBundle else {
-                animatedAlbumURL = nil
-                return
+        }
+        // Wait until tracks are known so Single/Bundle releases never steal the studio album's animated cover
+        guard userStore.animatedArtworkMode != .off, !artist.isEmpty, !isSingleOrBundle else {
+            animatedAlbumURL = nil
+            return
+        }
+        if let resolved = await AnimatedArtworkService.shared.resolveTallURL(
+            artist: artist,
+            album: title,
+            coverHint: coverURL?.absoluteString
+        ) {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                animatedAlbumURL = resolved
             }
-            if let resolved = await AnimatedArtworkService.shared.resolveTallURL(
-                artist: artist,
-                album: title,
-                coverHint: coverURL?.absoluteString
-            ) {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    animatedAlbumURL = resolved
-                }
-                if !tracks.isEmpty {
-                    await AnimatedArtworkService.shared.registerTracks(tracks.map(\.id), url: resolved, album: title)
-                }
+            if !tracks.isEmpty {
+                await AnimatedArtworkService.shared.registerTracks(tracks.map(\.id), url: resolved, album: title)
             }
         }
     }
@@ -2378,11 +2448,16 @@ private struct YouTubeTrackRow: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.system(size: 16, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .blendMode(.plusLighter)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(track.title)
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .blendMode(.plusLighter)
+                        .lineLimit(1)
+                    if track.isExplicit == true {
+                        ExplicitBadge(useVibrancy: true)
+                    }
+                }
                 Text(track.artist)
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.55))

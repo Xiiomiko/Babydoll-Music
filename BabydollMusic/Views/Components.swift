@@ -993,6 +993,7 @@ struct VibrantPlayPillButton: View {
             .frame(minWidth: 158)
             .frame(height: height)
             .fixedSize(horizontal: true, vertical: false)
+            .blendMode(.plusLighter)
             .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 8)
         }
         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
@@ -1022,6 +1023,7 @@ struct VibrantPlayCircleButton: View {
             }
             .compositingGroup()
             .frame(width: size, height: size)
+            .blendMode(.plusLighter)
             .shadow(color: .black.opacity(0.28), radius: 14, x: 0, y: 8)
         }
         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.92))
@@ -1103,7 +1105,7 @@ final class UniformBlurUIView: UIVisualEffectView {
         isUserInteractionEnabled = false
         backgroundColor = .clear
         isHidden = false
-        alpha = self.currentProgress
+        alpha = self.currentProgress > 0.002 ? 1.0 : 0.0
         setupFilter()
         hideTintSubviews()
     }
@@ -1151,8 +1153,9 @@ final class UniformBlurUIView: UIVisualEffectView {
               let result = filterClass.perform(selector, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject else {
             return
         }
+        result.setValue("gaussianBlur", forKey: "name")
         result.setValue(true, forKey: "inputNormalizeEdges")
-        result.setValue(maxBlurRadius, forKey: "inputRadius")
+        result.setValue(currentProgress * maxBlurRadius, forKey: "inputRadius")
         blurFilter = result
         if let backdropLayer = subviews.first?.layer {
             backdropLayer.filters = [result]
@@ -1171,9 +1174,15 @@ final class UniformBlurUIView: UIVisualEffectView {
 
         if abs(currentProgress - clampedProgress) > 0.002 {
             currentProgress = clampedProgress
+            let targetRadius = clampedProgress * self.maxBlurRadius
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            alpha = clampedProgress
+            if let backdropLayer = subviews.first?.layer {
+                backdropLayer.setValue(targetRadius, forKeyPath: "filters.gaussianBlur.inputRadius")
+            }
+            // Keep blur layer fully opaque while active so it blurs the image cleanly
+            // instead of overlaying a translucent foggy haze over a sharp image.
+            alpha = clampedProgress > 0.002 ? 1.0 : 0.0
             CATransaction.commit()
         }
         hideTintSubviews()
@@ -1987,6 +1996,18 @@ struct TrackMenuContent: View {
     }
 }
 
+/// Native Apple Music-style explicit content badge (`e.square.fill`).
+struct ExplicitBadge: View {
+    var useVibrancy: Bool = false
+    var body: some View {
+        Image(systemName: "e.square.fill")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(useVibrancy ? Color.white.opacity(0.62) : Color.secondary)
+            .blendMode(useVibrancy ? .plusLighter : .normal)
+            .accessibilityLabel("Explícito")
+    }
+}
+
 struct TrackRowView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var userStore: UserStore
@@ -2038,11 +2059,16 @@ struct TrackRowView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 if useVibrancy {
-                    Text(track.title)
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .blendMode(.plusLighter)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(track.title)
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .blendMode(.plusLighter)
+                            .lineLimit(1)
+                        if track.isExplicit == true {
+                            ExplicitBadge(useVibrancy: true)
+                        }
+                    }
 
                     Text(track.artist)
                         .font(.system(size: 13))
@@ -2050,10 +2076,15 @@ struct TrackRowView: View {
                         .blendMode(.plusLighter)
                         .lineLimit(1)
                 } else {
-                    Text(track.title)
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(track.title)
+                            .font(.system(size: 16, weight: .regular))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if track.isExplicit == true {
+                            ExplicitBadge(useVibrancy: false)
+                        }
+                    }
 
                     Text(track.artist)
                         .font(.system(size: 13))

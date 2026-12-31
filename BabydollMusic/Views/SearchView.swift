@@ -6,6 +6,7 @@ struct SearchView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var yt = YouTubeMusicService.shared
+    @StateObject private var browseCache = SearchBrowseCache.shared
     @Environment(\.openURL) private var openURL
 
     enum SearchScope: Hashable {
@@ -24,6 +25,13 @@ struct SearchView: View {
     // YouTube Music search state (used ONLY when modeStore.mode == .youtube)
     @State private var ytArtists: [YouTubeArtistRef] = []
     @State private var ytTracks: [PlayableTrack] = []
+    @State private var ytAlbums: [YouTubeCollectionItem] = []
+    @State private var ytFilterTab: SearchFilterTab = .topResults
+
+    private enum SearchFilterTab: CaseIterable, Identifiable {
+        case topResults, artists, albums, songs
+        var id: Self { self }
+    }
     @State private var ytIsSearching = false
     @State private var ytSearchError: String?
     @State private var ytSearchTask: Task<Void, Never>?
@@ -217,7 +225,9 @@ struct SearchView: View {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 ytArtists = []
+                ytAlbums = []
                 ytTracks = []
+                ytFilterTab = .topResults
                 ytSearchError = nil
                 ytIsSearching = false
                 return
@@ -234,7 +244,9 @@ struct SearchView: View {
                 triggerYouTubeSearch(trimmedQuery)
             } else if newMode == .babydoll {
                 ytArtists = []
+                ytAlbums = []
                 ytTracks = []
+                ytFilterTab = .topResults
                 ytSearchError = nil
                 ytIsSearching = false
             }
@@ -347,29 +359,54 @@ struct SearchView: View {
         }
     }
 
-    // MARK: - YouTube Music Browse Tiles (exact same browseTile component)
+    // MARK: - YouTube Music Browse Tiles (Apple Music-style real-artwork cards)
 
     @ViewBuilder
     private var youtubeBrowseTiles: some View {
-        let categories: [(title: String, icon: String, query: String, colors: [Color])] = [
-            (userStore.t("Pop Hits", "Pop Hits", "Pop Hits"), "sparkles", "pop hits top songs", [Color(red: 0.72, green: 0.24, blue: 0.42), Color(red: 0.34, green: 0.12, blue: 0.28)]),
-            (userStore.t("Urbano", "Urban", "Urbano"), "flame.fill", "reggaeton urbano top hits", [Color(red: 0.18, green: 0.42, blue: 0.76), Color(red: 0.08, green: 0.18, blue: 0.42)]),
-            (userStore.t("Baladas", "Ballads", "Baladas"), "heart.fill", "baladas romanticas", [Color(red: 0.56, green: 0.28, blue: 0.72), Color(red: 0.24, green: 0.12, blue: 0.38)]),
-            ("R&B / Soul", "waveform", "r&b soul essentials", [Color(red: 0.80, green: 0.52, blue: 0.16), Color(red: 0.44, green: 0.22, blue: 0.08)]),
-            ("Indie", "guitars.fill", "indie pop essentials", [Color(red: 0.16, green: 0.54, blue: 0.52), Color(red: 0.08, green: 0.26, blue: 0.30)]),
-            (userStore.t("Energía", "Workout", "Energia"), "bolt.fill", "workout energy music", [Color(red: 0.68, green: 0.22, blue: 0.26), Color(red: 0.32, green: 0.09, blue: 0.14)])
-        ]
-        ForEach(categories, id: \.title) { cat in
-            Button {
-                searching = true
-                query = cat.query
-                saveRecent(cat.query)
-                triggerYouTubeSearch(cat.query)
+        ForEach(SearchBrowseCategory.curated) { cat in
+            NavigationLink {
+                SearchCategoryDetailView(category: cat)
             } label: {
-                browseTile(title: cat.title, icon: cat.icon, colors: cat.colors)
+                youtubeCategoryTile(cat)
             }
             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+            .task(id: cat.id) {
+                await browseCache.loadCoverIfNeeded(for: cat)
+            }
         }
+    }
+
+    private func youtubeCategoryTile(_ cat: SearchBrowseCategory) -> some View {
+        let title = userStore.t(cat.titleES, cat.titleEN, cat.titlePT)
+        let coverURL = browseCache.coverURLs[cat.id]
+        return ZStack(alignment: .bottomLeading) {
+            CategoryTileArtworkView(
+                url: coverURL,
+                accentColor: cat.accentColor,
+                secondaryColor: cat.secondaryColor,
+                icon: cat.icon
+            )
+
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.28)],
+                startPoint: UnitPoint(x: 0.5, y: 0.52),
+                endPoint: .bottom
+            )
+
+            Text(title)
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .shadow(color: .black.opacity(0.22), radius: 3, x: 0, y: 1)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 11)
+        }
+        .frame(height: 112)
+        .frame(maxWidth: .infinity)
+        .compositingGroup()
+        .saturation(1.38)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func searchSectionHeader(_ title: String) -> some View {
@@ -632,76 +669,166 @@ struct SearchView: View {
 
     @ViewBuilder
     private var youtubeResultsContent: some View {
-        if ytIsSearching && ytTracks.isEmpty && ytArtists.isEmpty {
+        if ytIsSearching && ytTracks.isEmpty && ytArtists.isEmpty && ytAlbums.isEmpty {
             ProgressView()
                 .controlSize(.large)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if (ytSearchError != nil && ytTracks.isEmpty && ytArtists.isEmpty) || (ytTracks.isEmpty && ytArtists.isEmpty) {
+        } else if (ytSearchError != nil && ytTracks.isEmpty && ytArtists.isEmpty && ytAlbums.isEmpty) || (ytTracks.isEmpty && ytArtists.isEmpty && ytAlbums.isEmpty) {
             ContentUnavailableView.search(text: trimmedQuery)
         } else {
-            List {
-                if !ytArtists.isEmpty {
-                    Section(header: searchSectionHeader(userStore.t("Artistas", "Artists", "Artistas"))) {
-                        ForEach(ytArtists) { artist in
-                            NavigationLink {
-                                YouTubeArtistView(
-                                    artistName: artist.name,
-                                    browseId: artist.browseId,
-                                    fallbackAvatarURL: artist.avatarURL
-                                )
-                                .onAppear { saveRecent(trimmedQuery) }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
-                                        .frame(width: 48, height: 48)
-                                        .clipShape(Circle())
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(artist.name)
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text(userStore.t("Artista", "Artist", "Artista"))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(SearchFilterTab.allCases) { tab in
+                            let isSelected = ytFilterTab == tab
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    ytFilterTab = tab
                                 }
+                            } label: {
+                                Text(filterTabTitle(tab))
+                                    .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(isSelected ? Color.blue : Color.clear)
+                                    )
                             }
-                            .listRowBackground(Color.clear)
-                            .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+                            .buttonStyle(.plain)
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
                 }
 
-                if !ytTracks.isEmpty {
-                    Section(header: searchSectionHeader(userStore.t("Canciones", "Songs", "Músicas"))) {
-                        ForEach(ytTracks) { track in
-                            TrackRowView(
-                                track: track,
-                                showArtwork: true,
-                                onAddToPlaylist: { trackForPlaylist = track },
-                                onTap: {
-                                    saveRecent(trimmedQuery)
-                                    yt.recordRecentTrack(track)
-                                    player.play(track: track, in: ytTracks)
-                                }
-                            )
-                            .listRowBackground(Color.clear)
-                            .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+                // Unified Apple Music-style flat list (no Artistas/Canciones section headers)
+                List {
+                if ytFilterTab == .topResults || ytFilterTab == .artists {
+                    ForEach(ytFilterTab == .artists ? ytArtists : Array(ytArtists.prefix(3))) { artist in
+                    NavigationLink {
+                        YouTubeArtistView(
+                            artistName: artist.name,
+                            browseId: artist.browseId,
+                            fallbackAvatarURL: artist.avatarURL
+                        )
+                        .onAppear { saveRecent(trimmedQuery) }
+                    } label: {
+                        HStack(spacing: 12) {
+                            ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
+                                .frame(width: 48, height: 48)
+                                .clipShape(Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(artist.name)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(userStore.t("Artista", "Artist", "Artista"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    .listRowBackground(Color.clear)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
                 }
+
+                }
+
+                if ytFilterTab == .topResults || ytFilterTab == .albums {
+                    ForEach(ytFilterTab == .albums ? ytAlbums : Array(ytAlbums.prefix(4))) { album in
+                    NavigationLink {
+                        YouTubeCollectionView(
+                            title: album.title,
+                            artist: album.artist ?? "",
+                            subtitle: album.subtitle,
+                            browseId: album.browseId,
+                            coverURL: album.coverURL
+                        )
+                        .onAppear {
+                            saveRecent(trimmedQuery)
+                            yt.recordRecentAlbum(album)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                                .frame(width: 48, height: 48)
+                                .clipped()
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(album.title)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if album.isExplicit == true {
+                                        ExplicitBadge(useVibrancy: false)
+                                    }
+                                }
+                                Text(albumSubtitleText(album))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+                }
+
+                }
+
+                if ytFilterTab == .topResults || ytFilterTab == .songs {
+                    ForEach(ytTracks) { track in
+                    TrackRowView(
+                        track: track,
+                        showArtwork: true,
+                        onAddToPlaylist: { trackForPlaylist = track },
+                        onTap: {
+                            saveRecent(trimmedQuery)
+                            yt.recordRecentTrack(track)
+                            player.play(track: track, in: ytTracks)
+                        }
+                    )
+                    .listRowBackground(Color.clear)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+                }
+            }
             }
             .listStyle(.plain)
             .scrollDismissesKeyboard(.immediately)
             .trackDockScroll()
+            }
         }
+    }
+
+    private func filterTabTitle(_ tab: SearchFilterTab) -> String {
+        switch tab {
+        case .topResults: return userStore.t("Principales", "Top Results", "Principais")
+        case .artists:    return userStore.t("Artistas", "Artists", "Artistas")
+        case .albums:     return userStore.t("Álbumes", "Albums", "Álbuns")
+        case .songs:      return userStore.t("Canciones", "Songs", "Músicas")
+        }
+    }
+
+    private func albumSubtitleText(_ album: YouTubeCollectionItem) -> String {
+        let label = userStore.t("Álbum", "Album", "Álbum")
+        if let a = album.artist, !a.isEmpty {
+            return "\(label) · \(a)"
+        }
+        if !album.subtitle.isEmpty {
+            return "\(label) · \(album.subtitle)"
+        }
+        return label
     }
 
     // MARK: - Shared Recents List & Browse Tile
 
     private var recentsList: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if !activeRecents.isEmpty {
+        let hasRichRecents = isYouTube && (!yt.followedArtists.isEmpty || !yt.recentAlbums.isEmpty)
+        return VStack(alignment: .leading, spacing: 6) {
+            if hasRichRecents || !activeRecents.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(userStore.t("Búsquedas recientes", "Recent Searches", "Buscas recentes"))
@@ -722,49 +849,128 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, 18)
 
-                    VStack(spacing: 0) {
-                        ForEach(activeRecents, id: \.self) { item in
-                            Button {
-                                query = item
-                                if isYouTube {
-                                    triggerYouTubeSearch(item)
-                                }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "clock")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24)
-                                    Text(item)
-                                        .font(.body)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Image(systemName: "arrow.up.left")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 11)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    removeRecent(item)
+                    if hasRichRecents {
+                        VStack(spacing: 0) {
+                            ForEach(yt.followedArtists.prefix(5)) { artist in
+                                NavigationLink {
+                                    YouTubeArtistView(
+                                        artistName: artist.name,
+                                        browseId: artist.browseId,
+                                        fallbackAvatarURL: artist.avatarURL
+                                    )
                                 } label: {
-                                    Label {
-                                        Text(userStore.t("Eliminar", "Remove", "Remover"))
-                                    } icon: {
-                                        Image(systemName: "trash")
-                                            .font(.system(size: 14, weight: .medium))
+                                    HStack(spacing: 12) {
+                                        ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
+                                            .frame(width: 48, height: 48)
+                                            .clipShape(Circle())
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(artist.name)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(userStore.t("Artista", "Artist", "Artista"))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
                                     }
-                                    .foregroundStyle(.red)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 8)
+                                    .contentShape(Rectangle())
                                 }
-                                .tint(.red)
+                                .buttonStyle(.plain)
+                                Divider()
+                                    .padding(.leading, 78)
+                                    .padding(.trailing, 18)
                             }
-                            Divider()
-                                .padding(.leading, 54)
-                                .padding(.trailing, 18)
+
+                            ForEach(yt.recentAlbums.prefix(4)) { album in
+                                NavigationLink {
+                                    YouTubeCollectionView(
+                                        title: album.title,
+                                        artist: album.artist ?? "",
+                                        subtitle: album.subtitle,
+                                        browseId: album.browseId,
+                                        coverURL: album.coverURL
+                                    )
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                                            .frame(width: 48, height: 48)
+                                            .clipped()
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(album.title)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(albumSubtitleText(album))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 8)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Divider()
+                                    .padding(.leading, 78)
+                                    .padding(.trailing, 18)
+                            }
+                        }
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(activeRecents, id: \.self) { item in
+                                Button {
+                                    query = item
+                                    if isYouTube {
+                                        triggerYouTubeSearch(item)
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "clock")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 24)
+                                        Text(item)
+                                            .font(.body)
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Image(systemName: "arrow.up.left")
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 11)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button(role: .destructive) {
+                                        removeRecent(item)
+                                    } label: {
+                                        Label {
+                                            Text(userStore.t("Eliminar", "Remove", "Remover"))
+                                        } icon: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 14, weight: .medium))
+                                        }
+                                        .foregroundStyle(.red)
+                                    }
+                                    .tint(.red)
+                                }
+                                Divider()
+                                    .padding(.leading, 54)
+                                    .padding(.trailing, 18)
+                            }
                         }
                     }
                 }
@@ -817,14 +1023,19 @@ struct SearchView: View {
         ytSearchError = nil
         defer { ytIsSearching = false }
         do {
-            let found = try await yt.searchAll(query: text)
+            async let allTask = yt.searchAll(query: text)
+            async let albumsTask = yt.searchAlbums(query: text)
+            let found = try await allTask
+            let albums = await albumsTask
             guard !Task.isCancelled else { return }
             ytArtists = found.artists
+            ytAlbums = albums
             ytTracks = found.tracks
         } catch {
             guard !Task.isCancelled else { return }
             ytSearchError = error.localizedDescription
             ytArtists = []
+            ytAlbums = []
             ytTracks = []
         }
     }
@@ -851,5 +1062,762 @@ struct SearchView: View {
         }
         recentSearches.removeAll { $0 == text }
         UserDefaults.standard.set(recentSearches, forKey: "bm_recent_searches")
+    }
+}
+
+
+// MARK: - Curated Search Categories & Real-Artwork Cache
+
+struct SearchBrowseCategory: Identifiable, Hashable {
+    let id: String
+    let titleES: String
+    let titleEN: String
+    let titlePT: String
+    let subtitleES: String
+    let subtitleEN: String
+    let subtitlePT: String
+    let query: String
+    let albumQuery: String
+    let icon: String
+    let accentColor: Color
+    let secondaryColor: Color
+
+    private static var currentYearString: String {
+        String(Calendar.current.component(.year, from: Date()))
+    }
+
+    static let curated: [SearchBrowseCategory] = [
+        SearchBrowseCategory(
+            id: "dj-mixes",
+            titleES: "DJ Mixes",
+            titleEN: "DJ Mixes",
+            titlePT: "DJ Mixes",
+            subtitleES: "Sesiones electrónicas, remixes y energía continua para cualquier momento.",
+            subtitleEN: "Electronic sets, remixes, and nonstop energy for any moment.",
+            subtitlePT: "Sets eletrônicos, remixes e energia contínua para qualquer momento.",
+            query: "dj mix electronic dance hits",
+            albumQuery: "electronic dance album",
+            icon: "dial.high.fill",
+            accentColor: Color(red: 0.08, green: 0.78, blue: 0.48),
+            secondaryColor: Color(red: 0.03, green: 0.32, blue: 0.22)
+        ),
+        SearchBrowseCategory(
+            id: "hits",
+            titleES: "Hits",
+            titleEN: "Hits",
+            titlePT: "Hits",
+            subtitleES: "Las canciones más grandes del momento, todas en un solo lugar.",
+            subtitleEN: "The biggest songs right now, all in one place.",
+            subtitlePT: "As maiores músicas do momento, todas em um só lugar.",
+            query: "today top hits pop songs",
+            albumQuery: "pop hits album",
+            icon: "sparkles",
+            accentColor: Color(red: 0.92, green: 0.74, blue: 0.08),
+            secondaryColor: Color(red: 0.48, green: 0.34, blue: 0.04)
+        ),
+        SearchBrowseCategory(
+            id: "charts",
+            titleES: "Éxitos",
+            titleEN: "Charts",
+            titlePT: "Paradas",
+            subtitleES: "Lo más escuchado y los lanzamientos que están marcando tendencia.",
+            subtitleEN: "The most played tracks and releases topping the charts.",
+            subtitlePT: "As mais ouvidas e os lançamentos que dominam as paradas.",
+            query: "global top 100 songs",
+            albumQuery: "top chart albums",
+            icon: "chart.bar.fill",
+            accentColor: Color(red: 0.56, green: 0.58, blue: 0.10),
+            secondaryColor: Color(red: 0.22, green: 0.24, blue: 0.06)
+        ),
+        SearchBrowseCategory(
+            id: "party",
+            titleES: "Fiesta",
+            titleEN: "Party",
+            titlePT: "Festa",
+            subtitleES: "Ritmos intensos para encender la pista y subir el ánimo.",
+            subtitleEN: "High-energy beats to get the room moving.",
+            subtitlePT: "Batidas vibrantes para animar qualquer festa.",
+            query: "party dance club hits",
+            albumQuery: "dance party album",
+            icon: "party.popper.fill",
+            accentColor: Color(red: 0.86, green: 0.24, blue: 0.62),
+            secondaryColor: Color(red: 0.36, green: 0.08, blue: 0.28)
+        ),
+        SearchBrowseCategory(
+            id: "summer",
+            titleES: "Verano",
+            titleEN: "Summertime Sounds",
+            titlePT: "Verão",
+            subtitleES: "Sonidos frescos, sol y vibra ligera para escuchar todo el día.",
+            subtitleEN: "Sun-drenched sounds and effortless vibes all day long.",
+            subtitlePT: "Sons leves e ensolarados para curtir o dia todo.",
+            query: "summer vibes pop hits",
+            albumQuery: "summer pop album",
+            icon: "sun.max.fill",
+            accentColor: Color(red: 0.96, green: 0.58, blue: 0.16),
+            secondaryColor: Color(red: 0.14, green: 0.48, blue: 0.72)
+        ),
+        SearchBrowseCategory(
+            id: "best-year",
+            titleES: "Lo mejor de \(currentYearString)",
+            titleEN: "Best of \(currentYearString)",
+            titlePT: "Melhores de \(currentYearString)",
+            subtitleES: "Los discos y canciones que definieron este año en todo el mundo.",
+            subtitleEN: "The albums and songs that defined this year worldwide.",
+            subtitlePT: "Os álbuns e músicas que definiram este ano no mundo todo.",
+            query: "best songs of \(currentYearString) pop",
+            albumQuery: "best albums \(currentYearString)",
+            icon: "crown.fill",
+            accentColor: Color(red: 0.52, green: 0.64, blue: 0.72),
+            secondaryColor: Color(red: 0.18, green: 0.24, blue: 0.30)
+        ),
+        SearchBrowseCategory(
+            id: "fitness",
+            titleES: "Fitness",
+            titleEN: "Fitness",
+            titlePT: "Fitness",
+            subtitleES: "Desde tu primer kilómetro hasta tu mejor marca, música para cada entrenamiento.",
+            subtitleEN: "From first steps to personal bests, music to fuel every workout.",
+            subtitlePT: "Do aquecimento ao último treino, música para dar energia.",
+            query: "workout gym running motivation hits",
+            albumQuery: "workout energy music",
+            icon: "figure.run",
+            accentColor: Color(red: 0.66, green: 0.78, blue: 0.08),
+            secondaryColor: Color(red: 0.24, green: 0.30, blue: 0.04)
+        ),
+        SearchBrowseCategory(
+            id: "chill",
+            titleES: "Chill",
+            titleEN: "Chill",
+            titlePT: "Chill",
+            subtitleES: "Melodías suaves y atmósferas tranquilas para desconectar.",
+            subtitleEN: "Soft melodies and calm atmospheres to unwind.",
+            subtitlePT: "Melodias suaves e climas tranquilos para relaxar.",
+            query: "chill acoustic relaxing indie",
+            albumQuery: "chill ambient album",
+            icon: "water.waves",
+            accentColor: Color(red: 0.12, green: 0.52, blue: 0.58),
+            secondaryColor: Color(red: 0.05, green: 0.20, blue: 0.24)
+        ),
+        SearchBrowseCategory(
+            id: "urbano",
+            titleES: "Urbano",
+            titleEN: "Latin Urban",
+            titlePT: "Urbano",
+            subtitleES: "Reggaetón, trap latino y los estrenos más pegados.",
+            subtitleEN: "Reggaeton, Latin trap, and the hottest releases.",
+            subtitlePT: "Reggaeton, trap latino e os maiores lançamentos.",
+            query: "reggaeton latino urbano hits",
+            albumQuery: "reggaeton urbano album",
+            icon: "flame.fill",
+            accentColor: Color(red: 0.18, green: 0.44, blue: 0.88),
+            secondaryColor: Color(red: 0.08, green: 0.16, blue: 0.40)
+        ),
+        SearchBrowseCategory(
+            id: "pop",
+            titleES: "Pop",
+            titleEN: "Pop",
+            titlePT: "Pop",
+            subtitleES: "Estrellas globales, coros pegajosos y producciones impecables.",
+            subtitleEN: "Global stars, huge choruses, and standout production.",
+            subtitlePT: "Estrelas globais, refrões marcantes e grandes produções.",
+            query: "pop superstars essentials",
+            albumQuery: "pop album essentials",
+            icon: "star.fill",
+            accentColor: Color(red: 0.88, green: 0.16, blue: 0.30),
+            secondaryColor: Color(red: 0.38, green: 0.06, blue: 0.16)
+        ),
+        SearchBrowseCategory(
+            id: "rnb",
+            titleES: "R&B / Soul",
+            titleEN: "R&B / Soul",
+            titlePT: "R&B / Soul",
+            subtitleES: "Voces con alma, groove aterciopelado y clásicos modernos.",
+            subtitleEN: "Soulful vocals, smooth grooves, and modern classics.",
+            subtitlePT: "Vozes marcantes, groove suave e clássicos modernos.",
+            query: "r&b soul essentials",
+            albumQuery: "r&b soul album",
+            icon: "waveform",
+            accentColor: Color(red: 0.86, green: 0.46, blue: 0.16),
+            secondaryColor: Color(red: 0.40, green: 0.18, blue: 0.06)
+        ),
+        SearchBrowseCategory(
+            id: "indie",
+            titleES: "Indie",
+            titleEN: "Indie",
+            titlePT: "Indie",
+            subtitleES: "Guitarras alternativas, pop alternativo y nuevas voces.",
+            subtitleEN: "Alternative guitars, bedroom pop, and emerging voices.",
+            subtitlePT: "Guitarras alternativas, pop indie e novas vozes.",
+            query: "indie pop alternative essentials",
+            albumQuery: "indie alternative album",
+            icon: "guitars.fill",
+            accentColor: Color(red: 0.48, green: 0.28, blue: 0.80),
+            secondaryColor: Color(red: 0.20, green: 0.10, blue: 0.38)
+        ),
+        SearchBrowseCategory(
+            id: "hip-hop",
+            titleES: "Hip-Hop",
+            titleEN: "Hip-Hop",
+            titlePT: "Hip-Hop",
+            subtitleES: "Barras, beats pesados y los lanzamientos clave del rap.",
+            subtitleEN: "Bars, heavy beats, and the essential rap releases.",
+            subtitlePT: "Rimas, batidas fortes e os principais lançamentos do rap.",
+            query: "hip hop rap hits essentials",
+            albumQuery: "hip hop rap album",
+            icon: "mic.fill",
+            accentColor: Color(red: 0.78, green: 0.18, blue: 0.16),
+            secondaryColor: Color(red: 0.30, green: 0.06, blue: 0.08)
+        ),
+        SearchBrowseCategory(
+            id: "rock",
+            titleES: "Rock",
+            titleEN: "Rock",
+            titlePT: "Rock",
+            subtitleES: "Clásicos inolvidables y guitarras que nunca pasan de moda.",
+            subtitleEN: "Timeless anthems and guitars that never fade.",
+            subtitlePT: "Clássicos inesquecíveis e guitarras marcantes.",
+            query: "rock classics alternative hits",
+            albumQuery: "rock album essentials",
+            icon: "bolt.fill",
+            accentColor: Color(red: 0.62, green: 0.14, blue: 0.24),
+            secondaryColor: Color(red: 0.20, green: 0.06, blue: 0.10)
+        ),
+        SearchBrowseCategory(
+            id: "romance",
+            titleES: "Baladas",
+            titleEN: "Romance",
+            titlePT: "Românticas",
+            subtitleES: "Canciones intensas y melodías hechas para dedicar.",
+            subtitleEN: "Heartfelt songs and slow melodies made to share.",
+            subtitlePT: "Canções apaixonadas e melodias para ouvir a dois.",
+            query: "baladas romanticas love songs",
+            albumQuery: "romantic ballads album",
+            icon: "heart.fill",
+            accentColor: Color(red: 0.90, green: 0.32, blue: 0.46),
+            secondaryColor: Color(red: 0.40, green: 0.10, blue: 0.20)
+        ),
+        SearchBrowseCategory(
+            id: "electronic",
+            titleES: "Electrónica",
+            titleEN: "Electronic",
+            titlePT: "Eletrônica",
+            subtitleES: "House, synth y drops brillantes para la pista.",
+            subtitleEN: "House, synths, and sparkling drops for the floor.",
+            subtitlePT: "House, sintetizadores e batidas para a pista.",
+            query: "electronic house edm hits",
+            albumQuery: "electronic house album",
+            icon: "waveform.path.ecg",
+            accentColor: Color(red: 0.06, green: 0.68, blue: 0.86),
+            secondaryColor: Color(red: 0.04, green: 0.26, blue: 0.40)
+        ),
+        SearchBrowseCategory(
+            id: "tropical",
+            titleES: "Tropical",
+            titleEN: "Tropical",
+            titlePT: "Tropical",
+            subtitleES: "Salsa, merengue y ritmos calientes con sabor latino.",
+            subtitleEN: "Salsa, merengue, and warm Latin rhythms.",
+            subtitlePT: "Salsa, ritmos quentes e clássicos latinos.",
+            query: "salsa bachata tropical hits",
+            albumQuery: "salsa tropical album",
+            icon: "music.quarternote.3",
+            accentColor: Color(red: 0.94, green: 0.42, blue: 0.12),
+            secondaryColor: Color(red: 0.42, green: 0.16, blue: 0.04)
+        ),
+        SearchBrowseCategory(
+            id: "kpop",
+            titleES: "K-Pop",
+            titleEN: "K-Pop",
+            titlePT: "K-Pop",
+            subtitleES: "Coreografías, pop global y los estrenos más recientes de Corea.",
+            subtitleEN: "Global pop and the freshest releases straight from Korea.",
+            subtitlePT: "Pop global e os maiores lançamentos da Coreia.",
+            query: "kpop hits top songs",
+            albumQuery: "kpop album essentials",
+            icon: "sparkles.tv.fill",
+            accentColor: Color(red: 0.72, green: 0.26, blue: 0.88),
+            secondaryColor: Color(red: 0.30, green: 0.08, blue: 0.42)
+        ),
+        SearchBrowseCategory(
+            id: "focus",
+            titleES: "Enfoque",
+            titleEN: "Focus",
+            titlePT: "Foco",
+            subtitleES: "Lo-fi, piano e instrumentales para estudiar o trabajar sin distraerte.",
+            subtitleEN: "Lo-fi, piano, and instrumentals for deep work and study.",
+            subtitlePT: "Lo-fi, piano e instrumentais para estudar ou trabalhar.",
+            query: "lofi chill instrumental study focus",
+            albumQuery: "instrumental piano study album",
+            icon: "headphones",
+            accentColor: Color(red: 0.24, green: 0.58, blue: 0.46),
+            secondaryColor: Color(red: 0.10, green: 0.24, blue: 0.20)
+        ),
+        SearchBrowseCategory(
+            id: "late-night",
+            titleES: "Noche",
+            titleEN: "Late Night",
+            titlePT: "Noite",
+            subtitleES: "Sonidos oscuros, suaves y envolventes para después de medianoche.",
+            subtitleEN: "Moody, lush tracks tailored for after midnight.",
+            subtitlePT: "Sons suaves e envolventes para depois da meia-noite.",
+            query: "late night vibes moody r&b pop",
+            albumQuery: "late night moody album",
+            icon: "moon.stars.fill",
+            accentColor: Color(red: 0.28, green: 0.26, blue: 0.74),
+            secondaryColor: Color(red: 0.10, green: 0.08, blue: 0.28)
+        )
+    ]
+}
+
+@MainActor
+final class SearchBrowseCache: ObservableObject {
+    static let shared = SearchBrowseCache()
+
+    struct Payload {
+        let artists: [YouTubeArtistRef]
+        let albums: [YouTubeCollectionItem]
+        let tracks: [PlayableTrack]
+    }
+
+    @Published private(set) var coverURLs: [String: URL] = [:]
+    private var payloads: [String: Payload] = [:]
+    private var loadingCovers = Set<String>()
+    private let coverDefaultsKey = "bm_search_cat_covers_v1"
+    private let coverTimestampKey = "bm_search_cat_covers_ts_v1"
+    private let coverTTL: TimeInterval = 24 * 60 * 60
+    private var coverTimestamps: [String: TimeInterval] = [:]
+
+    private init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: coverDefaultsKey) as? [String: String] {
+            var restored: [String: URL] = [:]
+            for (k, v) in saved {
+                if let url = URL(string: v) {
+                    restored[k] = url
+                }
+            }
+            self.coverURLs = restored
+        }
+        if let ts = UserDefaults.standard.dictionary(forKey: coverTimestampKey) as? [String: TimeInterval] {
+            self.coverTimestamps = ts
+        }
+    }
+
+    func cachedPayload(for categoryID: String) -> Payload? {
+        payloads[categoryID]
+    }
+
+    private func saveCoverCache() {
+        var dict: [String: String] = [:]
+        for (k, v) in coverURLs { dict[k] = v.absoluteString }
+        UserDefaults.standard.set(dict, forKey: coverDefaultsKey)
+        UserDefaults.standard.set(coverTimestamps, forKey: coverTimestampKey)
+    }
+
+    func loadCoverIfNeeded(for category: SearchBrowseCategory) async {
+        let now = Date().timeIntervalSince1970
+        let lastUpdated = coverTimestamps[category.id] ?? 0
+        let isFresh = (coverURLs[category.id] != nil) && ((now - lastUpdated) < coverTTL)
+        guard !isFresh, !loadingCovers.contains(category.id) else { return }
+        loadingCovers.insert(category.id)
+        defer { loadingCovers.remove(category.id) }
+
+        do {
+            let result = try await YouTubeMusicService.shared.searchAll(query: category.query)
+            if let artURL = result.tracks.compactMap { $0.coverURL ?? $0.thumbURL }.first
+                ?? result.artists.first(where: { $0.avatarURL != nil })?.avatarURL {
+                coverURLs[category.id] = artURL
+                coverTimestamps[category.id] = Date().timeIntervalSince1970
+                saveCoverCache()
+            }
+        } catch {
+            // Silently keep vibrant gradient fallback until next attempt
+        }
+    }
+
+    func loadCategory(_ category: SearchBrowseCategory, force: Bool = false) async -> Payload? {
+        if !force, let cached = payloads[category.id] {
+            return cached
+        }
+        do {
+            async let allTask = YouTubeMusicService.shared.searchAll(query: category.query)
+            async let albumsTask = YouTubeMusicService.shared.searchAlbums(query: category.albumQuery, limit: 14)
+            let found = try await allTask
+            let albums = await albumsTask
+            let payload = Payload(artists: found.artists, albums: albums, tracks: found.tracks)
+            payloads[category.id] = payload
+            if coverURLs[category.id] == nil,
+               let artURL = albums.first(where: { $0.coverURL != nil })?.coverURL
+                ?? found.tracks.compactMap { $0.coverURL ?? $0.thumbURL }.first {
+                coverURLs[category.id] = artURL
+                coverTimestamps[category.id] = Date().timeIntervalSince1970
+                saveCoverCache()
+            }
+            return payload
+        } catch {
+            return nil
+        }
+    }
+}
+
+private struct CategoryTileArtworkView: View {
+    let url: URL?
+    let accentColor: Color
+    let secondaryColor: Color
+    let icon: String
+
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [accentColor, secondaryColor],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    .grayscale(1.0)
+                    .contrast(1.08)
+                    .brightness(0.14)
+                    .colorMultiply(accentColor)
+                    .overlay(Rectangle().fill(accentColor).opacity(0.14).blendMode(.plusLighter))
+                    .clipped()
+                    .transition(.opacity)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 44, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.18))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, 12)
+                    .padding(.trailing, 14)
+            }
+        }
+        .clipped()
+        .task(id: url?.absoluteString) {
+            guard let url else {
+                image = nil
+                return
+            }
+            if let hit = ImageCache.shared.image(for: url) {
+                image = hit
+                return
+            }
+            let loaded = await ImageCache.shared.load(url: url)
+            if !Task.isCancelled, let loaded {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    image = loaded
+                }
+            }
+        }
+    }
+}
+
+struct SearchCategoryDetailView: View {
+    let category: SearchBrowseCategory
+
+    @EnvironmentObject private var userStore: UserStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var yt = YouTubeMusicService.shared
+    @ObservedObject private var browseCache = SearchBrowseCache.shared
+
+    @State private var artists: [YouTubeArtistRef] = []
+    @State private var albums: [YouTubeCollectionItem] = []
+    @State private var tracks: [PlayableTrack] = []
+    @State private var isLoading = false
+    @State private var hasLoadedOnce = false
+    @State private var trackForPlaylist: PlayableTrack?
+
+    private func albumSubtitleLine(_ album: YouTubeCollectionItem) -> String {
+        if let artist = album.artist, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return artist
+        }
+        return album.subtitle
+    }
+
+    private var titleText: String {
+        userStore.t(category.titleES, category.titleEN, category.titlePT)
+    }
+
+    private var subtitleText: String {
+        userStore.t(category.subtitleES, category.subtitleEN, category.subtitlePT)
+    }
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 26) {
+                headerSection
+
+                if isLoading && tracks.isEmpty && albums.isEmpty {
+                    ProgressView()
+                        .controlSize(.large)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 60)
+                } else if hasLoadedOnce && tracks.isEmpty && albums.isEmpty && artists.isEmpty {
+                    ContentUnavailableView {
+                        Label(
+                            userStore.t("No se pudo cargar esta categoría", "Couldn't load this category", "Não foi possível carregar"),
+                            systemImage: "wifi.exclamationmark"
+                        )
+                    } description: {
+                        Text(userStore.t(
+                            "Revisa tu conexión e inténtalo de nuevo.",
+                            "Check your connection and try again.",
+                            "Verifique sua conexão e tente novamente."
+                        ))
+                    } actions: {
+                        Button(userStore.t("Reintentar", "Retry", "Tentar novamente")) {
+                            Task { await load(force: true) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.vertical, 36)
+                } else {
+                    if !albums.isEmpty {
+                        featuredHeroShelf
+                    }
+                    if albums.count > 4 {
+                        albumsShelf
+                    }
+                    if !tracks.isEmpty {
+                        songsSection
+                    }
+                    if !artists.isEmpty {
+                        artistsShelf
+                    }
+                }
+            }
+            .padding(.bottom, 40)
+        }
+        .trackDockScroll()
+        .background(
+            LinearGradient(
+                colors: [
+                    category.accentColor.opacity(0.28),
+                    category.secondaryColor.opacity(0.14),
+                    Color(.systemBackground)
+                ],
+                startPoint: .top,
+                endPoint: UnitPoint(x: 0.5, y: 0.42)
+            )
+            .ignoresSafeArea()
+        )
+        .navigationTitle(titleText)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $trackForPlaylist) { track in
+            PlaylistPickerSheet(track: track)
+        }
+        .task(id: category.id) {
+            if let cached = browseCache.cachedPayload(for: category.id) {
+                artists = cached.artists
+                albums = cached.albums
+                tracks = cached.tracks
+                hasLoadedOnce = true
+            } else {
+                await load(force: false)
+            }
+        }
+    }
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(titleText)
+                .font(.system(size: 34, weight: .bold))
+                .foregroundStyle(.primary)
+            Text(subtitleText)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 12)
+    }
+
+    private var featuredHeroShelf: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(userStore.t("Destacados", "Featured", "Destaques"))
+                .font(.system(size: 20, weight: .bold))
+                .padding(.horizontal, 18)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(albums.prefix(4)) { album in
+                        NavigationLink {
+                            YouTubeCollectionView(
+                                title: album.title,
+                                artist: album.artist ?? "",
+                                subtitle: album.subtitle,
+                                browseId: album.browseId,
+                                coverURL: album.coverURL
+                            )
+                            .onAppear { yt.recordRecentAlbum(album) }
+                        } label: {
+                            ZStack(alignment: .bottomLeading) {
+                                CachedCoverImage(url: album.coverURL, cornerRadius: 16)
+                                    .frame(width: 304, height: 192)
+                                    .clipped()
+
+                                LinearGradient(
+                                    colors: [.clear, .black.opacity(0.72)],
+                                    startPoint: UnitPoint(x: 0.5, y: 0.45),
+                                    endPoint: .bottom
+                                )
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 5) {
+                                        Text(album.title)
+                                            .font(.system(size: 16, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        if album.isExplicit == true {
+                                            ExplicitBadge(useVibrancy: true)
+                                        }
+                                    }
+                                    Text(albumSubtitleLine(album))
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.82))
+                                        .lineLimit(1)
+                                }
+                                .padding(14)
+                            }
+                            .frame(width: 304, height: 192)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.97))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private var albumsShelf: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(userStore.t("Álbumes y EPs", "Albums & EPs", "Álbuns e EPs"))
+                .font(.system(size: 20, weight: .bold))
+                .padding(.horizontal, 18)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(albums.dropFirst(4)) { album in
+                        NavigationLink {
+                            YouTubeCollectionView(
+                                title: album.title,
+                                artist: album.artist ?? "",
+                                subtitle: album.subtitle,
+                                browseId: album.browseId,
+                                coverURL: album.coverURL
+                            )
+                            .onAppear { yt.recordRecentAlbum(album) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                CachedCoverImage(url: album.coverURL, cornerRadius: 12)
+                                    .frame(width: 156, height: 156)
+                                    .clipped()
+                                HStack(spacing: 4) {
+                                    Text(album.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if album.isExplicit == true {
+                                        ExplicitBadge(useVibrancy: false)
+                                    }
+                                }
+                                Text(albumSubtitleLine(album))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 156, alignment: .leading)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.97))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private var songsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(userStore.t("Canciones populares", "Top Songs", "Músicas populares"))
+                .font(.system(size: 20, weight: .bold))
+                .padding(.horizontal, 18)
+
+            VStack(spacing: 0) {
+                ForEach(Array(tracks.prefix(15).enumerated()), id: \.offset) { index, track in
+                    TrackRowView(
+                        track: track,
+                        showArtwork: true,
+                        onAddToPlaylist: { trackForPlaylist = track },
+                        onTap: {
+                            yt.recordRecentTrack(track)
+                            player.play(track: track, in: tracks)
+                        }
+                    )
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 6)
+
+                    if index < min(tracks.count, 15) - 1 {
+                        Divider()
+                            .padding(.leading, 93)
+                            .padding(.trailing, 18)
+                    }
+                }
+            }
+        }
+    }
+
+    private var artistsShelf: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(userStore.t("Artistas destacados", "Featured Artists", "Artistas em destaque"))
+                .font(.system(size: 20, weight: .bold))
+                .padding(.horizontal, 18)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(artists.prefix(10)) { artist in
+                        NavigationLink {
+                            YouTubeArtistView(
+                                artistName: artist.name,
+                                browseId: artist.browseId,
+                                fallbackAvatarURL: artist.avatarURL
+                            )
+                        } label: {
+                            VStack(spacing: 8) {
+                                ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 44)
+                                    .frame(width: 88, height: 88)
+                                    .clipShape(Circle())
+                                Text(artist.name)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(width: 92)
+                        }
+                        .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private func load(force: Bool) async {
+        isLoading = true
+        defer {
+            isLoading = false
+            hasLoadedOnce = true
+        }
+        if let payload = await browseCache.loadCategory(category, force: force) {
+            artists = payload.artists
+            albums = payload.albums
+            tracks = payload.tracks
+        }
     }
 }

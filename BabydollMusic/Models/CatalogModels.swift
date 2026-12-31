@@ -291,6 +291,7 @@ struct PlayableTrack: Codable, Hashable, Identifiable {
     let duration: Double
     let coverURL: URL?
     let thumbURL: URL?
+    var isExplicit: Bool? = nil
 
     var streamURL: URL? {
         AppConfig.trackStreamURL(code: code, rawPos: rawPos)

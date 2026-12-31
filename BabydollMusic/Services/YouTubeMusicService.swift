@@ -92,6 +92,7 @@ struct YouTubeCollectionItem: Identifiable, Hashable, Codable, Sendable {
     let browseId: String
     let coverURL: URL?
     var artist: String? = nil
+    var isExplicit: Bool? = nil
 }
 
 struct YouTubeArtistPage: Codable, Sendable {
@@ -937,6 +938,21 @@ final class YouTubeMusicService: ObservableObject {
         return artists
     }
 
+
+    /// Searches official YouTube Music albums matching `query` (reusing `albumsSearchParams` & `collectAlbumItems`).
+    func searchAlbums(query: String, limit: Int = 6) async -> [YouTubeCollectionItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let json = try? await postWebRemix(
+                  endpoint: "search",
+                  body: ["query": trimmed, "params": Self.albumsSearchParams]
+              ) else { return [] }
+        var candidates: [YouTubeCollectionItem] = []
+        Self.collectAlbumItems(in: json, into: &candidates)
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.browseId).inserted }.prefix(limit).map { $0 }
+    }
+
     func searchAll(query: String) async throws -> YouTubeSearchResult {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return YouTubeSearchResult(artists: [], tracks: []) }
@@ -1318,16 +1334,64 @@ final class YouTubeMusicService: ObservableObject {
 
     private var audioOnlyIdCache: [String: String] = [:]
 
+
+    // MARK: - Collection / Album Tracks Cache (instant reopen + offline resilience)
+
+    private var collectionTracksCache: [String: [PlayableTrack]] = [:]
+    private var collectionTracksOrder: [String] = []
+    private let collectionTracksCacheKey = "bm.ytCollectionTracksCache.v1"
+    private var didLoadCollectionTracksCache = false
+
+    private func loadCollectionTracksCacheIfNeeded() {
+        guard !didLoadCollectionTracksCache else { return }
+        didLoadCollectionTracksCache = true
+        guard let data = UserDefaults.standard.data(forKey: collectionTracksCacheKey),
+              let decoded = try? JSONDecoder().decode([String: [PlayableTrack]].self, from: data) else { return }
+        collectionTracksCache = decoded
+        collectionTracksOrder = Array(decoded.keys)
+    }
+
+    func cachedCollectionTracks(for browseId: String) -> [PlayableTrack]? {
+        loadCollectionTracksCacheIfNeeded()
+        guard let cached = collectionTracksCache[browseId], !cached.isEmpty else { return nil }
+        return cached
+    }
+
+    private func storeCollectionTracksCache(_ tracks: [PlayableTrack], for browseId: String) {
+        guard !tracks.isEmpty, !browseId.isEmpty else { return }
+        loadCollectionTracksCacheIfNeeded()
+        collectionTracksCache[browseId] = tracks
+        collectionTracksOrder.removeAll { $0 == browseId }
+        collectionTracksOrder.append(browseId)
+        while collectionTracksOrder.count > 40 {
+            let evicted = collectionTracksOrder.removeFirst()
+            collectionTracksCache.removeValue(forKey: evicted)
+        }
+        if let data = try? JSONEncoder().encode(collectionTracksCache) {
+            UserDefaults.standard.set(data, forKey: collectionTracksCacheKey)
+        }
+    }
+
     func fetchCollectionTracks(
         browseId: String,
         fallbackTitle: String,
         fallbackArtist: String,
         fallbackCover: URL?
     ) async throws -> [PlayableTrack] {
-        let json = try await postWebRemix(endpoint: "browse", body: ["browseId": browseId])
+        var json = try await postWebRemix(endpoint: "browse", body: ["browseId": browseId])
         var trackToArtist: [String: String] = [:]
         var nameToBrowse: [String: String] = [:]
-        let rawTracks = Self.extractTracks(from: json, artistByTrack: &trackToArtist, artistByName: &nameToBrowse)
+        var rawTracks = Self.extractTracks(from: json, artistByTrack: &trackToArtist, artistByName: &nameToBrowse)
+        if rawTracks.isEmpty {
+            // Brief retry on transient empty browse response from YouTube Music
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if let retryJSON = try? await postWebRemix(endpoint: "browse", body: ["browseId": browseId]) {
+                json = retryJSON
+                trackToArtist.removeAll()
+                nameToBrowse.removeAll()
+                rawTracks = Self.extractTracks(from: retryJSON, artistByTrack: &trackToArtist, artistByName: &nameToBrowse)
+            }
+        }
         let videoTypes = Self.extractVideoTypes(from: json)
         let baseTracks = rawTracks.map { t in
             PlayableTrack(
@@ -1341,13 +1405,17 @@ final class YouTubeMusicService: ObservableObject {
                 year: t.year,
                 duration: t.duration,
                 coverURL: fallbackCover ?? t.coverURL,
-                thumbURL: fallbackCover ?? t.thumbURL
+                thumbURL: fallbackCover ?? t.thumbURL,
+                isExplicit: t.isExplicit
             )
         }
 
         let isAlbum = browseId.hasPrefix("MPREb_") || browseId.hasPrefix("OLAK5uy_")
         guard isAlbum else {
             recordArtistLinks(trackToArtist, byName: nameToBrowse)
+            if !baseTracks.isEmpty {
+                storeCollectionTracksCache(baseTracks, for: browseId)
+            }
             return baseTracks
         }
 
@@ -1379,6 +1447,9 @@ final class YouTubeMusicService: ObservableObject {
         }
 
         recordArtistLinks(trackToArtist, byName: nameToBrowse)
+        if !indexed.isEmpty {
+            storeCollectionTracksCache(indexed, for: browseId)
+        }
         return indexed
     }
 
@@ -2429,6 +2500,7 @@ final class YouTubeMusicService: ObservableObject {
 
         let hdCover = extractBestThumbnail(from: item["thumbnail"], size: 1200)
         let crispThumb = extractBestThumbnail(from: item["thumbnail"], size: 544)
+        let explicit = hasExplicitBadge(in: item)
         return PlayableTrack(
             id: "yt_\(vid)",
             code: "yt",
@@ -2440,7 +2512,8 @@ final class YouTubeMusicService: ObservableObject {
             year: nil,
             duration: duration,
             coverURL: hdCover,
-            thumbURL: crispThumb
+            thumbURL: crispThumb,
+            isExplicit: explicit ? true : nil
         )
     }
 
@@ -2486,6 +2559,7 @@ final class YouTubeMusicService: ObservableObject {
         let hdCover = extractBestThumbnail(from: item["thumbnailRenderer"], size: 1200)
         let crispThumb = extractBestThumbnail(from: item["thumbnailRenderer"], size: 544)
 
+        let explicit = hasExplicitBadge(in: item)
         return PlayableTrack(
             id: "yt_\(vid)",
             code: "yt",
@@ -2497,7 +2571,8 @@ final class YouTubeMusicService: ObservableObject {
             year: nil,
             duration: 0,
             coverURL: hdCover,
-            thumbURL: crispThumb
+            thumbURL: crispThumb,
+            isExplicit: explicit ? true : nil
         )
     }
 
@@ -2510,7 +2585,8 @@ final class YouTubeMusicService: ObservableObject {
               let title = textFromRuns(item["title"]), !title.isEmpty else { return nil }
         let subtitle = textFromRuns(item["subtitle"]) ?? ""
         let cover = extractBestThumbnail(from: item["thumbnailRenderer"])
-        return YouTubeCollectionItem(id: bid, title: title, subtitle: subtitle, browseId: bid, coverURL: cover)
+        let explicit = hasExplicitBadge(in: item)
+        return YouTubeCollectionItem(id: bid, title: title, subtitle: subtitle, browseId: bid, coverURL: cover, isExplicit: explicit ? true : nil)
     }
 
     private static func parseArtistTwoRowItem(_ node: Any) -> YouTubeArtistRef? {
@@ -2629,6 +2705,22 @@ final class YouTubeMusicService: ObservableObject {
         }
         guard let v = parsed, v.isFinite, v > 0 else { return nil }
         return v
+    }
+
+    private static func hasExplicitBadge(in item: [String: Any]) -> Bool {
+        for key in ["badges", "subtitleBadges"] {
+            if let badges = item[key] as? [[String: Any]] {
+                for b in badges {
+                    if let renderer = b["musicInlineBadgeRenderer"] as? [String: Any],
+                       let icon = renderer["icon"] as? [String: Any],
+                       let iconType = icon["iconType"] as? String,
+                       iconType == "MUSIC_EXPLICIT_BADGE" {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private static func parseDuration(_ text: String) -> Double? {

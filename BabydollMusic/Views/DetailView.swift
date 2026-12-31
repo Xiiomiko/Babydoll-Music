@@ -53,11 +53,20 @@ struct DetailView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            DynamicAmbientBackground(
-                url: heroCoverURL,
-                isAnimating: true,
-                tuning: useExpandedHero ? cal.albumAnimated : cal.albumNormal
-            )
+            Group {
+                if useExpandedHero {
+                    ArtistSolidBottomBackground(
+                        imageURL: heroCoverURL,
+                        videoURL: userStore.animatedArtworkMode != .off ? animatedHeroURL : nil
+                    )
+                } else {
+                    DynamicAmbientBackground(
+                        url: heroCoverURL,
+                        isAnimating: true,
+                        tuning: cal.albumNormal
+                    )
+                }
+            }
             .overlay(
                 Color.black.opacity(useExpandedHero ? heroTuning.ambientDim : 0.0)
                     .allowsHitTesting(false)
@@ -78,15 +87,16 @@ struct DetailView: View {
 
                         VStack(spacing: 4) {
                             Text(node.displayTitle)
-                                .font(.system(size: 28, weight: .bold))
+                                .font(.system(size: 24, weight: .bold))
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(heroTuning.textShadowOpacity), radius: CGFloat(heroTuning.textShadowRadius), x: 0, y: 2)
+                                .blendMode(.plusLighter)
                                 .padding(.horizontal, 20)
 
                             Text("Ariana Grande")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.76))
+                                .font(.system(size: 18, weight: .regular))
+                                .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(heroTuning.textShadowOpacity * 0.75), radius: CGFloat(heroTuning.textShadowRadius * 0.6), x: 0, y: 1)
                                 .blendMode(.plusLighter)
 
@@ -133,11 +143,12 @@ struct DetailView: View {
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.26), radius: 10, x: 0, y: 2)
+                                .blendMode(.plusLighter)
                                 .padding(.horizontal, 20)
 
                             Text("Ariana Grande")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.84))
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(.white)
                                 .shadow(color: .black.opacity(0.20), radius: 8, x: 0, y: 1)
                                 .blendMode(.plusLighter)
 
@@ -197,7 +208,7 @@ struct DetailView: View {
                         VStack(spacing: 12) {
                             ZStack(alignment: .bottomTrailing) {
                                 Text(descriptionText)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.56))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
@@ -208,8 +219,8 @@ struct DetailView: View {
                                             LinearGradient(
                                                 stops: [
                                                     .init(color: .black, location: 0.0),
-                                                    .init(color: .black, location: 0.78),
-                                                    .init(color: .clear, location: 0.88),
+                                                    .init(color: .black, location: 0.84),
+                                                    .init(color: .clear, location: 0.90),
                                                     .init(color: .clear, location: 1.0)
                                                 ],
                                                 startPoint: .leading,
@@ -220,7 +231,7 @@ struct DetailView: View {
                                     .blendMode(.plusLighter)
 
                                 Text(userStore.t("MÁS", "MORE", "MAIS"))
-                                    .font(.system(size: 13, weight: .bold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.leading, 6)
                             }
@@ -299,7 +310,7 @@ struct DetailView: View {
                                 .padding(.bottom, 4)
                         }
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(directTracks.enumerated()), id: \.element.id) { idx, track in
+                            ForEach(Array(directTracks.enumerated()), id: \.offset) { idx, track in
                                 TrackRowView(
                                     track: track,
                                     indexNumber: idx + 1,

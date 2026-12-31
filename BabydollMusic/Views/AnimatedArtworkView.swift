@@ -560,7 +560,7 @@ private struct LoopingArtworkVideoView: UIViewRepresentable {
                 activeItem.preferredPeakBitRate = 0
                 activeItem.preferredPeakBitRateForExpensiveNetworks = 0
                 activeItem.preferredMaximumResolution = .zero
-                activeItem.startsOnFirstEligibleVariant = false
+                activeItem.startsOnFirstEligibleVariant = true
                 self.itemStatusObservation = activeItem.observe(\.status, options: [.new]) { [weak self] observed, _ in
                     guard let self, observed.status == .failed, !self.didRetryOnce else { return }
                     guard let retryURL = self.currentURL, self.wantsPlay else { return }
@@ -634,17 +634,11 @@ private struct LoopingArtworkVideoView: UIViewRepresentable {
             if let localMP4 = LockScreenAnimatedArtworkCache.cachedMP4URLSync(for: url) {
                 startPlayback(playableURL: localMP4, originalURL: url)
             } else if url.isFileURL == false && url.absoluteString.lowercased().contains(".m3u8") {
-                if let cachedBest = HLSQualitySelector.cachedBestURL(for: url) {
-                    startPlayback(playableURL: cachedBest, originalURL: url)
-                } else {
-                    Task.detached(priority: .userInitiated) { [weak self] in
-                        let bestURL = await HLSQualitySelector.bestVariantURL(for: url)
-                        await MainActor.run { [weak self] in
-                            self?.startPlayback(playableURL: bestURL, originalURL: url)
-                        }
-                    }
-                }
-                // Cache HLS stream as local MP4 in background so reopening this artist is instant
+                // Start immediately with cached variant or master playlist so first frame renders ASAP
+                // without waiting for an extra manifest roundtrip.
+                let immediateURL = HLSQualitySelector.cachedBestURL(for: url) ?? url
+                startPlayback(playableURL: immediateURL, originalURL: url)
+                // Cache HLS stream as local MP4 in background so reopening this album/artist is instant
                 Task.detached(priority: .utility) {
                     _ = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: url)
                 }
@@ -659,13 +653,15 @@ private struct LoopingArtworkVideoView: UIViewRepresentable {
             looper = nil
             player.removeAllItems()
 
+            let isLocal = playableURL.isFileURL
+            player.automaticallyWaitsToMinimizeStalling = !isLocal
             let asset = ArtworkVideoAssetCache.shared.asset(for: playableURL)
             let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 1.0
+            item.preferredForwardBufferDuration = isLocal ? 0 : 4.0
             item.preferredPeakBitRate = 0
             item.preferredPeakBitRateForExpensiveNetworks = 0
             item.preferredMaximumResolution = .zero
-            item.startsOnFirstEligibleVariant = false
+            item.startsOnFirstEligibleVariant = !isLocal
             item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
 
             let looper = AVPlayerLooper(player: player, templateItem: item)
