@@ -1039,24 +1039,28 @@ struct NowPlayingView: View {
                                 Spacer(minLength: 14)
 
                                 let artAdj = SavedLayout.adjustment(for: "np.artwork")
+                                let heroSlotSide = artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale)
                                 let isVideoHero = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue)
-                                Color.clear
-                                    .frame(
-                                        width: isVideoHero ? outerGeo.size.width : (artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale)),
-                                        height: isVideoHero ? (outerGeo.size.width * 9.0 / 16.0) : (artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale))
-                                    )
-                                    .matchedGeometryEffect(id: "big", in: artworkNS)
-                                    .offset(
-                                        x: isVideoHero ? 0 : CGFloat(artAdj.dx),
-                                        y: isVideoHero ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(artAdj.dy))
-                                    )
-                                    .inspectableLayoutAnchor(id: "np.artwork", label: "NowPlaying · Portada", screen: "NowPlaying")
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        guard !showQueue && !showLyrics else { return }
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        player.togglePlayPause()
-                                    }
+                                ZStack {
+                                    Color.clear
+                                        .frame(
+                                            width: isVideoHero ? outerGeo.size.width : heroSlotSide,
+                                            height: isVideoHero ? (outerGeo.size.width * 9.0 / 16.0) : heroSlotSide
+                                        )
+                                        .matchedGeometryEffect(id: "big", in: artworkNS)
+                                        .offset(
+                                            x: isVideoHero ? 0 : CGFloat(artAdj.dx),
+                                            y: isVideoHero ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(artAdj.dy))
+                                        )
+                                        .inspectableLayoutAnchor(id: "np.artwork", label: "NowPlaying · Portada", screen: "NowPlaying")
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            guard !showQueue && !showLyrics else { return }
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            player.togglePlayPause()
+                                        }
+                                }
+                                .frame(width: outerGeo.size.width, height: heroSlotSide)
 
                                 Spacer(minLength: 20)
 
@@ -1162,6 +1166,7 @@ struct NowPlayingView: View {
                                     Text(formatSpeedLabel(player.playbackRate))
                                         .font(.system(size: 14.5, weight: .semibold, design: .rounded))
                                         .foregroundStyle(.white.opacity(showSpeedPopover ? 1.0 : 0.88))
+                                        .blendMode(cal.iconsBlend.blendMode)
                                         .frame(width: 44, height: 40)
                                 }
                                 .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.88))
@@ -1182,6 +1187,7 @@ struct NowPlayingView: View {
                                 Image(systemName: "backward.fill")
                                     .font(.system(size: 32, weight: .semibold))
                                     .foregroundStyle(.white)
+                                    .blendMode(cal.iconsBlend.blendMode)
                                     .frame(width: 48, height: 48)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.84))
@@ -1201,6 +1207,7 @@ struct NowPlayingView: View {
                                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                                             .font(.system(size: 46, weight: .semibold))
                                             .foregroundStyle(.white)
+                                            .blendMode(cal.iconsBlend.blendMode)
                                             .contentTransition(.symbolEffect(.replace))
                                     }
                                 }
@@ -1216,6 +1223,7 @@ struct NowPlayingView: View {
                                 Image(systemName: "forward.fill")
                                     .font(.system(size: 32, weight: .semibold))
                                     .foregroundStyle(.white)
+                                    .blendMode(cal.iconsBlend.blendMode)
                                     .frame(width: 48, height: 48)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.84))
@@ -1226,6 +1234,7 @@ struct NowPlayingView: View {
                                 Image(systemName: player.sleepTimerMinutes != 0 ? "moon.zzz.fill" : "moon.zzz")
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(Color.white.opacity(player.sleepTimerMinutes != 0 ? 1.0 : 0.82))
+                                    .blendMode(cal.iconsBlend.blendMode)
                                     .frame(width: 44, height: 40)
                                     .overlay {
                                         Menu {
@@ -1264,9 +1273,11 @@ struct NowPlayingView: View {
                                             }
                                         } label: {
                                             Color.clear
-                                                .frame(width: 44, height: 40)
+                                                .frame(width: 40, height: 40)
+                                                .clipShape(Circle())
                                                 .contentShape(Circle())
                                         }
+                                        .buttonStyle(.plain)
                                         .menuIndicator(.hidden)
                                     }
                                     .accessibilityLabel(userStore.t("Temporizador de sueño", "Sleep timer", "Temporizador de sono"))
@@ -1274,7 +1285,6 @@ struct NowPlayingView: View {
                         }
                         .padding(.horizontal, showVideoExtras ? 24 : 0)
                         .opacity(cal.transportOpacity)
-                        .blendMode(cal.iconsBlend.blendMode)
                         .offset(y: -10.0)
                         .inspectableLayout(id: "np.controls", label: "NowPlaying · Controles", screen: "NowPlaying")
                         .padding(.bottom, 42)
