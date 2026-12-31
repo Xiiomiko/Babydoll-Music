@@ -4,6 +4,7 @@ import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var ytDownloader = YouTubeDirectDownloader.shared
     @EnvironmentObject private var catalog: CatalogService
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var eqManager = EqualizerManager.shared
@@ -300,6 +301,34 @@ struct SettingsView: View {
 
                 // 6. Comunidad y descargas
                 Section(userStore.t("Comunidad y descargas", "Community & Downloads", "Comunidade e downloads")) {
+                    Button {
+                        ytDownloader.pickFolder()
+                    } label: {
+                        HStack {
+                            Label(
+                                userStore.t("Carpeta de descargas", "Downloads Folder", "Pasta de downloads"),
+                                systemImage: "folder"
+                            )
+                            Spacer()
+                            Text(ytDownloader.savedFolderName ?? userStore.t("Elegir", "Choose", "Escolher"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    if ytDownloader.savedFolderName != nil {
+                        Button(role: .destructive) {
+                            ytDownloader.clearFolder()
+                        } label: {
+                            Label(
+                                userStore.t("Restablecer carpeta de descargas", "Reset Downloads Folder", "Redefinir pasta de downloads"),
+                                systemImage: "folder.badge.minus"
+                            )
+                        }
+                        .tint(.red)
+                    }
+
                     Button {
                         openURL(AppConfig.channelURL)
                     } label: {

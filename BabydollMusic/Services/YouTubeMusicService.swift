@@ -1,5 +1,8 @@
+import AVFoundation
 import Foundation
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Dual Source Mode
 
@@ -424,6 +427,9 @@ final class YouTubeMusicService: ObservableObject {
     @Published private(set) var recentSearchItems: [YouTubeRecentSearchEntry] = []
     @Published private(set) var savedVideos: [PlayableTrack] = []
     @Published private(set) var videoPublishDates: [String: String] = [:]
+    private var videoDescriptions: [String: String] = [:]
+    private var videoChannels: [String: String] = [:]
+    private var artistVideosCache: [String: [PlayableTrack]] = [:]
     @Published private(set) var followedArtists: [YouTubeArtistRef] = []
     @Published private(set) var homeShelves: [YouTubeShelf] = []
     @Published private(set) var isLoadingHome = false
@@ -1373,12 +1379,32 @@ final class YouTubeMusicService: ObservableObject {
         var trackToArtist: [String: String] = [:]
         var nameToBrowse: [String: String] = [:]
         var albumToTrack: [String: String] = [:]
-        let raw = Self.extractTracks(
+        var raw = Self.extractTracks(
             from: json,
             artistByTrack: &trackToArtist,
             artistByName: &nameToBrowse,
             albumByTrack: &albumToTrack
         )
+        var continuation = Self.extractContinuationToken(from: json)
+        var seenTokens = Set<String>()
+        var pagesFetched = 1
+        let maxPages = limit > 20 ? 3 : 1
+        while pagesFetched < maxPages, raw.count < limit + 15, let token = continuation, !token.isEmpty, seenTokens.insert(token).inserted {
+            guard let nextJSON = try? await postWebRemix(
+                endpoint: "search",
+                body: ["continuation": token]
+            ) else { break }
+            let nextRaw = Self.extractTracks(
+                from: nextJSON,
+                artistByTrack: &trackToArtist,
+                artistByName: &nameToBrowse,
+                albumByTrack: &albumToTrack
+            )
+            if nextRaw.isEmpty { break }
+            raw.append(contentsOf: nextRaw)
+            continuation = Self.extractContinuationToken(from: nextJSON)
+            pagesFetched += 1
+        }
         recordArtistLinks(trackToArtist, byName: nameToBrowse, albumByTrack: albumToTrack)
 
         let qLow = Self.normalizeFilterText(trimmed)
@@ -1464,7 +1490,6 @@ final class YouTubeMusicService: ObservableObject {
         let t = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !a.isEmpty else { return [] }
 
-        let aKey = Self.normalizeArtistKey(a)
         let albumLow = Self.normalizeFilterText(t)
         let isLiveAlbum = albumLow.range(of: #"\b(live|en vivo|tour|concert|unplugged|session|sessions)\b"#, options: .regularExpression) != nil
         let albumMentionsTV = albumLow.contains("snl") || albumLow.contains("tiny desk") || albumLow.contains("mtv")
@@ -1488,7 +1513,7 @@ final class YouTubeMusicService: ObservableObject {
         var queries: [String] = []
         if isLiveAlbum {
             if !t.isEmpty { queries.append("\(a) \(t)") }
-            for tr in trackTitles.prefix(5) {
+            for tr in trackTitles.prefix(6) {
                 let base = Self.normalizeVideoBaseTitle(tr)
                 if !base.isEmpty {
                     let q = "\(a) \(base) live"
@@ -1496,11 +1521,15 @@ final class YouTubeMusicService: ObservableObject {
                 }
             }
         } else {
-            if !t.isEmpty { queries.append("\(a) \(t) official video") }
-            for tr in trackTitles.prefix(5) {
+            if !t.isEmpty {
+                queries.append("\(a) \(t)")
+                queries.append("\(a) \(t) behind the scenes")
+                queries.append("\(a) \(t) short film")
+            }
+            for tr in trackTitles.prefix(6) {
                 let trimmed = tr.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    let q = "\(a) \(trimmed) official video"
+                    let q = "\(a) \(trimmed)"
                     if !queries.contains(q) { queries.append(q) }
                 }
             }
@@ -1512,7 +1541,7 @@ final class YouTubeMusicService: ObservableObject {
             for q in queries {
                 group.addTask { [weak self] in
                     guard let self else { return [] }
-                    return await self.searchVideos(query: q, limit: 10)
+                    return await self.searchVideos(query: q, limit: 12)
                 }
             }
             for await batch in group {
@@ -1525,6 +1554,13 @@ final class YouTubeMusicService: ObservableObject {
             "stephen colbert", "late show", "tiny desk", "graham norton",
             "kimmel", "bbc radio", "live lounge", "npr"
         ]
+        let companionKeywords = [
+            "behind the scenes", "making of", "short film", "visualizer", "visualiser",
+            "teaser", "trailer", "detras de escenas", "cortometraje", "official video",
+            "music video", "lyric video", "vevo"
+        ]
+        let versionQualifiers = ["extended", "remix", "acoustic", "a cappella", "acapella", "demo"]
+        let rawTrackLows = trackTitles.map { Self.normalizeFilterText($0) }
 
         var seen = Set<String>()
         let unique = gathered.filter { seen.insert($0.id).inserted }
@@ -1532,76 +1568,107 @@ final class YouTubeMusicService: ObservableObject {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { $0.count >= 4 && !["the", "live", "album", "tour", "deluxe", "edition", "expanded", "with", "from"].contains($0) }
 
-        let matched = unique.filter { v in
-            guard Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: a) else { return false }
-
+        // Pre-filter obvious mismatches before calling player metadata for exact publishDate & description
+        let candidates = unique.filter { v in
             let vLow = Self.normalizeFilterText(v.title)
             let videoIsLive = vLow.range(of: #"\b(live|en vivo|tour|concert|unplugged)\b"#, options: .regularExpression) != nil
             let videoIsTV = tvKeywords.contains { vLow.contains($0) }
-
-            // Strict live vs studio separation
             if isLiveAlbum {
                 guard videoIsLive else { return false }
                 if !albumMentionsTV && videoIsTV { return false }
             } else {
-                // Studio albums must NOT pull in Live/Tour performance videos (those belong on the Live album)
                 if videoIsLive { return false }
             }
-
-            // Universal version-qualifier guard: don't leak (extended), (remix), (acoustic), (a cappella), (demo)
-            // videos onto an album edition whose tracklist does not contain that version.
-            let versionQualifiers = ["extended", "remix", "acoustic", "a cappella", "acapella", "demo"]
-            let rawTrackLows = trackTitles.map { Self.normalizeFilterText($0) }
             for qWord in versionQualifiers {
                 if vLow.contains(qWord) && !albumLow.contains(qWord) {
-                    let trackHasQualifier = rawTrackLows.contains { $0.contains(qWord) }
-                    if !trackHasQualifier { return false }
+                    if !rawTrackLows.contains(where: { $0.contains(qWord) }) { return false }
                 }
             }
-
             let vBase = Self.normalizeVideoBaseTitle(v.title)
             guard !vBase.isEmpty else { return false }
-
             let matchesTrack = !trackNorms.isEmpty && trackNorms.contains { tn in
                 vBase == tn || (tn.count >= 4 && vBase.contains(tn))
             }
             let matchesSubtitle = !subtitleParts.isEmpty && subtitleParts.contains(where: { vBase == $0 || vBase.contains($0) })
             let matchesAlbumTitle = albumNorm.count >= 3 && (vBase == albumNorm || vLow.contains(albumNorm))
-            let matchesCoreTokens = coreAlbumTokens.count >= 1 && coreAlbumTokens.allSatisfy { vLow.contains($0) }
+            let matchesCoreTokens = !coreAlbumTokens.isEmpty && coreAlbumTokens.allSatisfy { vLow.contains($0) }
+            return matchesTrack || matchesSubtitle || matchesAlbumTitle || matchesCoreTokens
+        }
 
-            // Date / Era guard: videos must start from the album's release year onward,
-            // allowing up to 1 year prior ONLY for matching album tracks / lead singles.
+        // Fetch real publish dates, descriptions, and owner channel names so era/album checks are reliable
+        await fetchMissingVideoDates(for: candidates, requireDescription: true)
+
+        let scored: [(video: PlayableTrack, score: Int, sortKey: String)] = candidates.compactMap { v in
+            let channelName = videoChannels[v.msgID] ?? ""
+            let artistOK = Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: a)
+                || (!channelName.isEmpty && Self.isOfficialArtistMatch(videoArtist: channelName, targetArtist: a))
+            guard artistOK else { return nil }
+
+            let vLow = Self.normalizeFilterText(v.title)
+            let vBase = Self.normalizeVideoBaseTitle(v.title)
+            let descLow = Self.normalizeFilterText(videoDescriptions[v.msgID] ?? "")
+
+            let matchesExactTrack = !trackNorms.isEmpty && trackNorms.contains { vBase == $0 }
+            let matchesPartialTrack = !trackNorms.isEmpty && trackNorms.contains { $0.count >= 4 && vBase.contains($0) }
+            let matchesSubtitle = !subtitleParts.isEmpty && subtitleParts.contains(where: { vBase == $0 || vLow.contains($0) })
+            let matchesAlbumTitle = albumNorm.count >= 3 && (vBase == albumNorm || vLow.contains(albumNorm))
+            let matchesCoreTokens = !coreAlbumTokens.isEmpty && coreAlbumTokens.allSatisfy { vLow.contains($0) }
+            let descMentionsAlbum = (albumNorm.count >= 4 && descLow.contains(albumNorm))
+                || subtitleParts.contains(where: { $0.count >= 5 && descLow.contains($0) })
+            let isCompanion = companionKeywords.contains { vLow.contains($0) }
+
+            let pubISO = videoPublishDates[v.msgID]
+            let pubYear = pubISO.flatMap { Int($0.prefix(4)) } ?? Int(v.year ?? "")
+            let pubMonth = pubISO.flatMap { $0.count >= 7 ? Int($0.dropFirst(5).prefix(2)) : nil }
+
+            // Strict Date / Era verification (blocks e.g. 2024 videos from appearing inside a 2026 album)
             if let ay = targetYearInt {
-                if let vy = Int(v.year ?? "") {
-                    if vy < ay - 1 {
-                        return false
+                if let vy = pubYear {
+                    if vy <= ay - 2 {
+                        return nil
                     }
-                    if vy == ay - 1 && !(matchesTrack || matchesSubtitle || matchesCoreTokens) {
-                        return false
+                    if vy == ay - 1 {
+                        // Only allow late-year pre-release singles (July–Dec of ay-1) that directly tie to this album
+                        let isLatePreRelease = (pubMonth ?? 0) >= 7
+                        if !(descMentionsAlbum || (isLatePreRelease && (matchesExactTrack || matchesSubtitle || matchesAlbumTitle))) {
+                            return nil
+                        }
                     }
-                } else if isLiveAlbum {
-                    // For live/tour albums, reject undated videos unless they explicitly reference this tour/album.
-                    if !(matchesAlbumTitle || matchesSubtitle || matchesCoreTokens) {
-                        return false
+                    if !isLiveAlbum && vy > ay + 1 && !descMentionsAlbum {
+                        return nil
+                    }
+                } else {
+                    // Undated videos require strong explicit album/subtitle/description proof
+                    if !(descMentionsAlbum || matchesAlbumTitle || matchesSubtitle || matchesCoreTokens) {
+                        return nil
                     }
                 }
             }
 
-            if isLiveAlbum {
-                return matchesAlbumTitle || matchesSubtitle || matchesCoreTokens || matchesTrack
+            // Multi-signal confidence score
+            var score = 0
+            if descMentionsAlbum { score += 4 }
+            if matchesExactTrack || matchesAlbumTitle || matchesSubtitle { score += 3 }
+            else if matchesPartialTrack || matchesCoreTokens { score += 2 }
+            if let ay = targetYearInt, let vy = pubYear {
+                if vy == ay { score += 2 }
+                else if vy == ay + 1 { score += 1 }
             }
-            return matchesTrack || matchesSubtitle || matchesAlbumTitle
+            if isCompanion { score += 1 }
+
+            let minScore = isLiveAlbum ? 2 : 3
+            guard score >= minScore else { return nil }
+            return (video: v, score: score, sortKey: videoDateSortKey(for: v))
         }
 
-        let sorted = matched.sorted { lhs, rhs in
-            let ly = Int(lhs.year ?? "") ?? 0
-            let ry = Int(rhs.year ?? "") ?? 0
-            if ly != ry { return ly > ry }
-            let lTour = Self.normalizeFilterText(lhs.title).contains("tour") ? 1 : 0
-            let rTour = Self.normalizeFilterText(rhs.title).contains("tour") ? 1 : 0
+        let sorted = scored.sorted { lhs, rhs in
+            if lhs.sortKey != rhs.sortKey { return lhs.sortKey > rhs.sortKey }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            let lTour = Self.normalizeFilterText(lhs.video.title).contains("tour") ? 1 : 0
+            let rTour = Self.normalizeFilterText(rhs.video.title).contains("tour") ? 1 : 0
             return lTour > rTour
         }
-        return Array(sorted.prefix(limit))
+        return Array(sorted.prefix(limit).map(\.video))
     }
 
 
@@ -1640,36 +1707,44 @@ final class YouTubeMusicService: ObservableObject {
         return ""
     }
 
-    func fetchMissingVideoDates(for videos: [PlayableTrack]) async {
-        let missingIDs = Array(Set(videos.map(\.msgID).filter { !$0.isEmpty && videoPublishDates[$0] == nil }))
+    func fetchMissingVideoDates(for videos: [PlayableTrack], requireDescription: Bool = false) async {
+        let missingIDs = Array(Set(videos.map(\.msgID).filter {
+            !$0.isEmpty && (videoPublishDates[$0] == nil || (requireDescription && videoDescriptions[$0] == nil))
+        }))
         guard !missingIDs.isEmpty else { return }
         let apiKey = await YouTubeConfigStore.shared.apiKey
-        var fetched: [String: String] = [:]
+        var fetchedDates: [String: String] = [:]
         // Batch up to 6 concurrent lookups to keep load fast and avoid rate limits
         let chunkSize = 6
         var idx = 0
         while idx < missingIDs.count {
             let slice = Array(missingIDs[idx..<min(idx + chunkSize, missingIDs.count)])
             idx += chunkSize
-            let batch = await withTaskGroup(of: (String, String?).self) { group in
+            let batch = await withTaskGroup(of: (String, String?, String?, String?).self) { group in
                 for vid in slice {
                     group.addTask {
-                        let dateStr = await self.fetchSingleVideoPublishDate(videoId: vid, apiKey: apiKey)
-                        return (vid, dateStr)
+                        let meta = await self.fetchVideoMetadata(videoId: vid, apiKey: apiKey)
+                        return (vid, meta.publishDate, meta.description, meta.channelName)
                     }
                 }
-                var out: [(String, String?)] = []
-                for await pair in group { out.append(pair) }
+                var out: [(String, String?, String?, String?)] = []
+                for await item in group { out.append(item) }
                 return out
             }
-            for (vid, dateStr) in batch {
+            for (vid, dateStr, desc, channel) in batch {
                 if let dateStr, !dateStr.isEmpty {
-                    fetched[vid] = dateStr
+                    fetchedDates[vid] = dateStr
+                }
+                if let desc {
+                    videoDescriptions[vid] = desc
+                }
+                if let channel, !channel.isEmpty {
+                    videoChannels[vid] = channel
                 }
             }
         }
-        guard !fetched.isEmpty else { return }
-        for (k, v) in fetched {
+        guard !fetchedDates.isEmpty else { return }
+        for (k, v) in fetchedDates {
             videoPublishDates[k] = v
         }
         if let data = try? JSONEncoder().encode(videoPublishDates) {
@@ -1677,9 +1752,9 @@ final class YouTubeMusicService: ObservableObject {
         }
     }
 
-    private func fetchSingleVideoPublishDate(videoId: String, apiKey: String) async -> String? {
+    private func fetchVideoMetadata(videoId: String, apiKey: String) async -> (publishDate: String?, description: String?, channelName: String?) {
         guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
-            return nil
+            return (nil, nil, nil)
         }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.httpMethod = "POST"
@@ -1693,18 +1768,36 @@ final class YouTubeMusicService: ObservableObject {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let micro = json["microformat"] as? [String: Any],
-              let renderer = micro["playerMicroformatRenderer"] as? [String: Any] else {
-            return nil
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, nil, nil)
         }
-        if let pub = renderer["publishDate"] as? String, !pub.isEmpty {
-            return String(pub.prefix(10))
+        let micro = json["microformat"] as? [String: Any]
+        let renderer = micro?["playerMicroformatRenderer"] as? [String: Any]
+        let details = json["videoDetails"] as? [String: Any]
+
+        var pubDate: String? = nil
+        if let pub = renderer?["publishDate"] as? String, !pub.isEmpty {
+            pubDate = String(pub.prefix(10))
+        } else if let up = renderer?["uploadDate"] as? String, !up.isEmpty {
+            pubDate = String(up.prefix(10))
         }
-        if let up = renderer["uploadDate"] as? String, !up.isEmpty {
-            return String(up.prefix(10))
+
+        var desc: String? = ""
+        if let d = details?["shortDescription"] as? String {
+            desc = d
+        } else if let dObj = renderer?["description"] as? [String: Any],
+                  let simple = dObj["simpleText"] as? String {
+            desc = simple
         }
-        return nil
+
+        var channel: String? = nil
+        if let owner = renderer?["ownerChannelName"] as? String, !owner.isEmpty {
+            channel = owner
+        } else if let author = details?["author"] as? String, !author.isEmpty {
+            channel = author
+        }
+
+        return (pubDate, desc, channel)
     }
 
     /// Fetches all available official music videos for an artist, merged with their page carousel and sorted newest-first by release year.
@@ -1712,26 +1805,42 @@ final class YouTubeMusicService: ObservableObject {
         let a = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !a.isEmpty else { return seedVideos }
 
-        async let q1 = searchVideos(query: a, limit: limit)
-        async let q2 = searchVideos(query: "\(a) official video", limit: limit)
-        let (r1, r2) = await (q1, q2)
+        let perQueryLimit = max(limit, 40)
+        async let q1 = searchVideos(query: a, limit: perQueryLimit)
+        async let q2 = searchVideos(query: "\(a) vevo", limit: perQueryLimit)
+        async let q3 = searchVideos(query: "\(a) official video", limit: perQueryLimit)
+        async let q4 = searchVideos(query: "\(a) short film", limit: 20)
+        async let q5 = searchVideos(query: "\(a) behind the scenes", limit: 40)
+        async let q6 = searchVideos(query: "\(a) visualizer", limit: 20)
+        async let q7 = searchVideos(query: "\(a) making of", limit: 20)
+        let (r1, r2, r3, r4, r5, r6, r7) = await (q1, q2, q3, q4, q5, q6, q7)
 
-        let strictSeeds = seedVideos.filter { Self.isOfficialArtistMatch(videoArtist: $0.artist, targetArtist: a) }
-        let officialOnly = (r1 + r2).filter { Self.isOfficialArtistMatch(videoArtist: $0.artist, targetArtist: a) }
+        let noiseWords = [
+            "reaction", "unboxing", "tutorial", "karaoke", "instrumental cover",
+            "piano cover", "guitar cover", "dance cover", "tiktok compilation",
+            "edit audio", "sped up", "slowed", "nightcore", "8d audio", "fan made"
+        ]
+        let officialOnly = (r1 + r2 + r3 + r4 + r5 + r6 + r7).filter { v in
+            guard Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: a) else { return false }
+            let tLow = Self.normalizeFilterText(v.title)
+            if noiseWords.contains(where: { tLow.contains($0) }) { return false }
+            return true
+        }
 
+        let cacheKey = Self.normalizeArtistKey(a)
+        let cachedPrior = artistVideosCache[cacheKey] ?? []
         var seen = Set<String>()
         var combined: [PlayableTrack] = []
-        for v in strictSeeds + officialOnly {
+        for v in cachedPrior + seedVideos + officialOnly {
             if seen.insert(v.id).inserted {
                 combined.append(v)
             }
         }
-        return combined.sorted { lhs, rhs in
-            let ly = Int(lhs.year ?? "") ?? 0
-            let ry = Int(rhs.year ?? "") ?? 0
-            if ly != ry { return ly > ry }
-            return false
+        let sorted = sortVideosByDate(combined)
+        if !cacheKey.isEmpty && !sorted.isEmpty {
+            artistVideosCache[cacheKey] = sorted
         }
+        return sorted
     }
 
     /// Searches official YouTube Music albums matching `query` (reusing `albumsSearchParams` & `collectAlbumItems`).
@@ -2165,9 +2274,12 @@ final class YouTubeMusicService: ObservableObject {
                 // Expand carousel previews into the artist's full discography via moreContentButton endpoints
                 async let fullAlbumsTask = fetchArtistFullCollection(endpoint: parsed.albumsMore)
                 async let fullSinglesTask = fetchArtistFullCollection(endpoint: parsed.singlesMore)
-                let (fullAlbums, fullSingles) = await (fullAlbumsTask, fullSinglesTask)
+                async let fullVideosTask = fetchArtistFullVideos(endpoint: parsed.videosMore, artistName: page.name)
+                let (fullAlbums, fullSingles, fullVideos) = await (fullAlbumsTask, fullSinglesTask, fullVideosTask)
                 let mergedAlbums = Self.sortAndDedupeCollections(page.albums + fullAlbums)
                 let mergedSingles = Self.sortAndDedupeCollections(page.singlesAndEPs + fullSingles)
+                var seenVidIDs = Set<String>()
+                let mergedVideos = (page.videos + fullVideos).filter { seenVidIDs.insert($0.id).inserted }
                 let bestLatest = Self.pickLatestRelease(albums: mergedAlbums, singles: mergedSingles)
                 page = YouTubeArtistPage(
                     name: page.name,
@@ -2179,7 +2291,7 @@ final class YouTubeMusicService: ObservableObject {
                     topSongs: page.topSongs,
                     albums: mergedAlbums,
                     singlesAndEPs: mergedSingles,
-                    videos: page.videos,
+                    videos: mergedVideos,
                     similarArtists: page.similarArtists
                 )
                 if !page.topSongs.isEmpty || !page.albums.isEmpty || !page.singlesAndEPs.isEmpty {
@@ -3334,6 +3446,57 @@ final class YouTubeMusicService: ObservableObject {
         return items
     }
 
+    private func fetchArtistFullVideos(endpoint: CollectionBrowseEndpoint?, artistName: String) async -> [PlayableTrack] {
+        guard let endpoint, !endpoint.browseId.isEmpty else { return [] }
+        var body: [String: Any] = ["browseId": endpoint.browseId]
+        if let params = endpoint.params, !params.isEmpty {
+            body["params"] = params
+        }
+        guard let json = try? await postWebRemix(endpoint: "browse", body: body) else {
+            return []
+        }
+        var trackToArtist: [String: String] = [:]
+        var nameToBrowse: [String: String] = [:]
+        var albumToTrack: [String: String] = [:]
+        var raw = Self.extractTracks(
+            from: json,
+            artistByTrack: &trackToArtist,
+            artistByName: &nameToBrowse,
+            albumByTrack: &albumToTrack
+        )
+        var continuation = Self.extractContinuationToken(from: json)
+        var seenTokens = Set<String>()
+        var pagesFetched = 1
+        while pagesFetched < 4, let token = continuation, !token.isEmpty, seenTokens.insert(token).inserted {
+            guard let nextJSON = try? await postWebRemix(
+                endpoint: "browse",
+                body: ["continuation": token]
+            ) else { break }
+            let nextRaw = Self.extractTracks(
+                from: nextJSON,
+                artistByTrack: &trackToArtist,
+                artistByName: &nameToBrowse,
+                albumByTrack: &albumToTrack
+            )
+            if nextRaw.isEmpty { break }
+            raw.append(contentsOf: nextRaw)
+            continuation = Self.extractContinuationToken(from: nextJSON)
+            pagesFetched += 1
+        }
+        recordArtistLinks(trackToArtist, byName: nameToBrowse, albumByTrack: albumToTrack)
+        var seen = Set<String>()
+        return raw.compactMap { v in
+            guard seen.insert(v.id).inserted else { return nil }
+            let resolvedArtist = (v.artist == "YouTube Music" || v.artist.isEmpty) ? artistName : v.artist
+            return PlayableTrack(
+                id: v.id, code: v.code, rawPos: v.rawPos, msgID: v.msgID,
+                title: v.title, artist: resolvedArtist, collectionTitle: "Video musical",
+                year: v.year, duration: v.duration, coverURL: v.coverURL,
+                thumbURL: v.thumbURL, isExplicit: v.isExplicit
+            )
+        }
+    }
+
     private static func collectCollectionTwoRowItems(in node: Any, into results: inout [YouTubeCollectionItem]) {
         if let dict = node as? [String: Any] {
             if let col = parseCollectionTwoRowItem(dict) {
@@ -3427,7 +3590,7 @@ final class YouTubeMusicService: ObservableObject {
         browseId: String,
         artistByTrack: inout [String: String],
         artistByName: inout [String: String]
-    ) -> (page: YouTubeArtistPage, albumsMore: CollectionBrowseEndpoint?, singlesMore: CollectionBrowseEndpoint?) {
+    ) -> (page: YouTubeArtistPage, albumsMore: CollectionBrowseEndpoint?, singlesMore: CollectionBrowseEndpoint?, videosMore: CollectionBrowseEndpoint?) {
         var name = fallbackName
         var bannerURL: URL?
         var description: String?
@@ -3455,6 +3618,7 @@ final class YouTubeMusicService: ObservableObject {
 
         var albumsMore: CollectionBrowseEndpoint?
         var singlesMore: CollectionBrowseEndpoint?
+        var videosMore: CollectionBrowseEndpoint?
 
         var seenSongs = Set<String>()
         var seenVideos = Set<String>()
@@ -3513,10 +3677,12 @@ final class YouTubeMusicService: ObservableObject {
                             if let col = parseCollectionTwoRowItem(entry) { singlesAndEPs.append(col) }
                         }
                     } else if title.contains("video") {
+                        if videosMore == nil {
+                            videosMore = extractMoreBrowseEndpoint(from: basic)
+                        }
                         for entry in items {
                             if let vid = parseTwoRowItem(entry, artistByTrack: &artistByTrack, artistByName: &artistByName), seenVideos.insert(vid.id).inserted {
                                 let resolvedArtist = (vid.artist == "YouTube Music" || vid.artist.isEmpty) ? name : vid.artist
-                                guard Self.isOfficialArtistMatch(videoArtist: resolvedArtist, targetArtist: name) else { continue }
                                 let tagged = PlayableTrack(
                                     id: vid.id, code: vid.code, rawPos: vid.rawPos, msgID: vid.msgID,
                                     title: vid.title, artist: resolvedArtist, collectionTitle: "Video musical",
@@ -3559,7 +3725,7 @@ final class YouTubeMusicService: ObservableObject {
             videos: sortedVideos,
             similarArtists: similarArtists
         )
-        return (page: page, albumsMore: albumsMore, singlesMore: singlesMore)
+        return (page: page, albumsMore: albumsMore, singlesMore: singlesMore, videosMore: videosMore)
     }
 
     private static func extractShelves(
@@ -3944,5 +4110,355 @@ final class YouTubeMusicService: ObservableObject {
         } else {
             return comps[0] * 3600 + comps[1] * 60 + comps[2]
         }
+    }
+}
+
+
+// MARK: - Direct On-Device YouTube Downloader (Zero Render / Zero Cloudflare Bandwidth)
+
+@MainActor
+final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPickerDelegate {
+    static let shared = YouTubeDirectDownloader()
+
+    private let folderBookmarkKey = "bm.yt.downloadFolderBookmark.v1"
+    private let folderNameKey = "bm.yt.downloadFolderName.v1"
+
+    @Published private(set) var savedFolderName: String?
+    @Published private(set) var activeTrackIDs: Set<String> = []
+
+    private var onFolderPicked: ((URL?) -> Void)?
+
+    private override init() {
+        super.init()
+        savedFolderName = UserDefaults.standard.string(forKey: folderNameKey)
+    }
+
+    func isDownloading(_ id: String) -> Bool {
+        activeTrackIDs.contains(id)
+    }
+
+    func pickFolder(completion: ((URL?) -> Void)? = nil) {
+        guard let top = topViewController() else {
+            completion?(nil)
+            return
+        }
+        onFolderPicked = completion
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        top.present(picker, animated: true)
+    }
+
+    func clearFolder() {
+        UserDefaults.standard.removeObject(forKey: folderBookmarkKey)
+        UserDefaults.standard.removeObject(forKey: folderNameKey)
+        savedFolderName = nil
+    }
+
+    nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else {
+            Task { @MainActor in
+                let cb = self.onFolderPicked
+                self.onFolderPicked = nil
+                cb?(nil)
+            }
+            return
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        let bookmarkData = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        if accessed {
+            url.stopAccessingSecurityScopedResource()
+        }
+        let folderName = url.lastPathComponent.isEmpty ? "Archivos" : url.lastPathComponent
+        Task { @MainActor in
+            if let data = bookmarkData {
+                UserDefaults.standard.set(data, forKey: self.folderBookmarkKey)
+                UserDefaults.standard.set(folderName, forKey: self.folderNameKey)
+                self.savedFolderName = folderName
+            } else {
+                self.saveFolderBookmark(url)
+            }
+            let cb = self.onFolderPicked
+            self.onFolderPicked = nil
+            cb?(url)
+        }
+    }
+
+    nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        Task { @MainActor in
+            let cb = self.onFolderPicked
+            self.onFolderPicked = nil
+            cb?(nil)
+        }
+    }
+
+    private func saveFolderBookmark(_ url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        if let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            UserDefaults.standard.set(data, forKey: folderBookmarkKey)
+            let name = url.lastPathComponent.isEmpty ? "Archivos" : url.lastPathComponent
+            UserDefaults.standard.set(name, forKey: folderNameKey)
+            savedFolderName = name
+        }
+    }
+
+    private func resolveSavedFolderURL() -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: folderBookmarkKey) else { return nil }
+        var isStale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
+            clearFolder()
+            return nil
+        }
+        if isStale {
+            saveFolderBookmark(url)
+        }
+        return url
+    }
+
+    private func ensureFolderThenRun(_ action: @escaping () -> Void) {
+        if resolveSavedFolderURL() != nil {
+            action()
+        } else {
+            pickFolder { picked in
+                if picked != nil {
+                    action()
+                }
+            }
+        }
+    }
+
+    func downloadAndShare(track: PlayableTrack) {
+        guard track.code == "yt", !track.msgID.isEmpty else { return }
+        guard !activeTrackIDs.contains(track.id) else { return }
+        ensureFolderThenRun { [weak self] in
+            self?.performTrackDownload(track: track)
+        }
+    }
+
+    private func performTrackDownload(track: PlayableTrack) {
+        guard !activeTrackIDs.contains(track.id) else { return }
+        activeTrackIDs.insert(track.id)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        Task {
+            defer { activeTrackIDs.remove(track.id) }
+            do {
+                let tempURL = try await downloadTrackToTemp(track: track)
+                if let folderURL = resolveSavedFolderURL() {
+                    if let savedName = try? saveToSecurityScopedFolder(fileURL: tempURL, folderURL: folderURL) {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        presentInfoAlert(
+                            title: "Descarga completa",
+                            message: "Se guardó \(savedName) en \(savedFolderName ?? folderURL.lastPathComponent)."
+                        )
+                        return
+                    }
+                }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                presentShareSheet(items: [tempURL])
+            } catch {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                presentErrorAlert(message: error.localizedDescription)
+            }
+        }
+    }
+
+    func downloadAndShareAlbum(tracks: [PlayableTrack], albumTitle: String) {
+        let ytTracks = tracks.filter { $0.code == "yt" && !$0.msgID.isEmpty }
+        guard !ytTracks.isEmpty else { return }
+        let key = "album_\(albumTitle)"
+        guard !activeTrackIDs.contains(key) else { return }
+        ensureFolderThenRun { [weak self] in
+            self?.performAlbumDownload(ytTracks: ytTracks, key: key, albumTitle: albumTitle)
+        }
+    }
+
+    private func performAlbumDownload(ytTracks: [PlayableTrack], key: String, albumTitle: String) {
+        guard !activeTrackIDs.contains(key) else { return }
+        activeTrackIDs.insert(key)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        Task {
+            defer { activeTrackIDs.remove(key) }
+            var tempURLs: [URL] = []
+            for tr in ytTracks {
+                if let url = try? await downloadTrackToTemp(track: tr) {
+                    tempURLs.append(url)
+                }
+            }
+            guard !tempURLs.isEmpty else {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                presentErrorAlert(message: "No se pudo descargar ninguna canción del álbum.")
+                return
+            }
+            if let folderURL = resolveSavedFolderURL() {
+                var savedCount = 0
+                for file in tempURLs {
+                    if (try? saveToSecurityScopedFolder(fileURL: file, folderURL: folderURL)) != nil {
+                        try? FileManager.default.removeItem(at: file)
+                        savedCount += 1
+                    }
+                }
+                if savedCount > 0 {
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    presentInfoAlert(
+                        title: "Álbum descargado",
+                        message: "Se guardaron \(savedCount) de \(ytTracks.count) pistas en \(savedFolderName ?? folderURL.lastPathComponent)."
+                    )
+                    return
+                }
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            presentShareSheet(items: tempURLs)
+        }
+    }
+
+    private func saveToSecurityScopedFolder(fileURL: URL, folderURL: URL) throws -> String {
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+        let dest = folderURL.appendingPathComponent(fileURL.lastPathComponent)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dest.path) {
+            try fm.removeItem(at: dest)
+        }
+        try fm.copyItem(at: fileURL, to: dest)
+        return dest.lastPathComponent
+    }
+
+    private func sanitizeFilename(_ raw: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = raw.components(separatedBy: invalid).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "BabydollDownload" : String(cleaned.prefix(80))
+    }
+
+    private func isHLS(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+    }
+
+    private func downloadRemoteFile(url: URL, userAgent: String, destination: URL) async throws -> URL {
+        var req = URLRequest(url: url, timeoutInterval: 120)
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let (tempURL, resp) = try await URLSession.shared.download(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw URLError(.badServerResponse)
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            try? fm.removeItem(at: destination)
+        }
+        try fm.moveItem(at: tempURL, to: destination)
+        return destination
+    }
+
+    private func downloadTrackToTemp(track: PlayableTrack) async throws -> URL {
+        let stream = try await YouTubeMusicService.shared.resolveStream(videoId: track.msgID)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BabydollDownloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let baseName = sanitizeFilename("\(track.artist) - \(track.title)")
+
+        if track.isMusicVideo {
+            if let muxed = stream.muxedVideoURL, !isHLS(muxed) {
+                let dest = dir.appendingPathComponent("\(baseName).mp4")
+                return try await downloadRemoteFile(
+                    url: muxed,
+                    userAgent: stream.muxedVideoUserAgent ?? stream.userAgent,
+                    destination: dest
+                )
+            }
+            if let videoOnly = stream.videoOnlyURL, !isHLS(videoOnly), !isHLS(stream.url) {
+                let audioTemp = dir.appendingPathComponent("\(UUID().uuidString).m4a")
+                let videoTemp = dir.appendingPathComponent("\(UUID().uuidString).mp4")
+                let finalURL = dir.appendingPathComponent("\(baseName).mp4")
+                defer {
+                    try? FileManager.default.removeItem(at: audioTemp)
+                    try? FileManager.default.removeItem(at: videoTemp)
+                }
+                async let aTask = downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: audioTemp)
+                async let vTask = downloadRemoteFile(url: videoOnly, userAgent: stream.muxedVideoUserAgent ?? stream.userAgent, destination: videoTemp)
+                let (localAudio, localVideo) = try await (aTask, vTask)
+                return try await muxAudioAndVideo(audioURL: localAudio, videoURL: localVideo, outputURL: finalURL)
+            }
+        }
+
+        // Audio-only direct download (.m4a)
+        let dest = dir.appendingPathComponent("\(baseName).m4a")
+        return try await downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: dest)
+    }
+
+    private func muxAudioAndVideo(audioURL: URL, videoURL: URL, outputURL: URL) async throws -> URL {
+        let composition = AVMutableComposition()
+        let videoAsset = AVURLAsset(url: videoURL)
+        let audioAsset = AVURLAsset(url: audioURL)
+
+        let vTracks = try await videoAsset.loadTracks(withMediaType: .video)
+        let aTracks = try await audioAsset.loadTracks(withMediaType: .audio)
+        let vDur = try await videoAsset.load(.duration)
+        let aDur = try await audioAsset.load(.duration)
+        let range = CMTimeRange(start: .zero, duration: min(vDur, aDur))
+
+        if let vSrc = vTracks.first,
+           let vDst = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try vDst.insertTimeRange(range, of: vSrc, at: .zero)
+        }
+        if let aSrc = aTracks.first,
+           let aDst = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try aDst.insertTimeRange(range, of: aSrc, at: .zero)
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            try? fm.removeItem(at: outputURL)
+        }
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough)
+            ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw URLError(.cannotCreateFile)
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = .mp4
+        exporter.shouldOptimizeForNetworkUse = true
+        await exporter.export()
+        if exporter.status == .completed {
+            return outputURL
+        }
+        throw exporter.error ?? URLError(.cannotCreateFile)
+    }
+
+    private func topViewController() -> UIViewController? {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            return nil
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    private func presentShareSheet(items: [Any]) {
+        guard let top = topViewController() else { return }
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let pop = vc.popoverPresentationController {
+            pop.sourceView = top.view
+            pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+        }
+        top.present(vc, animated: true)
+    }
+
+    private func presentInfoAlert(title: String, message: String) {
+        guard let top = topViewController() else { return }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        top.present(alert, animated: true)
+    }
+
+    private func presentErrorAlert(message: String) {
+        guard let top = topViewController() else { return }
+        let alert = UIAlertController(title: "Error al descargar", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        top.present(alert, animated: true)
     }
 }

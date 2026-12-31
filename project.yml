@@ -26,9 +26,16 @@ targets:
     platform: iOS
     sources:
       - path: BabydollMusic
+      - path: Shared
     dependencies:
       - package: LNPopupUI
         product: LNPopupUI-Static
+      - target: BabydollWidget
+        embed: true
+    postBuildScripts:
+      - name: Firmar ad-hoc (App Group)
+        script: sh "$SRCROOT/sign.sh"
+        basedOnDependencyAnalysis: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.babydollmusic.app
@@ -39,3 +46,20 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_PREVIEWS: NO
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        STRIP_INSTALLED_PRODUCT: NO
+  BabydollWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: BabydollWidget
+        excludes: [Info.plist]
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.babydollmusic.app.widget
+        PRODUCT_NAME: BabydollWidget
+        INFOPLIST_FILE: BabydollWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        STRIP_INSTALLED_PRODUCT: NO

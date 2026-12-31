@@ -42,7 +42,23 @@ struct BabydollMusicApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var userStore = UserStore()
     @StateObject private var catalogService = CatalogService()
-    @StateObject private var player = AudioPlayerManager()
+    @StateObject private var player: AudioPlayerManager
+
+    init() {
+        let manager = AudioPlayerManager()
+        _player = StateObject(wrappedValue: manager)
+        WidgetBridge.handler = { action in
+            if action.hasPrefix("jump:"), let index = Int(action.dropFirst(5)) {
+                manager.jumpToQueueIndex(index)
+                return
+            }
+            switch action {
+            case "next": manager.nextTrack()
+            case "previous": manager.previousTrack()
+            default: manager.togglePlayPause()
+            }
+        }
+    }
 
     var body: some Scene {
         WindowGroup {

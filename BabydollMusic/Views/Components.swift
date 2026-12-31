@@ -1919,6 +1919,12 @@ struct TrackMenuContent: View {
                 } label: {
                     Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
                 }
+            } else if track.code == "yt" {
+                Button {
+                    YouTubeDirectDownloader.shared.downloadAndShare(track: track)
+                } label: {
+                    Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
+                }
             }
         }
         .symbolVariant(.fill)

@@ -13,7 +13,9 @@ final class PlaybackClock: ObservableObject {
 final class AudioPlayerManager: ObservableObject {
     let clock = PlaybackClock()
     @Published private(set) var currentTrack: PlayableTrack?
-    @Published private(set) var queue: [PlayableTrack] = []
+    @Published private(set) var queue: [PlayableTrack] = [] {
+        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+    }
     @Published private(set) var currentIndex: Int = 0
 
     // Prefetched next track for instant skipping
@@ -28,7 +30,11 @@ final class AudioPlayerManager: ObservableObject {
     /// Últimas canciones que sonaron (la actual primero): se quedan en caché para volver sin esperar.
     private var recentTrackIDs: [String] = []
     @Published private(set) var isPlaying = false
-    @Published var isVideoModeActive: Bool = true
+    @Published var isVideoModeActive: Bool = true {
+        didSet {
+            UserDefaults.standard.set(isVideoModeActive, forKey: lastVideoModeDefaultsKey)
+        }
+    }
     @Published private(set) var activeVideoPlayer: AVPlayer? = nil
     @Published private(set) var lastVideoDiagnosticNote: String? = nil
     private var separateVideoPlayer: AVPlayer? = nil
@@ -121,6 +127,7 @@ final class AudioPlayerManager: ObservableObject {
     private let lastTrackDefaultsKey = "bm.lastTrack.v1"
     private let lastQueueDefaultsKey = "bm.lastQueue.v1"
     private let lastIndexDefaultsKey = "bm.lastIndex.v1"
+    private let lastVideoModeDefaultsKey = "bm.lastVideoMode.v1"
 
     init() {
         configureAudioSession()
@@ -139,6 +146,7 @@ final class AudioPlayerManager: ObservableObject {
         if let trackData = try? encoder.encode(track) {
             UserDefaults.standard.set(trackData, forKey: lastTrackDefaultsKey)
         }
+        UserDefaults.standard.set(isVideoModeActive, forKey: lastVideoModeDefaultsKey)
         // Save a compact slice of the queue around currentIndex so Next/Prev work immediately after launch
         let maxSaved = 60
         let half = maxSaved / 2
@@ -163,6 +171,14 @@ final class AudioPlayerManager: ObservableObject {
         currentTrack = savedTrack
         duration = savedTrack.duration
         artworkTrackID = savedTrack.id
+        if savedTrack.isMusicVideo {
+            if UserDefaults.standard.object(forKey: lastVideoModeDefaultsKey) != nil {
+                isVideoModeActive = UserDefaults.standard.bool(forKey: lastVideoModeDefaultsKey)
+            } else {
+                isVideoModeActive = true
+            }
+            needsReload = true
+        }
 
         if let queueData = UserDefaults.standard.data(forKey: lastQueueDefaultsKey),
            let savedQueue = try? decoder.decode([PlayableTrack].self, from: queueData),
@@ -374,6 +390,7 @@ final class AudioPlayerManager: ObservableObject {
               sleepTimerMinutes != -1,
               repeatMode != .one,
               let cur = currentTrack,
+              !cur.isMusicVideo,
               crossfadeTriggeredForTrackID != cur.id else { return }
 
         guard player.currentItem?.status == .readyToPlay else { return }
@@ -384,7 +401,8 @@ final class AudioPlayerManager: ObservableObject {
 
         syncCurrentIndex()
         guard let nextIdx = nextAutoIndex(),
-              queue.indices.contains(nextIdx) else { return }
+              queue.indices.contains(nextIdx),
+              !queue[nextIdx].isMusicVideo else { return }
 
         // Solo se mezcla si la siguiente ya está descargada; si no, se reintenta en el próximo aviso
         guard preloadedNextTrackID == queue[nextIdx].id,
@@ -1780,12 +1798,19 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    private func publishWidget() {
+        guard let track = currentTrack else { return }
+        WidgetPublisher.publish(track: track, playing: isPlaying, art: artworkImage,
+                                queue: queue, index: currentIndex)
+    }
+
     private func updateNowPlayingInfo() {
         guard let track = currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             MPNowPlayingInfoCenter.default().playbackState = .stopped
             return
         }
+        publishWidget()
         let effectiveDuration = max(duration > 0 ? duration : track.duration, 0)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,

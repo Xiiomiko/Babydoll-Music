@@ -497,9 +497,11 @@ struct YouTubeHomeView: View {
 
     /// Matches CollectionCardView geometry & visual treatment from Babydoll's original HomeView
     private func compactCard(track: PlayableTrack, width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let cardWidth: CGFloat = track.isMusicVideo ? (width * 16.0 / 9.0).rounded() : width
+        return VStack(alignment: .leading, spacing: 6) {
             CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 14)
-                .frame(width: width, height: width)
+                .frame(width: cardWidth, height: width)
+                .clipped()
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(.white.opacity(0.07), lineWidth: 0.5)
@@ -523,7 +525,7 @@ struct YouTubeHomeView: View {
                     .lineLimit(1)
             }
         }
-        .frame(width: width, alignment: .leading)
+        .frame(width: cardWidth, alignment: .leading)
     }
 
     @ViewBuilder
@@ -547,6 +549,18 @@ struct YouTubeHomeView: View {
             player.appendToQueue(track)
         } label: {
             Label(userStore.t("Agregar a la cola", "Add to Queue", "Adicionar à fila"), systemImage: "text.append")
+        }
+        if track.code == "yt" {
+            Button {
+                YouTubeDirectDownloader.shared.downloadAndShare(track: track)
+            } label: {
+                Label(
+                    track.isMusicVideo
+                        ? userStore.t("Descargar video", "Download Video", "Baixar vídeo")
+                        : userStore.t("Descargar", "Download", "Baixar"),
+                    systemImage: "arrow.down.circle"
+                )
+            }
         }
         if let shareURL = track.shareableURL {
             ShareLink(item: shareURL, message: Text("\(track.title) — \(track.artist)")) {
@@ -1123,7 +1137,10 @@ struct YouTubeArtistView: View {
                         }
                     }
 
-                    let artistVideosList = fallbackArtistVideos.count > page.videos.count ? fallbackArtistVideos : page.videos
+                    let artistVideosList: [PlayableTrack] = {
+                        var seen = Set<String>()
+                        return (page.videos + fallbackArtistVideos).filter { seen.insert($0.id).inserted }
+                    }()
                     if !artistVideosList.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             NavigationLink {
@@ -1133,17 +1150,7 @@ struct YouTubeArtistView: View {
                                     videos: artistVideosList
                                 )
                             } label: {
-                                HStack(spacing: 0) {
-                                    artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"), showChevron: false)
-                                    HStack(spacing: 3) {
-                                        Text(userStore.t("Ver todo", "See All", "Ver tudo"))
-                                            .font(.system(size: 13.5, weight: .semibold))
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                    }
-                                    .foregroundStyle(.white.opacity(0.65))
-                                    .padding(.trailing, 18)
-                                }
+                                artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"))
                             }
                             .buttonStyle(.plain)
 
@@ -1597,6 +1604,11 @@ struct YouTubeArtistView: View {
                                 systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
                             )
                         }
+                        Button {
+                            YouTubeDirectDownloader.shared.downloadAndShare(track: video)
+                        } label: {
+                            Label(userStore.t("Descargar video", "Download Video", "Baixar vídeo"), systemImage: "arrow.down.circle")
+                        }
                     }
                 }
             }
@@ -1607,12 +1619,14 @@ struct YouTubeArtistView: View {
     private func loadArtist() async {
         // Keep the already-loaded artist page (and its Similar Artists order) stable when returning from an album.
         if let existing = page {
-            if existing.videos.isEmpty && fallbackArtistVideos.isEmpty && !existing.name.isEmpty {
+            if fallbackArtistVideos.isEmpty && !existing.name.isEmpty {
                 let targetName = existing.name
+                let seed = existing.videos
                 Task {
-                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: [], limit: 20)
+                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
                     if !fetched.isEmpty {
                         fallbackArtistVideos = fetched
+                        await yt.fetchMissingVideoDates(for: fetched)
                     }
                 }
             }
@@ -1621,6 +1635,17 @@ struct YouTubeArtistView: View {
         if let cachedPage = yt.cachedArtistPage(name: artistName, browseId: browseId) {
             page = cachedPage
             isLoading = false
+            if fallbackArtistVideos.isEmpty && !cachedPage.name.isEmpty {
+                let targetName = cachedPage.name
+                let seed = cachedPage.videos
+                Task {
+                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
+                    if !fetched.isEmpty {
+                        fallbackArtistVideos = fetched
+                        await yt.fetchMissingVideoDates(for: fetched)
+                    }
+                }
+            }
         } else {
             isLoading = true
         }
@@ -1649,13 +1674,14 @@ struct YouTubeArtistView: View {
         do {
             let loaded = try await yt.fetchArtist(name: artistName, browseId: browseId)
             page = loaded
-            if loaded.videos.count < 12 && !loaded.name.isEmpty {
+            if !loaded.name.isEmpty {
                 let targetName = loaded.name
                 let seed = loaded.videos
                 Task {
                     let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
                     if !fetched.isEmpty {
                         fallbackArtistVideos = fetched
+                        await yt.fetchMissingVideoDates(for: fetched)
                     }
                 }
             }
@@ -1978,6 +2004,8 @@ struct YouTubeCollectionView: View {
                                     .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(0.20), radius: 8, x: 0, y: 1)
                                     .blendMode(.plusLighter)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
                             }
                             .buttonStyle(.plain)
                         }
@@ -2054,52 +2082,15 @@ struct YouTubeCollectionView: View {
                 .padding(.top, hasAnimatedHero ? -28 : 18)
 
                 if let desc = albumDescription, !desc.isEmpty {
-                    Button {
+                    AlbumDescriptionPreviewView(
+                        text: desc,
+                        moreLabel: userStore.t("MÁS", "MORE", "MAIS"),
+                        topPadding: hasAnimatedHero ? 2 : 10,
+                        offsetY: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) + 8 : 0
+                    ) {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showAlbumDescriptionSheet = true
-                    } label: {
-                        VStack(spacing: 12) {
-                            ZStack(alignment: .bottomTrailing) {
-                                Text(desc)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.56))
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .mask(
-                                        VStack(spacing: 0) {
-                                            Color.black
-                                            LinearGradient(
-                                                stops: [
-                                                    .init(color: .black, location: 0.0),
-                                                    .init(color: .black, location: 0.84),
-                                                    .init(color: .clear, location: 0.90),
-                                                    .init(color: .clear, location: 1.0)
-                                                ],
-                                                startPoint: .leading,
-                                                endPoint: .trailing
-                                            )
-                                        }
-                                    )
-                                    .blendMode(.plusLighter)
-
-                                Text(userStore.t("MÁS", "MORE", "MAIS"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.leading, 6)
-                            }
-
-                            Divider()
-                                .overlay(Color.white.opacity(0.14))
-                                .blendMode(.plusLighter)
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.top, hasAnimatedHero ? 2 : 10)
-                        .padding(.bottom, -12)
-                        .offset(y: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) + 8 : 0)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                 }
 
                 if isLoading && tracks.isEmpty {
@@ -2348,6 +2339,14 @@ struct YouTubeCollectionView: View {
                         }
                     }
 
+                    if !tracks.isEmpty {
+                        Button {
+                            YouTubeDirectDownloader.shared.downloadAndShareAlbum(tracks: tracks, albumTitle: title)
+                        } label: {
+                            Label(userStore.t("Descargar álbum", "Download Album", "Baixar álbum"), systemImage: "arrow.down.circle")
+                        }
+                    }
+
                     if !browseId.isEmpty, let url = URL(string: "https://music.youtube.com/browse/\(browseId)") {
                         ShareLink(item: url, message: Text(artist.isEmpty ? title : "\(title) — \(artist)")) {
                             Label(userStore.t("Compartir", "Share", "Compartilhar"), systemImage: "square.and.arrow.up")
@@ -2538,6 +2537,11 @@ struct YouTubeArtistVideosGridView: View {
                                 systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
                             )
                         }
+                        Button {
+                            YouTubeDirectDownloader.shared.downloadAndShare(track: video)
+                        } label: {
+                            Label(userStore.t("Descargar video", "Download Video", "Baixar vídeo"), systemImage: "arrow.down.circle")
+                        }
                     }
                 }
             }
@@ -2561,6 +2565,112 @@ struct YouTubeArtistVideosGridView: View {
                 allVideos = fetched
                 await yt.fetchMissingVideoDates(for: fetched)
             }
+        }
+    }
+}
+
+private struct AlbumDescriptionPreviewView: View {
+    let text: String
+    let moreLabel: String
+    let topPadding: CGFloat
+    let offsetY: CGFloat
+    let onTapMore: () -> Void
+
+    @State private var isTruncated = false
+    @State private var limitedHeight: CGFloat = 0
+    @State private var fullHeight: CGFloat = 0
+
+    private func updateTruncation() {
+        guard limitedHeight > 0, fullHeight > 0 else { return }
+        isTruncated = fullHeight > limitedHeight + 1.5
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                Text(text)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.56))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear {
+                                    limitedHeight = geo.size.height
+                                    updateTruncation()
+                                }
+                                .onChange(of: geo.size.height) { _, h in
+                                    limitedHeight = h
+                                    updateTruncation()
+                                }
+                        }
+                    )
+                    .background(
+                        Text(text)
+                            .font(.system(size: 14, weight: .medium))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .hidden()
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .onAppear {
+                                            fullHeight = geo.size.height
+                                            updateTruncation()
+                                        }
+                                        .onChange(of: geo.size.height) { _, h in
+                                            fullHeight = h
+                                            updateTruncation()
+                                        }
+                                }
+                            )
+                    )
+                    .mask(
+                        Group {
+                            if isTruncated {
+                                VStack(spacing: 0) {
+                                    Color.black
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: .black, location: 0.0),
+                                            .init(color: .black, location: 0.84),
+                                            .init(color: .clear, location: 0.90),
+                                            .init(color: .clear, location: 1.0)
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                }
+                            } else {
+                                Color.black
+                            }
+                        }
+                    )
+                    .blendMode(.plusLighter)
+
+                if isTruncated {
+                    Text(moreLabel)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.leading, 6)
+                }
+            }
+
+            Divider()
+                .overlay(Color.white.opacity(0.14))
+                .blendMode(.plusLighter)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, topPadding)
+        .padding(.bottom, -12)
+        .offset(y: offsetY)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard isTruncated else { return }
+            onTapMore()
         }
     }
 }
@@ -2884,6 +2994,18 @@ private struct YouTubeTrackRow: View {
                             player.appendToQueue(track)
                         } label: {
                             Label(userStore.t("Agregar a la cola", "Add to Queue", "Adicionar à fila"), systemImage: "text.append")
+                        }
+                        if track.code == "yt" {
+                            Button {
+                                YouTubeDirectDownloader.shared.downloadAndShare(track: track)
+                            } label: {
+                                Label(
+                                    track.isMusicVideo
+                                        ? userStore.t("Descargar video", "Download Video", "Baixar vídeo")
+                                        : userStore.t("Descargar", "Download", "Baixar"),
+                                    systemImage: "arrow.down.circle"
+                                )
+                            }
                         }
                         if let shareURL = track.shareableURL {
                             ShareLink(item: shareURL, message: Text("\(track.title) — \(track.artist)")) {

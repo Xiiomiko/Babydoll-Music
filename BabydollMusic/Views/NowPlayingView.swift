@@ -1040,7 +1040,7 @@ struct NowPlayingView: View {
 
                                 let artAdj = SavedLayout.adjustment(for: "np.artwork")
                                 let heroSlotSide = artworkSize * cal.artworkScale * 1.12 * CGFloat(artAdj.scale)
-                                let isVideoHero = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue)
+                                let isVideoHero = player.isPlayingVideoTrack && !(showLyrics || showQueue)
                                 ZStack {
                                     Color.clear
                                         .frame(
@@ -1126,7 +1126,7 @@ struct NowPlayingView: View {
                         .inspectableLayout(id: "np.scrubber", label: "NowPlaying · Barra tiempo", screen: "NowPlaying")
                         .padding(.bottom, 42)
                         .overlay(alignment: .bottom) {
-                            if player.isPlayingVideoTrack && player.activeVideoPlayer != nil {
+                            if player.isPlayingVideoTrack {
                                 Button {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
@@ -1150,12 +1150,12 @@ struct NowPlayingView: View {
                                     .blendMode(.plusLighter)
                                 }
                                 .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
-                                .offset(y: cal.progressBarOffsetY - 31)
+                                .offset(y: cal.progressBarOffsetY - 43)
                             }
                         }
 
                         // Main transport controls
-                        let showVideoExtras = player.isPlayingVideoTrack && player.activeVideoPlayer != nil
+                        let showVideoExtras = player.isPlayingVideoTrack
                         HStack(spacing: showVideoExtras ? 0 : 42) {
                             if showVideoExtras {
                                 Button {
@@ -1581,30 +1581,52 @@ struct NowPlayingView: View {
                     .modifier(LegacyDismissDragModifier(isEnabled: onDismiss == nil, gesture: dismissDragGesture))
                     // Single flying hero artwork (matches bmToggleQueue in index.html)
                     .overlay(alignment: .topLeading) {
-                        let isShowingInlineVideo = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue)
+                        let isVideoHeroOverlay = player.isPlayingVideoTrack && !(showLyrics || showQueue)
+                        let isShowingInlineVideo = isVideoHeroOverlay && player.isVideoModeActive
                         ZStack {
-                            if isShowingInlineVideo,
-                               let videoPlayer = player.activeVideoPlayer {
+                            if isVideoHeroOverlay {
                                 let videoW = outerGeo.size.width
                                 let videoH = videoW * 9.0 / 16.0
-                                NowPlayingVideoPlayerView(player: videoPlayer)
-                                    .frame(width: videoW, height: videoH)
-                                    .clipShape(RoundedRectangle(cornerRadius: player.isPlaying ? 0 : 18, style: .continuous))
-                                    .scaleEffect(player.isPlaying ? 1.0 : 0.78)
-                                    .shadow(
-                                        color: .black.opacity(player.isPlaying ? 0 : 0.35),
-                                        radius: player.isPlaying ? 0 : 18,
-                                        x: 0,
-                                        y: player.isPlaying ? 0 : 10
-                                    )
-                                    .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
-                                    .frame(width: videoW, height: videoH)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        showFullscreenVideo = true
+                                let edgeToEdge = isShowingInlineVideo && player.isPlaying
+                                let visualScale: CGFloat = edgeToEdge ? 1.0 : (player.isPlaying ? 0.90 : 0.78)
+                                Group {
+                                    if isShowingInlineVideo, let videoPlayer = player.activeVideoPlayer {
+                                        NowPlayingVideoPlayerView(player: videoPlayer)
+                                    } else {
+                                        ZStack {
+                                            CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
+                                                .id(track.id)
+                                            if isShowingInlineVideo && player.isBuffering {
+                                                ProgressView()
+                                                    .tint(.white)
+                                                    .scaleEffect(1.1)
+                                            }
+                                        }
                                     }
-                                    .transition(.opacity)
+                                }
+                                .frame(width: videoW, height: videoH)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: edgeToEdge ? 0 : 18, style: .continuous))
+                                .scaleEffect(visualScale)
+                                .shadow(
+                                    color: .black.opacity(edgeToEdge ? 0 : 0.35),
+                                    radius: edgeToEdge ? 0 : 18,
+                                    x: 0,
+                                    y: edgeToEdge ? 0 : 10
+                                )
+                                .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
+                                .animation(.spring(response: 0.38, dampingFraction: 0.86), value: isShowingInlineVideo)
+                                .frame(width: videoW, height: videoH)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    if isShowingInlineVideo, player.activeVideoPlayer != nil {
+                                        showFullscreenVideo = true
+                                    } else {
+                                        player.togglePlayPause()
+                                    }
+                                }
+                                .transition(.opacity)
                             } else {
                                 CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
                                     .id(track.id)
@@ -1621,22 +1643,22 @@ struct NowPlayingView: View {
                             }
                         }
                         .animation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: player.isCrossfading ? 0.95 : 0.35), value: track.id)
-                            .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying && !isShowingInlineVideo) ? cal.artworkPausedScale : 1.0)
+                            .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying && !isVideoHeroOverlay) ? cal.artworkPausedScale : 1.0)
                             .shadow(
-                                color: isShowingInlineVideo ? .clear : .black.opacity((showQueue || showLyrics) ? 0.36 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
+                                color: isVideoHeroOverlay ? .clear : .black.opacity((showQueue || showLyrics) ? 0.36 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
                                 radius: (showQueue || showLyrics) ? 10 : (player.isPlaying ? cal.artworkShadowRadius : cal.artworkShadowRadius * 0.65),
                                 x: 0,
                                 y: (showQueue || showLyrics) ? 4 : (player.isPlaying ? cal.artworkShadowY : cal.artworkShadowY * 0.55)
                             )
                             .offset(
-                                x: (showQueue || showLyrics || isShowingInlineVideo) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
-                                y: (showQueue || showLyrics || isShowingInlineVideo) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
+                                x: (showQueue || showLyrics || isVideoHeroOverlay) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
+                                y: (showQueue || showLyrics || isVideoHeroOverlay) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
                             )
                             .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : 1.0)
                             .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : "big", in: artworkNS, isSource: false)
                             .popupTransitionTarget()
                             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
-                            .allowsHitTesting(player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil && !(showLyrics || showQueue))
+                            .allowsHitTesting(player.isPlayingVideoTrack && !(showLyrics || showQueue))
                     }
                 } else {
                     Button(userStore.t("Cerrar", "Close", "Fechar")) {
@@ -1793,6 +1815,7 @@ struct NowPlayingView: View {
     }
 
     private func toggleLyrics() {
+        if !showLyrics && player.isPlayingVideoTrack { return }
         let next = !showLyrics
         withAnimation(.timingCurve(0.24, 1.02, 0.36, 1.0, duration: 0.42)) {
             showLyrics = next
@@ -2216,14 +2239,18 @@ struct NowPlayingView: View {
                     }
                 }
 
-                queueModeCustomPill(active: userStore.crossfadeEnabled, applyCutout: false) {
-                    CrossfadeIconView(size: 20, isCutout: userStore.crossfadeEnabled)
+                let crossfadeDisabledForVideo = player.isPlayingVideoTrack
+                queueModeCustomPill(active: userStore.crossfadeEnabled && !crossfadeDisabledForVideo, applyCutout: false) {
+                    CrossfadeIconView(size: 20, isCutout: userStore.crossfadeEnabled && !crossfadeDisabledForVideo)
                 } action: {
+                    guard !crossfadeDisabledForVideo else { return }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
                         userStore.crossfadeEnabled.toggle()
                     }
                 }
+                .opacity(crossfadeDisabledForVideo ? 0.32 : 1.0)
+                .disabled(crossfadeDisabledForVideo)
             }
             .padding(.horizontal, 26)
             .opacity(showQueue && queueStaggerIn ? 1 : 0)
