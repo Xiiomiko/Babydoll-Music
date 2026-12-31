@@ -351,6 +351,8 @@ struct YouTubeHomeView: View {
                 .padding(.horizontal, 18)
             }
         }
+        }
+        }
     }
 
     private func heroAlbumCard(item: YouTubeCollectionItem, width: CGFloat) -> some View {
@@ -483,8 +485,6 @@ struct YouTubeHomeView: View {
                 }
                 .padding(.horizontal, 18)
             }
-        }
-        }
         }
     }
 
