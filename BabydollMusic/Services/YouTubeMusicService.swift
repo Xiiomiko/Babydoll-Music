@@ -69,6 +69,7 @@ struct ResolvedYouTubeStream: Sendable {
     let muxedVideoURL: URL?
     let muxedVideoUserAgent: String?
     let videoOnlyURL: URL?
+    let videoResolutionNote: String?
 
     var isValid: Bool {
         Date().addingTimeInterval(300) < expiresAt
@@ -2542,8 +2543,18 @@ final class YouTubeMusicService: ObservableObject {
         }
 
         var token = await visitor.current()
+        let liveKey = await YouTubeConfigStore.shared.apiKey
         for attempt in 0..<2 {
-            let resolved = try await requestVisionOSStream(videoId: videoId, visitorData: token)
+            let resolved: ResolvedYouTubeStream
+            do {
+                resolved = try await requestVisionOSStream(videoId: videoId, visitorData: token)
+            } catch YouTubeMusicError.unplayable, YouTubeMusicError.noAudioStream {
+                // VISIONOS can return LOGIN_REQUIRED / empty streamingData on some networks;
+                // fall back to full IOS client (verified HTTP 206 for audio + avc1 video).
+                let iosResolved = try await requestIOSStream(videoId: videoId, apiKey: liveKey, visitorData: token)
+                streamCache[videoId] = iosResolved
+                return iosResolved
+            }
             if let length = resolved.contentLength, length > 1,
                let tok = token, !(await visitor.isVetted(tok)) {
                 let status = await probeLastByte(url: resolved.url, length: length, userAgent: resolved.userAgent)
@@ -2660,16 +2671,17 @@ final class YouTubeMusicService: ObservableObject {
     }
 
     /// Fallback player request using the iOS client to obtain an HLS, muxed MP4, or adaptive H.264 video stream when VISIONOS omits video formats.
-    private func fetchIOSVideoStreamURL(videoId: String, apiKey: String, visitorData: String?) async -> (url: URL, userAgent: String, isMuxed: Bool)? {
-        guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
-            return nil
-        }
+    private func fetchIOSVideoStreamURL(videoId: String, apiKey: String, visitorData: String?) async -> (url: URL?, userAgent: String, isMuxed: Bool, note: String) {
         let iosVersion = "20.10.3"
         let iosUA = "com.google.ios.youtube/\(iosVersion) (iPhone17,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
+            return (nil, iosUA, false, "IOS: invalidURL")
+        }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(iosUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
         req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
         req.setValue("5", forHTTPHeaderField: "X-YouTube-Client-Name")
         req.setValue(iosVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
@@ -2694,29 +2706,177 @@ final class YouTubeMusicService: ObservableObject {
             "racyCheckOk": true
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            return (nil, iosUA, false, "IOS: networkError=\(error.localizedDescription)")
+        }
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            return (nil, iosUA, false, "IOS: HTTP \(http.statusCode)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (nil, iosUA, false, "IOS: invalidJSON")
         }
         if let playability = json["playabilityStatus"] as? [String: Any],
            let status = playability["status"] as? String,
            status != "OK" {
-            return nil
+            let reason = (playability["reason"] as? String) ?? ""
+            return (nil, iosUA, false, "IOS: playability=\(status) \(reason)")
         }
         guard let sData = json["streamingData"] as? [String: Any] else {
-            return nil
+            return (nil, iosUA, false, "IOS: noStreamingData")
         }
         if let muxed = Self.pickMuxedVideoURL(from: sData) {
-            return (muxed, iosUA, true)
+            return (muxed, iosUA, true, "IOS: muxedMP4")
         }
         if let hlsRaw = sData["hlsManifestUrl"] as? String, let hlsURL = URL(string: hlsRaw) {
-            return (hlsURL, iosUA, true)
+            return (hlsURL, iosUA, true, "IOS: hlsManifest")
         }
         if let videoOnly = Self.pickVideoOnlyURL(from: sData) {
-            return (videoOnly, iosUA, false)
+            return (videoOnly, iosUA, false, "IOS: videoOnlyAVC1")
         }
-        return nil
+        let fmtCount = ((sData["formats"] as? [[String: Any]]) ?? []).count
+        let adaptiveCount = ((sData["adaptiveFormats"] as? [[String: Any]]) ?? []).count
+        return (nil, iosUA, false, "IOS: noCompatibleVideo (formats=\(fmtCount), adaptive=\(adaptiveCount))")
+    }
+
+    /// Full player request using the iOS client (audio AAC + muxed/HLS/adaptive H.264 video).
+    /// Used automatically when VISIONOS returns LOGIN_REQUIRED, UNPLAYABLE, or empty streamingData.
+    private func requestIOSStream(videoId: String, apiKey: String, visitorData: String?) async throws -> ResolvedYouTubeStream {
+        guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
+            throw YouTubeMusicError.invalidURL
+        }
+        let iosVersion = "20.10.3"
+        let iosUA = "com.google.ios.youtube/\(iosVersion) (iPhone17,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(iosUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
+        req.setValue("5", forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(iosVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        if let visitorData, !visitorData.isEmpty {
+            req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+        var client: [String: Any] = [
+            "clientName": "IOS",
+            "clientVersion": iosVersion,
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone17,2",
+            "osName": "iPhone",
+            "osVersion": "18.3.2.22D82",
+            "hl": "es",
+            "gl": "US"
+        ]
+        if let visitorData, !visitorData.isEmpty { client["visitorData"] = visitorData }
+        let body: [String: Any] = [
+            "context": ["client": client],
+            "videoId": videoId,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw YouTubeMusicError.badResponse(http.statusCode)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw YouTubeMusicError.noAudioStream
+        }
+        if let playability = json["playabilityStatus"] as? [String: Any],
+           let status = playability["status"] as? String,
+           status != "OK" {
+            let reason = (playability["reason"] as? String) ?? "Canción no disponible en YouTube."
+            throw YouTubeMusicError.unplayable(reason)
+        }
+        guard let streamingData = json["streamingData"] as? [String: Any],
+              let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] else {
+            throw YouTubeMusicError.noAudioStream
+        }
+
+        let aacCandidates = adaptive.filter { fmt in
+            guard let mime = fmt["mimeType"] as? String,
+                  let rawURL = fmt["url"] as? String,
+                  !rawURL.isEmpty else { return false }
+            let lower = mime.lowercased()
+            return lower.hasPrefix("audio/mp4") || lower.contains("mp4a")
+        }
+        let chosen = aacCandidates.sorted { a, b in
+            let ia = (a["itag"] as? Int) ?? 0
+            let ib = (b["itag"] as? Int) ?? 0
+            if ia == 140 && ib != 140 { return true }
+            if ib == 140 && ia != 140 { return false }
+            return ((a["bitrate"] as? Int) ?? 0) > ((b["bitrate"] as? Int) ?? 0)
+        }.first
+        guard let chosen,
+              let rawURL = chosen["url"] as? String,
+              let streamURL = URL(string: rawURL) else {
+            throw YouTubeMusicError.noAudioStream
+        }
+
+        let contentLength: Int64?
+        if let str = chosen["contentLength"] as? String {
+            contentLength = Int64(str)
+        } else if let num = chosen["contentLength"] as? Int64 {
+            contentLength = num
+        } else if let num = chosen["contentLength"] as? Int {
+            contentLength = Int64(num)
+        } else {
+            contentLength = nil
+        }
+
+        let resolvedDuration: Double? = {
+            let approxSecs = Self.parsePositiveDouble(chosen["approxDurationMs"]).map { $0 / 1000.0 }
+            let detailSecs = (json["videoDetails"] as? [String: Any]).flatMap { Self.parsePositiveDouble($0["lengthSeconds"]) }
+            if let detailSecs, let approxSecs {
+                if approxSecs > detailSecs * 1.15 || approxSecs < detailSecs * 0.85 {
+                    return detailSecs
+                }
+                return min(detailSecs, approxSecs)
+            }
+            return detailSecs ?? approxSecs
+        }()
+        if let resolvedDuration {
+            recordResolvedDuration(resolvedDuration, for: videoId)
+        }
+
+        let expiresIn = Double((streamingData["expiresInSeconds"] as? String) ?? "") ?? 18000
+        var muxedVideoURL: URL? = Self.pickMuxedVideoURL(from: streamingData)
+        var videoOnlyURL: URL? = nil
+        var videoResolutionNote: String = "IOS-full: "
+        if muxedVideoURL != nil {
+            videoResolutionNote += "muxedMP4"
+        } else if let hlsRaw = streamingData["hlsManifestUrl"] as? String,
+                  let hlsURL = URL(string: hlsRaw) {
+            muxedVideoURL = hlsURL
+            videoResolutionNote += "hlsManifest"
+        } else {
+            videoOnlyURL = Self.pickVideoOnlyURL(from: streamingData)
+            if videoOnlyURL != nil {
+                videoResolutionNote += "videoOnlyAVC1"
+            } else {
+                videoResolutionNote += "noCompatibleVideo (adaptive=\(adaptive.count))"
+            }
+        }
+
+        return ResolvedYouTubeStream(
+            videoId: videoId,
+            url: streamURL,
+            userAgent: iosUA,
+            mimeType: (chosen["mimeType"] as? String) ?? "audio/mp4",
+            itag: (chosen["itag"] as? Int) ?? 140,
+            contentLength: contentLength,
+            duration: resolvedDuration,
+            expiresAt: Date().addingTimeInterval(max(600, expiresIn)),
+            muxedVideoURL: muxedVideoURL,
+            muxedVideoUserAgent: (muxedVideoURL != nil || videoOnlyURL != nil) ? iosUA : nil,
+            videoOnlyURL: videoOnlyURL,
+            videoResolutionNote: videoResolutionNote
+        )
     }
 
     private func requestVisionOSStream(videoId: String, visitorData: String?) async throws -> ResolvedYouTubeStream {
@@ -2836,26 +2996,41 @@ final class YouTubeMusicService: ObservableObject {
         var muxedVideoURL: URL? = Self.pickMuxedVideoURL(from: streamingData)
         var muxedVideoUserAgent: String? = muxedVideoURL != nil ? liveUA : nil
         var videoOnlyURL: URL? = nil
+        var videoResolutionNote: String? = muxedVideoURL != nil ? "\(liveClientName): muxedMP4" : nil
         if muxedVideoURL == nil,
            let hlsRaw = streamingData["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hlsRaw) {
             muxedVideoURL = hlsURL
             muxedVideoUserAgent = liveUA
+            videoResolutionNote = "\(liveClientName): hlsManifest"
         }
         if muxedVideoURL == nil {
             videoOnlyURL = Self.pickVideoOnlyURL(from: streamingData)
             if videoOnlyURL != nil {
                 muxedVideoUserAgent = liveUA
+                videoResolutionNote = "\(liveClientName): videoOnlyAVC1"
             }
         }
-        if muxedVideoURL == nil && videoOnlyURL == nil,
-           let iosStream = await fetchIOSVideoStreamURL(videoId: videoId, apiKey: liveKey, visitorData: visitorData) {
-            if iosStream.isMuxed {
-                muxedVideoURL = iosStream.url
+        if muxedVideoURL == nil && videoOnlyURL == nil {
+            let vFormatsCount = ((streamingData["formats"] as? [[String: Any]]) ?? []).count
+            let vHasHLS = (streamingData["hlsManifestUrl"] as? String) != nil
+            let vCipherOnly = adaptive.filter { fmt in
+                guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
+                      mime.hasPrefix("video/") else { return false }
+                return (fmt["url"] as? String)?.isEmpty != false && (fmt["signatureCipher"] != nil || fmt["cipher"] != nil)
+            }.count
+            let iosStream = await fetchIOSVideoStreamURL(videoId: videoId, apiKey: liveKey, visitorData: visitorData)
+            if let iosURL = iosStream.url {
+                if iosStream.isMuxed {
+                    muxedVideoURL = iosURL
+                } else {
+                    videoOnlyURL = iosURL
+                }
+                muxedVideoUserAgent = iosStream.userAgent
+                videoResolutionNote = iosStream.note
             } else {
-                videoOnlyURL = iosStream.url
+                videoResolutionNote = "\(liveClientName): formats=\(vFormatsCount), hls=\(vHasHLS), cipherOnlyVideo=\(vCipherOnly) | \(iosStream.note)"
             }
-            muxedVideoUserAgent = iosStream.userAgent
         }
 
         return ResolvedYouTubeStream(
@@ -2869,7 +3044,8 @@ final class YouTubeMusicService: ObservableObject {
             expiresAt: Date().addingTimeInterval(max(600, expiresIn)),
             muxedVideoURL: muxedVideoURL,
             muxedVideoUserAgent: muxedVideoUserAgent,
-            videoOnlyURL: videoOnlyURL
+            videoOnlyURL: videoOnlyURL,
+            videoResolutionNote: videoResolutionNote
         )
     }
 

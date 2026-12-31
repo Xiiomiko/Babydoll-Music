@@ -30,6 +30,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published var isVideoModeActive: Bool = true
     @Published private(set) var activeVideoPlayer: AVPlayer? = nil
+    @Published private(set) var lastVideoDiagnosticNote: String? = nil
     private var separateVideoPlayer: AVPlayer? = nil
 
     var isPlayingVideoTrack: Bool {
@@ -430,6 +431,17 @@ final class AudioPlayerManager: ObservableObject {
         }
         let nextTrack = queue[nextIdx]
         if nextTrack.code == "yt" {
+            // Music videos must resolve fresh video streams instead of preloading audio-only .m4a cache.
+            if nextTrack.isMusicVideo {
+                discardPreload()
+                preloadArtworkTask?.cancel()
+                preloadArtworkTask = Task {
+                    if let coverURL = nextTrack.coverURL ?? nextTrack.thumbURL {
+                        _ = await ImageCache.shared.load(url: coverURL)
+                    }
+                }
+                return
+            }
             // Isolated YouTube Music preload so crossfade works seamlessly without touching Babydoll (R2)
             guard preloadedNextTrackID != nextTrack.id else { return }
             discardPreload()
@@ -1183,6 +1195,7 @@ final class AudioPlayerManager: ObservableObject {
         crossfadeTriggeredForTrackID = nil
         mimeRetryIndex = 0
         playbackError = nil
+        lastVideoDiagnosticNote = nil
         currentTrack = track
         currentTime = 0
         duration = track.duration
@@ -1208,7 +1221,7 @@ final class AudioPlayerManager: ObservableObject {
                 authoritativeYTDuration = knownYTDuration
                 duration = knownYTDuration
             }
-            if let cached = AudioCache.shared.localURL(for: track.id) {
+            if !track.isMusicVideo, let cached = AudioCache.shared.localURL(for: track.id) {
                 startItem(url: cached, mimeOverride: nil, recordPlay: recordPlay, track: track)
                 if knownYTDuration == nil {
                     let expectedID = track.id
@@ -1241,6 +1254,7 @@ final class AudioPlayerManager: ObservableObject {
                         self.authoritativeYTDuration = resolvedDur
                         self.duration = resolvedDur
                     }
+                    self.lastVideoDiagnosticNote = stream.videoResolutionNote
                     if track.isMusicVideo, let videoURL = stream.muxedVideoURL {
                         self.teardownSeparateVideoPlayer()
                         self.startItem(
@@ -1319,7 +1333,7 @@ final class AudioPlayerManager: ObservableObject {
         configureAudioSession()
         // Si ya está en caché se abre del teléfono, al instante
         // Never let an audio-only .m4a cache file or audio/mp4 MIME override hijack a live music video stream.
-        let cached = (!isMuxedVideo && mimeOverride == nil) ? AudioCache.shared.localURL(for: track.id) : nil
+        let cached = (!isMuxedVideo && !keepSeparateVideo && !track.isMusicVideo && mimeOverride == nil) ? AudioCache.shared.localURL(for: track.id) : nil
         var options: [String: Any] = [
             // Local: timing exacto. Remoto: arranca de inmediato sin esperar escaneos HTTP extra.
             AVURLAssetPreferPreciseDurationAndTimingKey: cached != nil
@@ -1332,7 +1346,7 @@ final class AudioPlayerManager: ObservableObject {
             options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
         }
         let item: AVPlayerItem
-        if !isMuxedVideo, mimeOverride == nil, let readyItem = takePreload(for: track.id) {
+        if !isMuxedVideo, !keepSeparateVideo, !track.isMusicVideo, mimeOverride == nil, let readyItem = takePreload(for: track.id) {
             // Ya está descargada/precargada: cambio instantáneo de reproductor
             let old = player
             activeIsA.toggle()
@@ -1351,7 +1365,7 @@ final class AudioPlayerManager: ObservableObject {
                 asset = AVURLAsset(url: cached, options: options)
             } else if isMuxedVideo {
                 asset = AVURLAsset(url: url, options: options)
-            } else if track.code == "yt", mimeOverride == nil && !url.isFileURL {
+            } else if track.code == "yt", !keepSeparateVideo, !track.isMusicVideo, mimeOverride == nil && !url.isFileURL {
                 // Isolated progressive loader for YouTube Music only; Babydoll streams directly like v283
                 let loader = ProgressiveAudioLoader(
                     trackID: track.id,

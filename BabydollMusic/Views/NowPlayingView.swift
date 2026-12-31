@@ -558,6 +558,7 @@ private struct NowPlayingMoreMenu: View, Equatable {
                             itemStatus: \(statusStr)
                             itemError: \(errStr)
                             playbackError: \(player.playbackError ?? "none")
+                            videoAPI: \(player.lastVideoDiagnosticNote ?? "skippedOrCached")
                             """
                             UIPasteboard.general.string = diag
                         } label: {
@@ -1178,14 +1179,10 @@ struct NowPlayingView: View {
                         HStack(spacing: 42) {
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                if player.isPlayingVideoTrack {
-                                    player.seek(to: max(0, player.currentTime - 15))
-                                } else {
-                                    player.previousTrack()
-                                }
+                                player.previousTrack()
                             } label: {
-                                Image(systemName: player.isPlayingVideoTrack ? "gobackward.15" : "backward.fill")
-                                    .font(.system(size: player.isPlayingVideoTrack ? 30 : 32, weight: .semibold))
+                                Image(systemName: "backward.fill")
+                                    .font(.system(size: 32, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 48, height: 48)
                             }
@@ -1214,15 +1211,10 @@ struct NowPlayingView: View {
 
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                if player.isPlayingVideoTrack {
-                                    let maxDur = player.duration > 0 ? player.duration : (player.currentTime + 15)
-                                    player.seek(to: min(maxDur, player.currentTime + 15))
-                                } else {
-                                    player.nextTrack(userInitiated: true)
-                                }
+                                player.nextTrack(userInitiated: true)
                             } label: {
-                                Image(systemName: player.isPlayingVideoTrack ? "goforward.15" : "forward.fill")
-                                    .font(.system(size: player.isPlayingVideoTrack ? 30 : 32, weight: .semibold))
+                                Image(systemName: "forward.fill")
+                                    .font(.system(size: 32, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 48, height: 48)
                             }
