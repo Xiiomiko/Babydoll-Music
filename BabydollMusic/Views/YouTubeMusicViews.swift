@@ -410,10 +410,15 @@ struct YouTubeHomeView: View {
                                                 )
 
                                             VStack(alignment: .leading, spacing: 2) {
-                                                Text(track.title)
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
+                                                HStack(spacing: 4) {
+                                                    Text(track.title)
+                                                        .font(.system(size: 15, weight: .semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    if track.isExplicit == true {
+                                                        ExplicitBadge(useVibrancy: false)
+                                                    }
+                                                }
                                                 Text(track.artist)
                                                     .font(.system(size: 13))
                                                     .foregroundStyle(.secondary)
@@ -502,10 +507,15 @@ struct YouTubeHomeView: View {
                 .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
 
             VStack(alignment: .leading, spacing: 1.5) {
-                Text(track.title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(.primary)
+                HStack(spacing: 4) {
+                    Text(track.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                    if track.isExplicit == true {
+                        ExplicitBadge(useVibrancy: false)
+                    }
+                }
 
                 Text(track.artist)
                     .font(.system(size: 12))
@@ -1114,7 +1124,17 @@ struct YouTubeArtistView: View {
 
                     if !page.videos.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"), showChevron: false)
+                            NavigationLink {
+                                YouTubeArtistVideosGridView(
+                                    title: userStore.t("Videos musicales", "Music Videos", "Videoclipes"),
+                                    artistName: page.name,
+                                    videos: page.videos
+                                )
+                            } label: {
+                                artistSectionHeader(userStore.t("Videos musicales", "Music Videos", "Videoclipes"))
+                            }
+                            .buttonStyle(.plain)
+
                             videosShelf(page.videos)
                         }
                     }
@@ -1511,12 +1531,17 @@ struct YouTubeArtistView: View {
                             CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 12)
                                 .frame(width: 210, height: 118)
                                 .clipped()
-                            Text(video.title)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .blendMode(.plusLighter)
-                                .lineLimit(1)
-                            Text(video.artist)
+                            HStack(spacing: 4) {
+                                Text(video.title)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .blendMode(.plusLighter)
+                                    .lineLimit(1)
+                                if video.isExplicit == true {
+                                    ExplicitBadge(useVibrancy: true)
+                                }
+                            }
+                            Text(video.year ?? video.artist)
                                 .font(.system(size: 12))
                                 .foregroundStyle(.white.opacity(0.58))
                                 .blendMode(.plusLighter)
@@ -1525,6 +1550,18 @@ struct YouTubeArtistView: View {
                         .frame(width: 210, alignment: .leading)
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    .contextMenu {
+                        Button {
+                            yt.toggleSavedVideo(video)
+                        } label: {
+                            Label(
+                                yt.isSavedVideo(video.id)
+                                    ? userStore.t("Quitar de videos guardados", "Remove from Saved Videos", "Remover dos vídeos salvos")
+                                    : userStore.t("Guardar video", "Save Video", "Salvar vídeo"),
+                                systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 18)
@@ -1620,11 +1657,91 @@ struct YouTubeCollectionView: View {
     @State private var albumGenre: String? = nil
     @State private var albumReleaseYear: String? = nil
     @State private var albumArtistName: String? = nil
+    @State private var albumCopyright: String? = nil
+    @State private var albumReleaseDateFull: String? = nil
     @State private var showAlbumDescriptionSheet = false
+    @State private var albumVideos: [PlayableTrack] = []
+
+    private var formattedReleaseDateLine: String? {
+        if let raw = albumReleaseDateFull, raw.count >= 10 {
+            let parser = DateFormatter()
+            parser.locale = Locale(identifier: "en_US_POSIX")
+            parser.dateFormat = "yyyy-MM-dd"
+            if let date = parser.date(from: String(raw.prefix(10))) {
+                let out = DateFormatter()
+                let lang = userStore.t("es", "en", "pt")
+                out.locale = Locale(identifier: lang == "es" ? "es_ES" : (lang == "pt" ? "pt_BR" : "en_US"))
+                out.dateStyle = .long
+                out.timeStyle = .none
+                return out.string(from: date)
+            }
+        }
+        if let yr = albumReleaseYear, !yr.isEmpty { return yr }
+        let parts = subtitle
+            .replacingOccurrences(of: " • ", with: " · ")
+            .components(separatedBy: " · ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return parts.first(where: { $0.range(of: #"^(?:19|20)\d{2}$"#, options: .regularExpression) != nil })
+    }
+
+    private var albumStatsLine: String? {
+        let count = tracks.count
+        guard count > 0 else { return nil }
+        let songsPart = "\(count) " + userStore.t(
+            count == 1 ? "canción" : "canciones",
+            count == 1 ? "song" : "songs",
+            count == 1 ? "música" : "músicas"
+        )
+        let totalSeconds = tracks.compactMap(\.duration).filter { $0 > 0 }.reduce(0, +)
+        if totalSeconds >= 60 {
+            let minutes = Int((Double(totalSeconds) / 60.0).rounded())
+            let minutesPart = "\(minutes) " + userStore.t(
+                minutes == 1 ? "minuto" : "minutos",
+                minutes == 1 ? "minute" : "minutes",
+                minutes == 1 ? "minuto" : "minutos"
+            )
+            return "\(songsPart), \(minutesPart)"
+        }
+        return songsPart
+    }
+
+    private var albumCopyrightLine: String? {
+        if let c = albumCopyright?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        let year = albumReleaseYear ?? formattedReleaseDateLine.flatMap { line in
+            line.range(of: #"(?:19|20)\d{2}"#, options: .regularExpression).map { String(line[$0]) }
+        }
+        if let year, !displayedArtist.isEmpty {
+            return "℗ \(year) \(displayedArtist)"
+        }
+        if !displayedArtist.isEmpty {
+            return "℗ \(displayedArtist)"
+        }
+        return nil
+    }
 
     private var displayedArtist: String {
-        if let a = albumArtistName, !a.isEmpty { return a }
-        return artist
+        if let a = albumArtistName?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty { return a }
+        let direct = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !direct.isEmpty { return direct }
+        if let firstTrackArtist = tracks.first?.artist.trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstTrackArtist.isEmpty, firstTrackArtist != "YouTube Music" {
+            return firstTrackArtist
+        }
+        // Fallback: extract artist name from subtitle like "Álbum · Ariana Grande · 2026"
+        let parts = subtitle
+            .replacingOccurrences(of: " • ", with: " · ")
+            .components(separatedBy: " · ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let generic: Set<String> = ["álbum", "album", "single", "sencillo", "ep", "playlist"]
+        if let extracted = parts.first(where: { p in
+            !generic.contains(p.lowercased()) && p.range(of: #"^(?:19|20)\d{2}$"#, options: .regularExpression) == nil
+        }) {
+            return extracted
+        }
+        return ""
     }
 
     private var resolvedAlbumYear: String? {
@@ -1728,10 +1845,10 @@ struct YouTubeCollectionView: View {
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal, 20)
 
-                                if !artist.isEmpty {
+                                if !displayedArtist.isEmpty {
                                     NavigationLink {
                                         YouTubeArtistView(
-                                            artistName: artist,
+                                            artistName: displayedArtist,
                                             browseId: nil,
                                             fallbackAvatarURL: coverURL
                                         )
@@ -1789,10 +1906,10 @@ struct YouTubeCollectionView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 20)
 
-                        if !artist.isEmpty {
+                        if !displayedArtist.isEmpty {
                             NavigationLink {
                                 YouTubeArtistView(
-                                    artistName: artist,
+                                    artistName: displayedArtist,
                                     browseId: nil,
                                     fallbackAvatarURL: coverURL
                                 )
@@ -1978,6 +2095,86 @@ struct YouTubeCollectionView: View {
                     }
                     .padding(.top, hasAnimatedHero ? -10 : 4)
                 }
+
+                if !tracks.isEmpty && (formattedReleaseDateLine != nil || albumStatsLine != nil || albumCopyrightLine != nil) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let dateLine = formattedReleaseDateLine {
+                            Text(dateLine)
+                        }
+                        if let statsLine = albumStatsLine {
+                            Text(statsLine)
+                        }
+                        if let copyLine = albumCopyrightLine {
+                            Text(copyLine)
+                                .padding(.top, 2)
+                        }
+                    }
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.50))
+                    .blendMode(.plusLighter)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 14)
+                }
+
+                if !albumVideos.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(userStore.t("Videos musicales", "Music Videos", "Videoclipes"))
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .blendMode(.plusLighter)
+                            .padding(.horizontal, 18)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 14) {
+                                ForEach(albumVideos) { video in
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        yt.recordRecentTrack(video)
+                                        player.play(track: video, in: albumVideos)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 7) {
+                                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 12)
+                                                .frame(width: 268, height: 151)
+                                                .clipped()
+                                            HStack(spacing: 4) {
+                                                Text(video.title)
+                                                    .font(.system(size: 13.5, weight: .semibold))
+                                                    .foregroundStyle(.white.opacity(0.92))
+                                                    .blendMode(.plusLighter)
+                                                    .lineLimit(1)
+                                                if video.isExplicit == true {
+                                                    ExplicitBadge(useVibrancy: true)
+                                                }
+                                            }
+                                            Text(video.artist)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.white.opacity(0.58))
+                                                .blendMode(.plusLighter)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(width: 268, alignment: .leading)
+                                    }
+                                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                                    .contextMenu {
+                                        Button {
+                                            yt.toggleSavedVideo(video)
+                                        } label: {
+                                            Label(
+                                                yt.isSavedVideo(video.id)
+                                                    ? userStore.t("Quitar de videos guardados", "Remove from Saved Videos", "Remover dos vídeos salvos")
+                                                    : userStore.t("Guardar video", "Save Video", "Salvar vídeo"),
+                                                systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                        }
+                    }
+                    .padding(.top, 20)
+                }
             }
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 40)
@@ -2126,6 +2323,8 @@ struct YouTubeCollectionView: View {
                 albumGenre = nil
                 albumReleaseYear = nil
                 albumArtistName = nil
+                albumCopyright = nil
+                albumReleaseDateFull = nil
                 return
             }
             let meta = await AnimatedArtworkService.shared.fetchAlbumMetadata(
@@ -2136,6 +2335,8 @@ struct YouTubeCollectionView: View {
             albumGenre = meta?.genre
             albumReleaseYear = meta?.releaseYear
             albumArtistName = meta?.artistName
+            albumCopyright = meta?.copyright
+            albumReleaseDateFull = meta?.releaseDateFull
             albumDescription = isSingleOrBundle ? nil : meta?.description
         }
         .task {
@@ -2183,6 +2384,11 @@ struct YouTubeCollectionView: View {
                 loadError = error.localizedDescription
             }
         }
+        // Fetch videos strictly matching this album's artist & track titles (independent of animated artwork or single/EP status)
+        if !displayedArtist.isEmpty && albumVideos.isEmpty {
+            let titles = tracks.map(\.title)
+            albumVideos = await yt.fetchAlbumVideos(artist: displayedArtist, albumTitle: title, trackTitles: titles, limit: 8)
+        }
         // Wait until tracks are known so Single/Bundle releases never steal the studio album's animated cover
         guard userStore.animatedArtworkMode != .off, !artist.isEmpty, !isSingleOrBundle else {
             animatedAlbumURL = nil
@@ -2198,6 +2404,94 @@ struct YouTubeCollectionView: View {
             }
             if !tracks.isEmpty {
                 await AnimatedArtworkService.shared.registerTracks(tracks.map(\.id), url: resolved, album: title)
+            }
+        }
+    }
+}
+
+/// 2-column Music Videos grid opened from an artist's "Videos musicales >" header (matches Apple Music).
+struct YouTubeArtistVideosGridView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var yt = YouTubeMusicService.shared
+
+    let title: String
+    let artistName: String
+    let videos: [PlayableTrack]
+
+    @State private var allVideos: [PlayableTrack] = []
+    @State private var isLoadingMore = false
+
+    private var displayedVideos: [PlayableTrack] {
+        allVideos.isEmpty ? videos : allVideos
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14)
+    ]
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
+                ForEach(displayedVideos) { video in
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        yt.recordRecentTrack(video)
+                        player.play(track: video, in: displayedVideos)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 10)
+                                .aspectRatio(16.0 / 9.0, contentMode: .fill)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            HStack(spacing: 4) {
+                                Text(video.title)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if video.isExplicit == true {
+                                    ExplicitBadge(useVibrancy: false)
+                                }
+                            }
+                            Text(video.year ?? video.artist)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.96))
+                    .contextMenu {
+                        Button {
+                            yt.toggleSavedVideo(video)
+                        } label: {
+                            Label(
+                                yt.isSavedVideo(video.id)
+                                    ? userStore.t("Quitar de videos guardados", "Remove from Saved Videos", "Remover dos vídeos salvos")
+                                    : userStore.t("Guardar video", "Save Video", "Salvar vídeo"),
+                                systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 120)
+        }
+        .trackDockScroll()
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if allVideos.isEmpty {
+                allVideos = videos
+            }
+            guard !artistName.isEmpty, !isLoadingMore else { return }
+            isLoadingMore = true
+            defer { isLoadingMore = false }
+            let fetched = await yt.fetchArtistAllVideos(artistName: artistName, seedVideos: videos, limit: 40)
+            if !fetched.isEmpty {
+                allVideos = fetched
             }
         }
     }

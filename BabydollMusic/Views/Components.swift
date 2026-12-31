@@ -2059,7 +2059,13 @@ struct TrackRowView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 if useVibrancy {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
+                        if track.isMusicVideo {
+                            Image(systemName: "music.note.tv")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.62))
+                                .blendMode(.plusLighter)
+                        }
                         Text(track.title)
                             .font(.system(size: 16, weight: .regular))
                             .foregroundStyle(.white.opacity(0.92))
@@ -2076,7 +2082,12 @@ struct TrackRowView: View {
                         .blendMode(.plusLighter)
                         .lineLimit(1)
                 } else {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
+                        if track.isMusicVideo {
+                            Image(systemName: "music.note.tv")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                         Text(track.title)
                             .font(.system(size: 16, weight: .regular))
                             .foregroundStyle(.primary)

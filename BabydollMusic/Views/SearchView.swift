@@ -27,9 +27,90 @@ struct SearchView: View {
     @State private var ytTracks: [PlayableTrack] = []
     @State private var ytAlbums: [YouTubeCollectionItem] = []
     @State private var ytFilterTab: SearchFilterTab = .topResults
+    @State private var ytHasSubmittedSearch = false
+    @State private var ytSuggestions: [String] = []
+    @State private var ytSongsContinuation: String?
+    @State private var ytIsLoadingMore = false
+    @State private var ytVideos: [PlayableTrack] = []
+    @State private var suppressNextSubmitReset = false
+
+    private enum SearchTopResultItem: Identifiable {
+        case artist(YouTubeArtistRef)
+        case album(YouTubeCollectionItem)
+        case track(PlayableTrack)
+        case video(PlayableTrack)
+
+        var id: String {
+            switch self {
+            case .artist(let a): return "artist:\(a.browseId ?? a.name.lowercased())"
+            case .album(let alb): return "album:\(alb.browseId)"
+            case .track(let t): return "track:\(t.id)"
+            case .video(let v): return "video:\(v.id)"
+            }
+        }
+    }
+
+    private var unifiedTopResults: [SearchTopResultItem] {
+        let qNorm = trimmedQuery
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+        let verifiedKeys = Set(ytArtists.map {
+            $0.name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+        })
+
+        var candidates: [(item: SearchTopResultItem, score: Int, order: Int)] = []
+        var order = 0
+
+        func matchScore(title: String, artist: String) -> Int {
+            let t = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            let a = artist.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            var s = 0
+            if !qNorm.isEmpty {
+                if t == qNorm { s += 120 }
+                else if t.hasPrefix(qNorm) { s += 65 }
+                else if t.contains(qNorm) { s += 30 }
+                if a == qNorm { s += 100 }
+                else if a.hasPrefix(qNorm) { s += 45 }
+                else if a.contains(qNorm) { s += 20 }
+            }
+            s += yt.tasteScore(forArtist: artist, verifiedArtistNames: verifiedKeys)
+            return s
+        }
+
+        let artistSource = ytHasSubmittedSearch ? ytArtists : Array(ytArtists.prefix(3))
+        let albumSource = ytHasSubmittedSearch ? ytAlbums : Array(ytAlbums.prefix(4))
+        let trackSource = ytHasSubmittedSearch ? ytTracks : Array(ytTracks.prefix(5))
+        let videoSource = ytHasSubmittedSearch ? ytVideos : Array(ytVideos.prefix(2))
+
+        for (i, artist) in artistSource.enumerated() {
+            let s = matchScore(title: artist.name, artist: artist.name) + max(0, 18 - i * 3)
+            candidates.append((.artist(artist), s, order))
+            order += 1
+        }
+        for (i, album) in albumSource.enumerated() {
+            let s = matchScore(title: album.title, artist: album.artist ?? "") + max(0, 20 - i * 2)
+            candidates.append((.album(album), s, order))
+            order += 1
+        }
+        for (i, track) in trackSource.enumerated() {
+            let s = matchScore(title: track.title, artist: track.artist) + max(0, 22 - i * 2)
+            candidates.append((.track(track), s, order))
+            order += 1
+        }
+        for (i, video) in videoSource.enumerated() {
+            let s = matchScore(title: video.title, artist: video.artist) + max(0, 14 - i * 2)
+            candidates.append((.video(video), s, order))
+            order += 1
+        }
+
+        return candidates.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.order < rhs.order
+        }.map(\.item)
+    }
 
     private enum SearchFilterTab: CaseIterable, Identifiable {
-        case topResults, artists, albums, songs
+        case topResults, artists, albums, songs, videos
         var id: Self { self }
     }
     @State private var ytIsSearching = false
@@ -186,9 +267,7 @@ struct SearchView: View {
                         }
                     }
                     .padding(.top, 8)
-                    .padding(.bottom, 28)
-                    // Deja un poco de recorrido para que iOS pueda esconder "Buscar"
-                    .containerRelativeFrame(.vertical, alignment: .top) { height, _ in height + 80 }
+                    .padding(.bottom, 120)
                 }
                 .trackDockScroll()
             } else if isYouTube {
@@ -216,6 +295,8 @@ struct SearchView: View {
         .onSubmit(of: .search) {
             saveRecent(trimmedQuery)
             if isYouTube {
+                ytHasSubmittedSearch = !trimmedQuery.isEmpty
+                ytFilterTab = .topResults
                 triggerYouTubeSearch(trimmedQuery)
             }
         }
@@ -223,11 +304,22 @@ struct SearchView: View {
             guard isYouTube else { return }
             ytSearchTask?.cancel()
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if suppressNextSubmitReset {
+                suppressNextSubmitReset = false
+            } else {
+                ytHasSubmittedSearch = false
+                ytFilterTab = .topResults
+            }
             if trimmed.isEmpty {
                 ytArtists = []
                 ytAlbums = []
                 ytTracks = []
+                ytSuggestions = []
+                ytSongsContinuation = nil
+                ytIsLoadingMore = false
+                ytVideos = []
                 ytFilterTab = .topResults
+                ytHasSubmittedSearch = false
                 ytSearchError = nil
                 ytIsSearching = false
                 return
@@ -676,131 +768,404 @@ struct SearchView: View {
         } else if (ytSearchError != nil && ytTracks.isEmpty && ytArtists.isEmpty && ytAlbums.isEmpty) || (ytTracks.isEmpty && ytArtists.isEmpty && ytAlbums.isEmpty) {
             ContentUnavailableView.search(text: trimmedQuery)
         } else {
-            VStack(spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(SearchFilterTab.allCases) { tab in
-                            let isSelected = ytFilterTab == tab
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    ytFilterTab = tab
-                                }
-                            } label: {
-                                Text(filterTabTitle(tab))
-                                    .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        Capsule(style: .continuous)
-                                            .fill(isSelected ? Color.blue : Color.clear)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                }
-
-                // Unified Apple Music-style flat list (no Artistas/Canciones section headers)
-                List {
-                if ytFilterTab == .topResults || ytFilterTab == .artists {
-                    ForEach(ytFilterTab == .artists ? ytArtists : Array(ytArtists.prefix(3))) { artist in
-                    NavigationLink {
-                        YouTubeArtistView(
-                            artistName: artist.name,
-                            browseId: artist.browseId,
-                            fallbackAvatarURL: artist.avatarURL
-                        )
-                        .onAppear { saveRecent(trimmedQuery) }
-                    } label: {
-                        HStack(spacing: 12) {
-                            ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
-                                .frame(width: 48, height: 48)
-                                .clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(artist.name)
-                                    .font(.body.weight(.medium))
+            // Unified Apple Music-style flat list with identical row geometry & typography across
+            // artists, albums, and songs. Filter pills only appear after pressing Enter/Search.
+            List {
+                // Live magnifying-glass suggestions while typing (matches Apple Music)
+                if !ytHasSubmittedSearch && !ytSuggestions.isEmpty {
+                    ForEach(ytSuggestions, id: \.self) { suggestion in
+                        Button {
+                            suppressNextSubmitReset = true
+                            ytHasSubmittedSearch = true
+                            ytFilterTab = .topResults
+                            query = suggestion
+                            saveRecent(suggestion)
+                            triggerYouTubeSearch(suggestion)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 16, weight: .regular))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24)
+                                Text(suggestion)
+                                    .font(.body)
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                Text(userStore.t("Artista", "Artist", "Artista"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                Spacer()
                             }
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 36 }
+                    }
+                }
+
+                let activeTab: SearchFilterTab = ytHasSubmittedSearch ? ytFilterTab : .topResults
+
+                if activeTab == .topResults {
+                    let displayItems = ytHasSubmittedSearch ? unifiedTopResults : Array(unifiedTopResults.prefix(5))
+                    ForEach(displayItems) { item in
+                        switch item {
+                        case .artist(let artist):
+                            searchArtistRow(artist)
+                        case .album(let album):
+                            searchAlbumRow(album)
+                        case .track(let track):
+                            searchTrackRow(track, queue: ytTracks)
+                        case .video(let video):
+                            searchVideoRow(video, queue: ytVideos)
                         }
                     }
-                    .listRowBackground(Color.clear)
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
-                }
 
-                }
-
-                if ytFilterTab == .topResults || ytFilterTab == .albums {
-                    ForEach(ytFilterTab == .albums ? ytAlbums : Array(ytAlbums.prefix(4))) { album in
-                    NavigationLink {
-                        YouTubeCollectionView(
-                            title: album.title,
-                            artist: album.artist ?? "",
-                            subtitle: album.subtitle,
-                            browseId: album.browseId,
-                            coverURL: album.coverURL
-                        )
-                        .onAppear {
+                    // Apple Music-style "Show All Results" button while typing
+                    if !ytHasSubmittedSearch && !trimmedQuery.isEmpty {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             saveRecent(trimmedQuery)
-                            yt.recordRecentAlbum(album)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            CachedCoverImage(url: album.coverURL, cornerRadius: 8)
-                                .frame(width: 48, height: 48)
-                                .clipped()
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 5) {
-                                    Text(album.title)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    if album.isExplicit == true {
-                                        ExplicitBadge(useVibrancy: false)
-                                    }
-                                }
-                                Text(albumSubtitleText(album))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                ytHasSubmittedSearch = true
+                                ytFilterTab = .topResults
                             }
+                        } label: {
+                            Text(userStore.t(
+                                "Mostrar todos los resultados",
+                                "Show All Results",
+                                "Mostrar todos os resultados"
+                            ))
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(Color.blue)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
                     }
-                    .listRowBackground(Color.clear)
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
-                }
-
-                }
-
-                if ytFilterTab == .topResults || ytFilterTab == .songs {
+                } else if activeTab == .artists {
+                    ForEach(ytArtists) { artist in
+                        searchArtistRow(artist)
+                    }
+                } else if activeTab == .albums {
+                    ForEach(ytAlbums) { album in
+                        searchAlbumRow(album)
+                    }
+                } else if activeTab == .songs {
                     ForEach(ytTracks) { track in
-                    TrackRowView(
-                        track: track,
-                        showArtwork: true,
-                        onAddToPlaylist: { trackForPlaylist = track },
-                        onTap: {
-                            saveRecent(trimmedQuery)
-                            yt.recordRecentTrack(track)
-                            player.play(track: track, in: ytTracks)
-                        }
-                    )
-                    .listRowBackground(Color.clear)
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+                        searchTrackRow(track, queue: ytTracks)
+                    }
+                } else {
+                    ForEach(ytVideos) { video in
+                        searchVideoRow(video, queue: ytVideos)
+                    }
                 }
-            }
+
+                // Real pagination button when more songs exist from YouTube Music
+                if ytHasSubmittedSearch && (activeTab == .topResults || activeTab == .songs), ytSongsContinuation != nil {
+                    Button {
+                        loadMoreYouTubeSongs()
+                    } label: {
+                        HStack(spacing: 10) {
+                            if ytIsLoadingMore {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text(userStore.t(
+                                "Cargar más canciones",
+                                "Show More Songs",
+                                "Carregar mais músicas"
+                            ))
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(Color.blue)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ytIsLoadingMore)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
+            .nativeTopEdge()
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if ytHasSubmittedSearch {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(SearchFilterTab.allCases) { tab in
+                                let isSelected = ytFilterTab == tab
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        ytFilterTab = tab
+                                    }
+                                } label: {
+                                    Text(filterTabTitle(tab))
+                                        .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            Capsule(style: .continuous)
+                                                .fill(isSelected ? Color.blue : Color.clear)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                    .background(.ultraThinMaterial)
+                }
+            }
             .trackDockScroll()
+        }
+    }
+
+    // MARK: - Unified Search Result Rows (exact same artwork size, font & spacing)
+
+    private func searchArtistRow(_ artist: YouTubeArtistRef) -> some View {
+        NavigationLink {
+            YouTubeArtistView(
+                artistName: artist.name,
+                browseId: artist.browseId,
+                fallbackAvatarURL: artist.avatarURL
+            )
+            .onAppear { yt.recordRecentSearchArtist(artist) }
+        } label: {
+            HStack(spacing: 12) {
+                ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
+                    .frame(width: 48, height: 48)
+                    .clipShape(Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(artist.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(userStore.t("Artista", "Artist", "Artista"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
         }
+        .listRowBackground(Color.clear)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+    }
+
+    private func searchAlbumRow(_ album: YouTubeCollectionItem) -> some View {
+        NavigationLink {
+            YouTubeCollectionView(
+                title: album.title,
+                artist: album.artist ?? "",
+                subtitle: album.subtitle,
+                browseId: album.browseId,
+                coverURL: album.coverURL
+            )
+            .onAppear {
+                yt.recordRecentAlbum(album)
+                yt.recordRecentSearchAlbum(album)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                    .frame(width: 48, height: 48)
+                    .clipped()
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(album.title)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if album.isExplicit == true {
+                            ExplicitBadge(useVibrancy: false)
+                        }
+                    }
+                    Text(albumSubtitleText(album))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .listRowBackground(Color.clear)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+    }
+
+    private func searchTrackRow(_ track: PlayableTrack, queue: [PlayableTrack]) -> some View {
+        HStack(spacing: 12) {
+            CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 8)
+                .frame(width: 48, height: 48)
+                .clipped()
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(track.title)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if track.isExplicit == true {
+                        ExplicitBadge(useVibrancy: false)
+                    }
+                }
+                Text("\(userStore.t("Canción", "Song", "Música")) · \(track.artist)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, height: 32)
+                .overlay {
+                    Menu {
+                        TrackMenuContent(
+                            track: track,
+                            player: player,
+                            onPlay: {
+                                yt.recordRecentTrack(track)
+                                yt.recordRecentSearchTrack(track)
+                                player.play(track: track, in: queue)
+                            },
+                            onAddToPlaylist: { trackForPlaylist = track },
+                            onRemoveFromPlaylist: nil
+                        )
+                    } label: {
+                        Color.clear
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .menuOrder(.fixed)
+                    .tint(.primary)
+                }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            yt.recordRecentTrack(track)
+            yt.recordRecentSearchTrack(track)
+            player.play(track: track, in: queue)
+        }
+        .contextMenu {
+            TrackMenuContent(
+                track: track,
+                player: player,
+                onPlay: {
+                    yt.recordRecentTrack(track)
+                    yt.recordRecentSearchTrack(track)
+                    player.play(track: track, in: queue)
+                },
+                onAddToPlaylist: { trackForPlaylist = track },
+                onRemoveFromPlaylist: nil
+            )
+        }
+        .listRowBackground(Color.clear)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 60 }
+    }
+
+    private func searchVideoRow(_ video: PlayableTrack, queue: [PlayableTrack]) -> some View {
+        HStack(spacing: 12) {
+            CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 6)
+                .frame(width: 86, height: 48)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(video.title)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if video.isExplicit == true {
+                        ExplicitBadge(useVibrancy: false)
+                    }
+                }
+                Text("\(userStore.t("Video musical", "Music Video", "Videoclipe")) · \(video.artist)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, height: 32)
+                .overlay {
+                    Menu {
+                        Button {
+                            yt.toggleSavedVideo(video)
+                        } label: {
+                            Label(
+                                yt.isSavedVideo(video.id)
+                                    ? userStore.t("Quitar de videos guardados", "Remove from Saved Videos", "Remover dos vídeos salvos")
+                                    : userStore.t("Guardar video", "Save Video", "Salvar vídeo"),
+                                systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                        if let url = video.shareableURL {
+                            Button {
+                                openURL(url)
+                            } label: {
+                                Label(
+                                    userStore.t("Abrir en YouTube Music", "Open in YouTube Music", "Abrir no YouTube Music"),
+                                    systemImage: "play.rectangle"
+                                )
+                            }
+                        }
+                        TrackMenuContent(
+                            track: video,
+                            player: player,
+                            onPlay: {
+                                yt.recordRecentTrack(video)
+                                yt.recordRecentSearchTrack(video)
+                                player.play(track: video, in: queue)
+                            },
+                            onAddToPlaylist: { trackForPlaylist = video },
+                            onRemoveFromPlaylist: nil
+                        )
+                    } label: {
+                        Color.clear
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .menuOrder(.fixed)
+                    .tint(.primary)
+                }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            yt.recordRecentTrack(video)
+            yt.recordRecentSearchTrack(video)
+            player.play(track: video, in: queue)
+        }
+        .contextMenu {
+            Button {
+                yt.toggleSavedVideo(video)
+            } label: {
+                Label(
+                    yt.isSavedVideo(video.id)
+                        ? userStore.t("Quitar de videos guardados", "Remove from Saved Videos", "Remover dos vídeos salvos")
+                        : userStore.t("Guardar video", "Save Video", "Salvar vídeo"),
+                    systemImage: yt.isSavedVideo(video.id) ? "bookmark.fill" : "bookmark"
+                )
+            }
+            if let url = video.shareableURL {
+                Button {
+                    openURL(url)
+                } label: {
+                    Label(
+                        userStore.t("Abrir en YouTube Music", "Open in YouTube Music", "Abrir no YouTube Music"),
+                        systemImage: "play.rectangle"
+                    )
+                }
+            }
+        }
+        .listRowBackground(Color.clear)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 98 }
     }
 
     private func filterTabTitle(_ tab: SearchFilterTab) -> String {
@@ -809,16 +1174,24 @@ struct SearchView: View {
         case .artists:    return userStore.t("Artistas", "Artists", "Artistas")
         case .albums:     return userStore.t("Álbumes", "Albums", "Álbuns")
         case .songs:      return userStore.t("Canciones", "Songs", "Músicas")
+        case .videos:     return userStore.t("Videos", "Videos", "Vídeos")
         }
     }
 
     private func albumSubtitleText(_ album: YouTubeCollectionItem) -> String {
         let label = userStore.t("Álbum", "Album", "Álbum")
+        let sub = album.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subLower = sub.lowercased()
+        let alreadyTyped = subLower.hasPrefix("álbum") || subLower.hasPrefix("album")
+            || subLower.hasPrefix("single") || subLower.hasPrefix("ep")
+        if alreadyTyped && !sub.isEmpty {
+            return sub
+        }
         if let a = album.artist, !a.isEmpty {
             return "\(label) · \(a)"
         }
-        if !album.subtitle.isEmpty {
-            return "\(label) · \(album.subtitle)"
+        if !sub.isEmpty {
+            return "\(label) · \(sub)"
         }
         return label
     }
@@ -826,9 +1199,9 @@ struct SearchView: View {
     // MARK: - Shared Recents List & Browse Tile
 
     private var recentsList: some View {
-        let hasRichRecents = isYouTube && (!yt.followedArtists.isEmpty || !yt.recentAlbums.isEmpty)
+        let hasUnifiedRecents = isYouTube && !yt.recentSearchItems.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
-            if hasRichRecents || !activeRecents.isEmpty {
+            if hasUnifiedRecents || !activeRecents.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(userStore.t("Búsquedas recientes", "Recent Searches", "Buscas recentes"))
@@ -849,87 +1222,21 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, 18)
 
-                    if hasRichRecents {
+                    if hasUnifiedRecents {
                         VStack(spacing: 0) {
-                            ForEach(yt.followedArtists.prefix(5)) { artist in
-                                NavigationLink {
-                                    YouTubeArtistView(
-                                        artistName: artist.name,
-                                        browseId: artist.browseId,
-                                        fallbackAvatarURL: artist.avatarURL
-                                    )
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
-                                            .frame(width: 48, height: 48)
-                                            .clipShape(Circle())
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(artist.name)
-                                                .font(.body.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text(userStore.t("Artista", "Artist", "Artista"))
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 8)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                Divider()
-                                    .padding(.leading, 78)
-                                    .padding(.trailing, 18)
-                            }
-
-                            ForEach(yt.recentAlbums.prefix(4)) { album in
-                                NavigationLink {
-                                    YouTubeCollectionView(
-                                        title: album.title,
-                                        artist: album.artist ?? "",
-                                        subtitle: album.subtitle,
-                                        browseId: album.browseId,
-                                        coverURL: album.coverURL
-                                    )
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        CachedCoverImage(url: album.coverURL, cornerRadius: 8)
-                                            .frame(width: 48, height: 48)
-                                            .clipped()
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(album.title)
-                                                .font(.body.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text(albumSubtitleText(album))
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 8)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                Divider()
-                                    .padding(.leading, 78)
-                                    .padding(.trailing, 18)
+                            ForEach(yt.recentSearchItems) { entry in
+                                recentSearchEntryRow(entry)
                             }
                         }
                     } else {
                         VStack(spacing: 0) {
                             ForEach(activeRecents, id: \.self) { item in
                                 Button {
+                                    if isYouTube {
+                                        suppressNextSubmitReset = true
+                                        ytHasSubmittedSearch = true
+                                        ytFilterTab = .topResults
+                                    }
                                     query = item
                                     if isYouTube {
                                         triggerYouTubeSearch(item)
@@ -978,6 +1285,183 @@ struct SearchView: View {
         }
     }
 
+    @ViewBuilder
+    private func recentSearchEntryRow(_ entry: YouTubeRecentSearchEntry) -> some View {
+        switch entry {
+        case .artist(let artist):
+            NavigationLink {
+                YouTubeArtistView(
+                    artistName: artist.name,
+                    browseId: artist.browseId,
+                    fallbackAvatarURL: artist.avatarURL
+                )
+                .onAppear { yt.recordRecentSearchArtist(artist) }
+            } label: {
+                HStack(spacing: 12) {
+                    ArtistAvatarImage(artistName: artist.name, fallbackURL: artist.avatarURL, cornerRadius: 24)
+                        .frame(width: 48, height: 48)
+                        .clipShape(Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(artist.name)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(userStore.t("Artista", "Artist", "Artista"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu { recentEntryDeleteButton(entry) }
+            Divider()
+                .padding(.leading, 78)
+                .padding(.trailing, 18)
+
+        case .album(let album):
+            NavigationLink {
+                YouTubeCollectionView(
+                    title: album.title,
+                    artist: album.artist ?? "",
+                    subtitle: album.subtitle,
+                    browseId: album.browseId,
+                    coverURL: album.coverURL
+                )
+                .onAppear {
+                    yt.recordRecentAlbum(album)
+                    yt.recordRecentSearchAlbum(album)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    CachedCoverImage(url: album.coverURL, cornerRadius: 8)
+                        .frame(width: 48, height: 48)
+                        .clipped()
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(album.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if album.isExplicit == true {
+                                ExplicitBadge(useVibrancy: false)
+                            }
+                        }
+                        Text(albumSubtitleText(album))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu { recentEntryDeleteButton(entry) }
+            Divider()
+                .padding(.leading, 78)
+                .padding(.trailing, 18)
+
+        case .track(let track):
+            Button {
+                yt.recordRecentTrack(track)
+                yt.recordRecentSearchTrack(track)
+                player.play(track: track, in: [track])
+            } label: {
+                HStack(spacing: 12) {
+                    CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 8)
+                        .frame(width: 48, height: 48)
+                        .clipped()
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(track.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if track.isExplicit == true {
+                                ExplicitBadge(useVibrancy: false)
+                            }
+                        }
+                        Text("\(userStore.t("Canción", "Song", "Música")) · \(track.artist)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu { recentEntryDeleteButton(entry) }
+            Divider()
+                .padding(.leading, 78)
+                .padding(.trailing, 18)
+
+        case .query(let item):
+            Button {
+                suppressNextSubmitReset = true
+                ytHasSubmittedSearch = true
+                ytFilterTab = .topResults
+                query = item
+                yt.recordSearch(item)
+                triggerYouTubeSearch(item)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "clock")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24)
+                    Text(item)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "arrow.up.left")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu { recentEntryDeleteButton(entry) }
+            Divider()
+                .padding(.leading, 54)
+                .padding(.trailing, 18)
+        }
+    }
+
+    private func recentEntryDeleteButton(_ entry: YouTubeRecentSearchEntry) -> some View {
+        Button(role: .destructive) {
+            yt.removeRecentSearchEntry(entry)
+        } label: {
+            Label {
+                Text(userStore.t("Eliminar", "Remove", "Remover"))
+            } icon: {
+                Image(systemName: "trash")
+                    .font(.system(size: 14, weight: .medium))
+            }
+            .foregroundStyle(.red)
+        }
+        .tint(.red)
+    }
+
     private func browseTile(title: String, icon: String, cover: URL? = nil, colors: [Color]) -> some View {
         colors[0]
             .frame(height: 95)
@@ -1024,19 +1508,41 @@ struct SearchView: View {
         defer { ytIsSearching = false }
         do {
             async let allTask = yt.searchAll(query: text)
-            async let albumsTask = yt.searchAlbums(query: text)
+            async let albumsTask = yt.searchAlbums(query: text, limit: 10)
+            async let suggTask = yt.fetchSearchSuggestions(query: text, limit: 3)
+            async let videosTask = yt.searchVideos(query: text, limit: 12)
             let found = try await allTask
             let albums = await albumsTask
+            let suggestions = await suggTask
+            let videos = await videosTask
             guard !Task.isCancelled else { return }
             ytArtists = found.artists
             ytAlbums = albums
             ytTracks = found.tracks
+            ytSuggestions = suggestions
+            ytVideos = videos
+            ytSongsContinuation = found.songsContinuation
         } catch {
             guard !Task.isCancelled else { return }
             ytSearchError = error.localizedDescription
             ytArtists = []
             ytAlbums = []
             ytTracks = []
+        }
+    }
+
+    private func loadMoreYouTubeSongs() {
+        guard !ytIsLoadingMore, let token = ytSongsContinuation else { return }
+        let q = trimmedQuery
+        ytIsLoadingMore = true
+        Task {
+            let result = await yt.fetchMoreSearchSongs(continuation: token, query: q)
+            ytIsLoadingMore = false
+            guard q == trimmedQuery else { return }
+            var existing = Set(ytTracks.map(\.id))
+            let newOnes = result.tracks.filter { existing.insert($0.id).inserted }
+            ytTracks.append(contentsOf: newOnes)
+            ytSongsContinuation = newOnes.isEmpty ? nil : result.nextContinuation
         }
     }
 
@@ -1078,6 +1584,7 @@ struct SearchBrowseCategory: Identifiable, Hashable {
     let subtitlePT: String
     let query: String
     let albumQuery: String
+    let seedArtists: [String]
     let icon: String
     let accentColor: Color
     let secondaryColor: Color
@@ -1095,8 +1602,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Sesiones electrónicas, remixes y energía continua para cualquier momento.",
             subtitleEN: "Electronic sets, remixes, and nonstop energy for any moment.",
             subtitlePT: "Sets eletrônicos, remixes e energia contínua para qualquer momento.",
-            query: "dj mix electronic dance hits",
-            albumQuery: "electronic dance album",
+            query: "Calvin Harris",
+            albumQuery: "Fred again",
+            seedArtists: ["Calvin Harris", "Fred again..", "Disclosure", "KAYTRANADA", "Peggy Gou", "David Guetta", "Tiësto"],
             icon: "dial.high.fill",
             accentColor: Color(red: 0.08, green: 0.78, blue: 0.48),
             secondaryColor: Color(red: 0.03, green: 0.32, blue: 0.22)
@@ -1109,8 +1617,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Las canciones más grandes del momento, todas en un solo lugar.",
             subtitleEN: "The biggest songs right now, all in one place.",
             subtitlePT: "As maiores músicas do momento, todas em um só lugar.",
-            query: "today top hits pop songs",
-            albumQuery: "pop hits album",
+            query: "Sabrina Carpenter",
+            albumQuery: "Ariana Grande",
+            seedArtists: ["Sabrina Carpenter", "Bruno Mars", "Dua Lipa", "The Weeknd", "Ariana Grande", "Billie Eilish", "Taylor Swift", "Olivia Rodrigo"],
             icon: "sparkles",
             accentColor: Color(red: 0.92, green: 0.74, blue: 0.08),
             secondaryColor: Color(red: 0.48, green: 0.34, blue: 0.04)
@@ -1123,8 +1632,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Lo más escuchado y los lanzamientos que están marcando tendencia.",
             subtitleEN: "The most played tracks and releases topping the charts.",
             subtitlePT: "As mais ouvidas e os lançamentos que dominam as paradas.",
-            query: "global top 100 songs",
-            albumQuery: "top chart albums",
+            query: "Bad Bunny",
+            albumQuery: "The Weeknd",
+            seedArtists: ["Bad Bunny", "The Weeknd", "Kendrick Lamar", "Lady Gaga", "Sabrina Carpenter", "SZA", "Billie Eilish", "Taylor Swift"],
             icon: "chart.bar.fill",
             accentColor: Color(red: 0.56, green: 0.58, blue: 0.10),
             secondaryColor: Color(red: 0.22, green: 0.24, blue: 0.06)
@@ -1137,8 +1647,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Ritmos intensos para encender la pista y subir el ánimo.",
             subtitleEN: "High-energy beats to get the room moving.",
             subtitlePT: "Batidas vibrantes para animar qualquer festa.",
-            query: "party dance club hits",
-            albumQuery: "dance party album",
+            query: "Charli xcx",
+            albumQuery: "Dua Lipa",
+            seedArtists: ["Charli xcx", "Dua Lipa", "Calvin Harris", "Bad Bunny", "Rauw Alejandro", "Beyoncé", "Troye Sivan"],
             icon: "party.popper.fill",
             accentColor: Color(red: 0.86, green: 0.24, blue: 0.62),
             secondaryColor: Color(red: 0.36, green: 0.08, blue: 0.28)
@@ -1151,8 +1662,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Sonidos frescos, sol y vibra ligera para escuchar todo el día.",
             subtitleEN: "Sun-drenched sounds and effortless vibes all day long.",
             subtitlePT: "Sons leves e ensolarados para curtir o dia todo.",
-            query: "summer vibes pop hits",
-            albumQuery: "summer pop album",
+            query: "Dua Lipa",
+            albumQuery: "Karol G",
+            seedArtists: ["Dua Lipa", "Karol G", "Sabrina Carpenter", "Tyla", "Harry Styles", "Feid", "Doja Cat"],
             icon: "sun.max.fill",
             accentColor: Color(red: 0.96, green: 0.58, blue: 0.16),
             secondaryColor: Color(red: 0.14, green: 0.48, blue: 0.72)
@@ -1165,8 +1677,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Los discos y canciones que definieron este año en todo el mundo.",
             subtitleEN: "The albums and songs that defined this year worldwide.",
             subtitlePT: "Os álbuns e músicas que definiram este ano no mundo todo.",
-            query: "best songs of \(currentYearString) pop",
-            albumQuery: "best albums \(currentYearString)",
+            query: "Ariana Grande",
+            albumQuery: "Olivia Rodrigo",
+            seedArtists: ["Billie Eilish", "Kendrick Lamar", "Bad Bunny", "Olivia Rodrigo", "Ariana Grande", "SZA", "Charli xcx", "Chappell Roan", "Sabrina Carpenter", "Taylor Swift"],
             icon: "crown.fill",
             accentColor: Color(red: 0.52, green: 0.64, blue: 0.72),
             secondaryColor: Color(red: 0.18, green: 0.24, blue: 0.30)
@@ -1179,8 +1692,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Desde tu primer kilómetro hasta tu mejor marca, música para cada entrenamiento.",
             subtitleEN: "From first steps to personal bests, music to fuel every workout.",
             subtitlePT: "Do aquecimento ao último treino, música para dar energia.",
-            query: "workout gym running motivation hits",
-            albumQuery: "workout energy music",
+            query: "Travis Scott",
+            albumQuery: "Drake",
+            seedArtists: ["Travis Scott", "Drake", "Kendrick Lamar", "Eminem", "Dua Lipa", "Fred again..", "David Guetta"],
             icon: "figure.run",
             accentColor: Color(red: 0.66, green: 0.78, blue: 0.08),
             secondaryColor: Color(red: 0.24, green: 0.30, blue: 0.04)
@@ -1193,8 +1707,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Melodías suaves y atmósferas tranquilas para desconectar.",
             subtitleEN: "Soft melodies and calm atmospheres to unwind.",
             subtitlePT: "Melodias suaves e climas tranquilos para relaxar.",
-            query: "chill acoustic relaxing indie",
-            albumQuery: "chill ambient album",
+            query: "Cigarettes After Sex",
+            albumQuery: "Clairo",
+            seedArtists: ["Cigarettes After Sex", "Clairo", "Lana Del Rey", "Frank Ocean", "Men I Trust", "Kali Uchis", "Beabadoobee"],
             icon: "water.waves",
             accentColor: Color(red: 0.12, green: 0.52, blue: 0.58),
             secondaryColor: Color(red: 0.05, green: 0.20, blue: 0.24)
@@ -1207,8 +1722,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Reggaetón, trap latino y los estrenos más pegados.",
             subtitleEN: "Reggaeton, Latin trap, and the hottest releases.",
             subtitlePT: "Reggaeton, trap latino e os maiores lançamentos.",
-            query: "reggaeton latino urbano hits",
-            albumQuery: "reggaeton urbano album",
+            query: "Bad Bunny",
+            albumQuery: "Feid",
+            seedArtists: ["Bad Bunny", "Feid", "Karol G", "Rauw Alejandro", "ROSALÍA", "Myke Towers", "Eladio Carrión", "Young Miko"],
             icon: "flame.fill",
             accentColor: Color(red: 0.18, green: 0.44, blue: 0.88),
             secondaryColor: Color(red: 0.08, green: 0.16, blue: 0.40)
@@ -1221,8 +1737,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Estrellas globales, coros pegajosos y producciones impecables.",
             subtitleEN: "Global stars, huge choruses, and standout production.",
             subtitlePT: "Estrelas globais, refrões marcantes e grandes produções.",
-            query: "pop superstars essentials",
-            albumQuery: "pop album essentials",
+            query: "Ariana Grande",
+            albumQuery: "Olivia Rodrigo",
+            seedArtists: ["Ariana Grande", "Olivia Rodrigo", "Taylor Swift", "Chappell Roan", "Gracie Abrams", "Lady Gaga", "Charli xcx", "Sabrina Carpenter", "Billie Eilish", "Dua Lipa"],
             icon: "star.fill",
             accentColor: Color(red: 0.88, green: 0.16, blue: 0.30),
             secondaryColor: Color(red: 0.38, green: 0.06, blue: 0.16)
@@ -1235,8 +1752,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Voces con alma, groove aterciopelado y clásicos modernos.",
             subtitleEN: "Soulful vocals, smooth grooves, and modern classics.",
             subtitlePT: "Vozes marcantes, groove suave e clássicos modernos.",
-            query: "r&b soul essentials",
-            albumQuery: "r&b soul album",
+            query: "SZA",
+            albumQuery: "Frank Ocean",
+            seedArtists: ["SZA", "Frank Ocean", "Summer Walker", "Daniel Caesar", "Brent Faiyaz", "Kali Uchis", "Olivia Dean", "Victoria Monét"],
             icon: "waveform",
             accentColor: Color(red: 0.86, green: 0.46, blue: 0.16),
             secondaryColor: Color(red: 0.40, green: 0.18, blue: 0.06)
@@ -1249,8 +1767,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Guitarras alternativas, pop alternativo y nuevas voces.",
             subtitleEN: "Alternative guitars, bedroom pop, and emerging voices.",
             subtitlePT: "Guitarras alternativas, pop indie e novas vozes.",
-            query: "indie pop alternative essentials",
-            albumQuery: "indie alternative album",
+            query: "Tame Impala",
+            albumQuery: "Arctic Monkeys",
+            seedArtists: ["Tame Impala", "Arctic Monkeys", "The Neighbourhood", "Clairo", "Mitski", "Laufey", "Phoebe Bridgers", "Beabadoobee"],
             icon: "guitars.fill",
             accentColor: Color(red: 0.48, green: 0.28, blue: 0.80),
             secondaryColor: Color(red: 0.20, green: 0.10, blue: 0.38)
@@ -1263,8 +1782,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Barras, beats pesados y los lanzamientos clave del rap.",
             subtitleEN: "Bars, heavy beats, and the essential rap releases.",
             subtitlePT: "Rimas, batidas fortes e os principais lançamentos do rap.",
-            query: "hip hop rap hits essentials",
-            albumQuery: "hip hop rap album",
+            query: "Kendrick Lamar",
+            albumQuery: "Tyler, The Creator",
+            seedArtists: ["Kendrick Lamar", "Tyler, The Creator", "Travis Scott", "Drake", "J. Cole", "Future", "Playboi Carti", "A$AP Rocky"],
             icon: "mic.fill",
             accentColor: Color(red: 0.78, green: 0.18, blue: 0.16),
             secondaryColor: Color(red: 0.30, green: 0.06, blue: 0.08)
@@ -1277,8 +1797,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Clásicos inolvidables y guitarras que nunca pasan de moda.",
             subtitleEN: "Timeless anthems and guitars that never fade.",
             subtitlePT: "Clássicos inesquecíveis e guitarras marcantes.",
-            query: "rock classics alternative hits",
-            albumQuery: "rock album essentials",
+            query: "Radiohead",
+            albumQuery: "Fleetwood Mac",
+            seedArtists: ["Radiohead", "Fleetwood Mac", "Arctic Monkeys", "Nirvana", "The Strokes", "Paramore", "Queen", "Coldplay"],
             icon: "bolt.fill",
             accentColor: Color(red: 0.62, green: 0.14, blue: 0.24),
             secondaryColor: Color(red: 0.20, green: 0.06, blue: 0.10)
@@ -1291,8 +1812,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Canciones intensas y melodías hechas para dedicar.",
             subtitleEN: "Heartfelt songs and slow melodies made to share.",
             subtitlePT: "Canções apaixonadas e melodias para ouvir a dois.",
-            query: "baladas romanticas love songs",
-            albumQuery: "romantic ballads album",
+            query: "Adele",
+            albumQuery: "Lana Del Rey",
+            seedArtists: ["Adele", "Lana Del Rey", "Sam Smith", "Luis Miguel", "Natalia Lafourcade", "Bruno Mars", "Hozier", "Laufey"],
             icon: "heart.fill",
             accentColor: Color(red: 0.90, green: 0.32, blue: 0.46),
             secondaryColor: Color(red: 0.40, green: 0.10, blue: 0.20)
@@ -1305,8 +1827,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "House, synth y drops brillantes para la pista.",
             subtitleEN: "House, synths, and sparkling drops for the floor.",
             subtitlePT: "House, sintetizadores e batidas para a pista.",
-            query: "electronic house edm hits",
-            albumQuery: "electronic house album",
+            query: "Daft Punk",
+            albumQuery: "Justice",
+            seedArtists: ["Daft Punk", "Justice", "Disclosure", "RÜFÜS DU SOL", "Fred again..", "Kaytranada", "ODESZA", "Peggy Gou"],
             icon: "waveform.path.ecg",
             accentColor: Color(red: 0.06, green: 0.68, blue: 0.86),
             secondaryColor: Color(red: 0.04, green: 0.26, blue: 0.40)
@@ -1319,8 +1842,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Salsa, merengue y ritmos calientes con sabor latino.",
             subtitleEN: "Salsa, merengue, and warm Latin rhythms.",
             subtitlePT: "Salsa, ritmos quentes e clássicos latinos.",
-            query: "salsa bachata tropical hits",
-            albumQuery: "salsa tropical album",
+            query: "Marc Anthony",
+            albumQuery: "Romeo Santos",
+            seedArtists: ["Marc Anthony", "Romeo Santos", "Juan Luis Guerra", "Carlos Vives", "Aventura", "Celia Cruz", "Rubén Blades"],
             icon: "music.quarternote.3",
             accentColor: Color(red: 0.94, green: 0.42, blue: 0.12),
             secondaryColor: Color(red: 0.42, green: 0.16, blue: 0.04)
@@ -1333,8 +1857,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Coreografías, pop global y los estrenos más recientes de Corea.",
             subtitleEN: "Global pop and the freshest releases straight from Korea.",
             subtitlePT: "Pop global e os maiores lançamentos da Coreia.",
-            query: "kpop hits top songs",
-            albumQuery: "kpop album essentials",
+            query: "NewJeans",
+            albumQuery: "BLACKPINK",
+            seedArtists: ["NewJeans", "BLACKPINK", "LE SSERAFIM", "aespa", "TWICE", "BTS", "JENNIE", "Stray Kids"],
             icon: "sparkles.tv.fill",
             accentColor: Color(red: 0.72, green: 0.26, blue: 0.88),
             secondaryColor: Color(red: 0.30, green: 0.08, blue: 0.42)
@@ -1344,11 +1869,12 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             titleES: "Enfoque",
             titleEN: "Focus",
             titlePT: "Foco",
-            subtitleES: "Lo-fi, piano e instrumentales para estudiar o trabajar sin distraerte.",
-            subtitleEN: "Lo-fi, piano, and instrumentals for deep work and study.",
-            subtitlePT: "Lo-fi, piano e instrumentais para estudar ou trabalhar.",
-            query: "lofi chill instrumental study focus",
-            albumQuery: "instrumental piano study album",
+            subtitleES: "Piano, ambient e instrumentales para estudiar o trabajar sin distraerte.",
+            subtitleEN: "Piano, ambient, and instrumentals for deep work and study.",
+            subtitlePT: "Piano, ambient e instrumentais para estudar ou trabalhar.",
+            query: "Ludovico Einaudi",
+            albumQuery: "Max Richter",
+            seedArtists: ["Ludovico Einaudi", "Max Richter", "Nils Frahm", "Ólafur Arnalds", "Brian Eno", "Ryuichi Sakamoto"],
             icon: "headphones",
             accentColor: Color(red: 0.24, green: 0.58, blue: 0.46),
             secondaryColor: Color(red: 0.10, green: 0.24, blue: 0.20)
@@ -1361,8 +1887,9 @@ struct SearchBrowseCategory: Identifiable, Hashable {
             subtitleES: "Sonidos oscuros, suaves y envolventes para después de medianoche.",
             subtitleEN: "Moody, lush tracks tailored for after midnight.",
             subtitlePT: "Sons suaves e envolventes para depois da meia-noite.",
-            query: "late night vibes moody r&b pop",
-            albumQuery: "late night moody album",
+            query: "The Weeknd",
+            albumQuery: "Frank Ocean",
+            seedArtists: ["The Weeknd", "Frank Ocean", "Cigarettes After Sex", "Brent Faiyaz", "SZA", "Lana Del Rey", "FKA twigs"],
             icon: "moon.stars.fill",
             accentColor: Color(red: 0.28, green: 0.26, blue: 0.74),
             secondaryColor: Color(red: 0.10, green: 0.08, blue: 0.28)
@@ -1383,8 +1910,8 @@ final class SearchBrowseCache: ObservableObject {
     @Published private(set) var coverURLs: [String: URL] = [:]
     private var payloads: [String: Payload] = [:]
     private var loadingCovers = Set<String>()
-    private let coverDefaultsKey = "bm_search_cat_covers_v1"
-    private let coverTimestampKey = "bm_search_cat_covers_ts_v1"
+    private let coverDefaultsKey = "bm_search_cat_covers_v2"
+    private let coverTimestampKey = "bm_search_cat_covers_ts_v2"
     private let coverTTL: TimeInterval = 24 * 60 * 60
     private var coverTimestamps: [String: TimeInterval] = [:]
 
@@ -1414,6 +1941,29 @@ final class SearchBrowseCache: ObservableObject {
         UserDefaults.standard.set(coverTimestamps, forKey: coverTimestampKey)
     }
 
+    /// Picks up to `count` seed artists, putting any matching user-followed / recently played artists first.
+    private func prioritizedSeeds(for category: SearchBrowseCategory, count: Int) -> [String] {
+        let yt = YouTubeMusicService.shared
+        func norm(_ s: String) -> String {
+            s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .lowercased()
+                .filter { $0.isLetter || $0.isNumber }
+        }
+        let followedKeys = Set(yt.followedArtists.map { norm($0.name) })
+        let recentKeys = Set(yt.recentTracks.prefix(20).map { norm($0.artist) })
+
+        let ranked = category.seedArtists.enumerated().sorted { lhs, rhs in
+            let lName = norm(lhs.element)
+            let rName = norm(rhs.element)
+            let lScore = (followedKeys.contains(lName) ? 10 : 0) + (recentKeys.contains(lName) ? 6 : 0)
+            let rScore = (followedKeys.contains(rName) ? 10 : 0) + (recentKeys.contains(rName) ? 6 : 0)
+            if lScore != rScore { return lScore > rScore }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        return Array(ranked.prefix(count))
+    }
+
     func loadCoverIfNeeded(for category: SearchBrowseCategory) async {
         let now = Date().timeIntervalSince1970
         let lastUpdated = coverTimestamps[category.id] ?? 0
@@ -1422,10 +1972,20 @@ final class SearchBrowseCache: ObservableObject {
         loadingCovers.insert(category.id)
         defer { loadingCovers.remove(category.id) }
 
+        let seed = prioritizedSeeds(for: category, count: 1).first ?? category.query
         do {
-            let result = try await YouTubeMusicService.shared.searchAll(query: category.query)
-            if let artURL = result.tracks.compactMap { $0.coverURL ?? $0.thumbURL }.first
-                ?? result.artists.first(where: { $0.avatarURL != nil })?.avatarURL {
+            let result = try await YouTubeMusicService.shared.searchAll(query: seed)
+            let cleanTracks = YouTubeMusicService.shared.filterAndRankTracks(
+                result.tracks,
+                query: seed,
+                strictRecommendation: true,
+                verifiedArtists: result.artists
+            )
+            let cleanArtists = result.artists.filter {
+                !YouTubeMusicService.isExplicitAIContent(title: $0.name)
+            }
+            if let artURL = cleanArtists.first(where: { $0.avatarURL != nil })?.avatarURL
+                ?? cleanTracks.compactMap({ $0.coverURL ?? $0.thumbURL }).first {
                 coverURLs[category.id] = artURL
                 coverTimestamps[category.id] = Date().timeIntervalSince1970
                 saveCoverCache()
@@ -1439,24 +1999,129 @@ final class SearchBrowseCache: ObservableObject {
         if !force, let cached = payloads[category.id] {
             return cached
         }
-        do {
-            async let allTask = YouTubeMusicService.shared.searchAll(query: category.query)
-            async let albumsTask = YouTubeMusicService.shared.searchAlbums(query: category.albumQuery, limit: 14)
-            let found = try await allTask
-            let albums = await albumsTask
-            let payload = Payload(artists: found.artists, albums: albums, tracks: found.tracks)
+        let yt = YouTubeMusicService.shared
+        let seeds = prioritizedSeeds(for: category, count: 5)
+
+        typealias SeedResult = (seed: String, artist: YouTubeArtistRef?, albums: [YouTubeCollectionItem], tracks: [PlayableTrack])
+        var seedResults: [SeedResult] = []
+
+        await withTaskGroup(of: SeedResult.self) { group in
+            for seed in seeds {
+                group.addTask {
+                    async let allTask = try? yt.searchAll(query: seed)
+                    async let albumsTask = yt.searchAlbums(query: seed, limit: 6)
+                    let found = await allTask
+                    let rawAlbums = await albumsTask
+                    func normKey(_ s: String) -> String {
+                        s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                            .lowercased()
+                            .filter { $0.isLetter || $0.isNumber }
+                    }
+                    func artistMatches(_ rawArtist: String, seed: String) -> Bool {
+                        let sKey = normKey(seed)
+                        guard !sKey.isEmpty else { return false }
+                        let parts = rawArtist
+                            .replacingOccurrences(of: " feat. ", with: ",")
+                            .replacingOccurrences(of: " ft. ", with: ",")
+                            .replacingOccurrences(of: " y ", with: ",")
+                            .replacingOccurrences(of: " and ", with: ",")
+                            .replacingOccurrences(of: " x ", with: ",")
+                            .replacingOccurrences(of: " & ", with: ",")
+                            .split(separator: ",")
+                        return parts.contains { normKey(String($0)) == sKey }
+                    }
+                    let seedKey = normKey(seed)
+                    let isFocusCategory = category.id == "focus"
+
+                    let matchedArtist = found?.artists.first(where: {
+                        normKey($0.name) == seedKey
+                    }) ?? found?.artists.first(where: {
+                        normKey($0.name).contains(seedKey) && !YouTubeMusicService.isSpamCompilation(title: $0.name, artist: $0.name)
+                    })
+
+                    let cleanTracks = (found?.tracks ?? []).filter { track in
+                        guard artistMatches(track.artist, seed: seed) else { return false }
+                        if !isFocusCategory {
+                            let tLow = track.title.lowercased()
+                            if tLow.contains("(instrumental)") || tLow.contains("[instrumental]") {
+                                return false
+                            }
+                        }
+                        return !YouTubeMusicService.isExplicitAIContent(title: track.title, artist: track.artist)
+                            && !YouTubeMusicService.isSpamCompilation(title: track.title, artist: track.artist)
+                    }
+
+                    let cleanAlbums = rawAlbums.filter { alb in
+                        guard let albArtist = alb.artist, !albArtist.isEmpty, artistMatches(albArtist, seed: seed) else {
+                            return false
+                        }
+                        return !YouTubeMusicService.isExplicitAIContent(title: alb.title, artist: albArtist, subtitle: alb.subtitle)
+                            && !YouTubeMusicService.isSpamCompilation(title: alb.title, artist: albArtist, subtitle: alb.subtitle)
+                    }
+
+                    return (
+                        seed: seed,
+                        artist: matchedArtist,
+                        albums: Array(cleanAlbums.prefix(3)),
+                        tracks: Array(cleanTracks.prefix(5))
+                    )
+                }
+            }
+            for await res in group {
+                seedResults.append(res)
+            }
+        }
+
+        // Preserve prioritized seed order
+        let orderMap = Dictionary(uniqueKeysWithValues: seeds.enumerated().map { ($0.element, $0.offset) })
+        seedResults.sort { (orderMap[$0.seed] ?? 99) < (orderMap[$1.seed] ?? 99) }
+
+        var artists: [YouTubeArtistRef] = []
+        var seenArtists = Set<String>()
+        for r in seedResults {
+            if let a = r.artist, seenArtists.insert(a.browseId ?? a.name.lowercased()).inserted {
+                artists.append(a)
+            }
+        }
+
+        // Interleave albums & tracks across the real artists for Apple Music-style variety
+        var albums: [YouTubeCollectionItem] = []
+        var seenAlbums = Set<String>()
+        let maxAlb = seedResults.map { $0.albums.count }.max() ?? 0
+        for idx in 0..<maxAlb {
+            for r in seedResults where idx < r.albums.count {
+                let alb = r.albums[idx]
+                if seenAlbums.insert(alb.browseId).inserted {
+                    albums.append(alb)
+                }
+            }
+        }
+
+        var tracks: [PlayableTrack] = []
+        var seenTracks = Set<String>()
+        let maxTrk = seedResults.map { $0.tracks.count }.max() ?? 0
+        for idx in 0..<maxTrk {
+            for r in seedResults where idx < r.tracks.count {
+                let trk = r.tracks[idx]
+                if seenTracks.insert(trk.id).inserted {
+                    tracks.append(trk)
+                }
+            }
+        }
+
+        let payload = Payload(artists: artists, albums: Array(albums.prefix(14)), tracks: tracks)
+        if !artists.isEmpty || !albums.isEmpty || !tracks.isEmpty {
             payloads[category.id] = payload
             if coverURLs[category.id] == nil,
-               let artURL = albums.first(where: { $0.coverURL != nil })?.coverURL
-                ?? found.tracks.compactMap { $0.coverURL ?? $0.thumbURL }.first {
+               let artURL = payload.artists.first(where: { $0.avatarURL != nil })?.avatarURL
+                ?? payload.albums.first(where: { $0.coverURL != nil })?.coverURL
+                ?? tracks.compactMap({ $0.coverURL ?? $0.thumbURL }).first {
                 coverURLs[category.id] = artURL
                 coverTimestamps[category.id] = Date().timeIntervalSince1970
                 saveCoverCache()
             }
-            return payload
-        } catch {
-            return nil
         }
+        return payload
     }
 }
 
@@ -1606,8 +2271,7 @@ struct SearchCategoryDetailView: View {
             )
             .ignoresSafeArea()
         )
-        .navigationTitle(titleText)
-        .navigationBarTitleDisplayMode(.inline)
+        .settingsHeader(titleText)
         .sheet(item: $trackForPlaylist) { track in
             PlaylistPickerSheet(track: track)
         }
@@ -1624,17 +2288,12 @@ struct SearchCategoryDetailView: View {
     }
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(titleText)
-                .font(.system(size: 34, weight: .bold))
-                .foregroundStyle(.primary)
-            Text(subtitleText)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 12)
+        Text(subtitleText)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 18)
+            .padding(.top, 2)
     }
 
     private var featuredHeroShelf: some View {

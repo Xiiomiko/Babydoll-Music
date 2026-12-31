@@ -66,6 +66,7 @@ struct ResolvedYouTubeStream: Sendable {
     let contentLength: Int64?
     let duration: Double?
     let expiresAt: Date
+    let muxedVideoURL: URL?
 
     var isValid: Bool {
         Date().addingTimeInterval(300) < expiresAt
@@ -83,6 +84,26 @@ struct YouTubeArtistRef: Identifiable, Hashable, Codable, Sendable {
     let name: String
     let browseId: String?
     let avatarURL: URL?
+}
+
+enum YouTubeRecentSearchEntry: Identifiable, Hashable, Codable, Sendable {
+    case artist(YouTubeArtistRef)
+    case album(YouTubeCollectionItem)
+    case track(PlayableTrack)
+    case query(String)
+
+    var id: String {
+        switch self {
+        case .artist(let a):
+            return "artist:\(a.browseId ?? a.name.lowercased())"
+        case .album(let alb):
+            return "album:\(alb.browseId)"
+        case .track(let t):
+            return "track:\(t.id)"
+        case .query(let q):
+            return "query:\(q.lowercased())"
+        }
+    }
 }
 
 struct YouTubeCollectionItem: Identifiable, Hashable, Codable, Sendable {
@@ -112,6 +133,7 @@ struct YouTubeArtistPage: Codable, Sendable {
 struct YouTubeSearchResult: Sendable {
     let artists: [YouTubeArtistRef]
     let tracks: [PlayableTrack]
+    var songsContinuation: String? = nil
 }
 
 enum YouTubeMusicError: LocalizedError {
@@ -396,6 +418,8 @@ final class YouTubeMusicService: ObservableObject {
 
     @Published private(set) var recentTracks: [PlayableTrack] = []
     @Published private(set) var recentSearches: [String] = []
+    @Published private(set) var recentSearchItems: [YouTubeRecentSearchEntry] = []
+    @Published private(set) var savedVideos: [PlayableTrack] = []
     @Published private(set) var followedArtists: [YouTubeArtistRef] = []
     @Published private(set) var homeShelves: [YouTubeShelf] = []
     @Published private(set) var isLoadingHome = false
@@ -501,6 +525,8 @@ final class YouTubeMusicService: ObservableObject {
     private let resolvedDurationsKey = "bm.yt.resolvedDurations.v1"
     private let recentTracksKey = "bm.yt.recentTracks.v1"
     private let recentSearchesKey = "bm.yt.recentSearches.v1"
+    private let recentSearchItemsKey = "bm.yt.recentSearchItems.v1"
+    private let savedVideosKey = "bm.yt.savedVideos.v1"
     private let followedArtistsKey = "bm.yt.followedArtists.v1"
     private let recentAlbumsKey = "bm.yt.recentAlbums.v1"
     private let favoriteAlbumsKey = "bm.yt.favoriteAlbums.v1"
@@ -536,12 +562,21 @@ final class YouTubeMusicService: ObservableObject {
                     year: t.year,
                     duration: t.duration,
                     coverURL: t.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
-                    thumbURL: (t.thumbURL ?? t.coverURL).map { Self.upgradeArtworkURL($0, size: 544) }
+                    thumbURL: (t.thumbURL ?? t.coverURL).map { Self.upgradeArtworkURL($0, size: 544) },
+                    isExplicit: t.isExplicit
                 )
             }
         }
         if let saved = UserDefaults.standard.stringArray(forKey: recentSearchesKey) {
             recentSearches = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: recentSearchItemsKey),
+           let decoded = try? JSONDecoder().decode([YouTubeRecentSearchEntry].self, from: data) {
+            recentSearchItems = decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: savedVideosKey),
+           let decoded = try? JSONDecoder().decode([PlayableTrack].self, from: data) {
+            savedVideos = decoded
         }
         if let savedDurations = UserDefaults.standard.dictionary(forKey: resolvedDurationsKey) as? [String: Double] {
             resolvedDurations = savedDurations
@@ -571,7 +606,8 @@ final class YouTubeMusicService: ObservableObject {
                     subtitle: a.subtitle,
                     browseId: a.browseId,
                     coverURL: a.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
-                    artist: a.artist
+                    artist: a.artist,
+                    isExplicit: a.isExplicit
                 )
             }
         }
@@ -584,7 +620,8 @@ final class YouTubeMusicService: ObservableObject {
                     subtitle: a.subtitle,
                     browseId: a.browseId,
                     coverURL: a.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
-                    artist: a.artist
+                    artist: a.artist,
+                    isExplicit: a.isExplicit
                 )
             }
         }
@@ -603,7 +640,8 @@ final class YouTubeMusicService: ObservableObject {
             year: track.year,
             duration: track.duration,
             coverURL: track.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
-            thumbURL: (track.thumbURL ?? track.coverURL).map { Self.upgradeArtworkURL($0, size: 544) }
+            thumbURL: (track.thumbURL ?? track.coverURL).map { Self.upgradeArtworkURL($0, size: 544) },
+            isExplicit: track.isExplicit
         )
         recentTracks.removeAll { $0.id == upgraded.id }
         recentTracks.insert(upgraded, at: 0)
@@ -624,16 +662,86 @@ final class YouTubeMusicService: ObservableObject {
             recentSearches = Array(recentSearches.prefix(12))
         }
         UserDefaults.standard.set(recentSearches, forKey: recentSearchesKey)
+        insertRecentSearchEntry(.query(trimmed))
+    }
+
+    func recordRecentSearchArtist(_ artist: YouTubeArtistRef) {
+        guard !artist.name.isEmpty else { return }
+        insertRecentSearchEntry(.artist(artist))
+    }
+
+    func recordRecentSearchAlbum(_ album: YouTubeCollectionItem) {
+        guard !album.browseId.isEmpty else { return }
+        let upgraded = YouTubeCollectionItem(
+            id: album.browseId,
+            title: album.title,
+            subtitle: album.subtitle,
+            browseId: album.browseId,
+            coverURL: album.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
+            artist: album.artist,
+            isExplicit: album.isExplicit
+        )
+        insertRecentSearchEntry(.album(upgraded))
+    }
+
+    func recordRecentSearchTrack(_ track: PlayableTrack) {
+        guard track.code == "yt" else { return }
+        let upgraded = PlayableTrack(
+            id: track.id,
+            code: track.code,
+            rawPos: track.rawPos,
+            msgID: track.msgID,
+            title: track.title,
+            artist: track.artist,
+            collectionTitle: track.collectionTitle,
+            year: track.year,
+            duration: track.duration,
+            coverURL: track.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
+            thumbURL: (track.thumbURL ?? track.coverURL).map { Self.upgradeArtworkURL($0, size: 544) },
+            isExplicit: track.isExplicit
+        )
+        insertRecentSearchEntry(.track(upgraded))
+    }
+
+    private func insertRecentSearchEntry(_ entry: YouTubeRecentSearchEntry) {
+        recentSearchItems.removeAll { $0.id == entry.id }
+        recentSearchItems.insert(entry, at: 0)
+        if recentSearchItems.count > 20 {
+            recentSearchItems = Array(recentSearchItems.prefix(20))
+        }
+        if let data = try? JSONEncoder().encode(recentSearchItems) {
+            UserDefaults.standard.set(data, forKey: recentSearchItemsKey)
+        }
+    }
+
+    func removeRecentSearchEntry(_ entry: YouTubeRecentSearchEntry) {
+        recentSearchItems.removeAll { $0.id == entry.id }
+        if case .query(let q) = entry {
+            recentSearches.removeAll { $0.caseInsensitiveCompare(q) == .orderedSame }
+            UserDefaults.standard.set(recentSearches, forKey: recentSearchesKey)
+        }
+        if let data = try? JSONEncoder().encode(recentSearchItems) {
+            UserDefaults.standard.set(data, forKey: recentSearchItemsKey)
+        }
     }
 
     func clearRecentSearches() {
         recentSearches.removeAll()
+        recentSearchItems.removeAll()
         UserDefaults.standard.removeObject(forKey: recentSearchesKey)
+        UserDefaults.standard.removeObject(forKey: recentSearchItemsKey)
     }
 
     func removeRecentSearch(_ query: String) {
         recentSearches.removeAll { $0 == query }
+        recentSearchItems.removeAll {
+            if case .query(let q) = $0 { return q == query }
+            return false
+        }
         UserDefaults.standard.set(recentSearches, forKey: recentSearchesKey)
+        if let data = try? JSONEncoder().encode(recentSearchItems) {
+            UserDefaults.standard.set(data, forKey: recentSearchItemsKey)
+        }
     }
 
     func isFollowingArtist(name: String, browseId: String?) -> Bool {
@@ -665,7 +773,8 @@ final class YouTubeMusicService: ObservableObject {
             subtitle: album.subtitle,
             browseId: album.browseId,
             coverURL: album.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
-            artist: album.artist
+            artist: album.artist,
+            isExplicit: album.isExplicit
         )
         recentAlbums.removeAll { $0.browseId == upgraded.browseId }
         recentAlbums.insert(upgraded, at: 0)
@@ -674,6 +783,21 @@ final class YouTubeMusicService: ObservableObject {
         }
         if let data = try? JSONEncoder().encode(recentAlbums) {
             UserDefaults.standard.set(data, forKey: recentAlbumsKey)
+        }
+    }
+
+    func isSavedVideo(_ id: String) -> Bool {
+        savedVideos.contains { $0.id == id }
+    }
+
+    func toggleSavedVideo(_ video: PlayableTrack) {
+        if let idx = savedVideos.firstIndex(where: { $0.id == video.id }) {
+            savedVideos.remove(at: idx)
+        } else {
+            savedVideos.insert(video, at: 0)
+        }
+        if let data = try? JSONEncoder().encode(savedVideos) {
+            UserDefaults.standard.set(data, forKey: savedVideosKey)
         }
     }
 
@@ -691,7 +815,8 @@ final class YouTubeMusicService: ObservableObject {
                 subtitle: album.subtitle,
                 browseId: album.browseId,
                 coverURL: album.coverURL.map { Self.upgradeArtworkURL($0, size: 1200) },
-                artist: album.artist
+                artist: album.artist,
+                isExplicit: album.isExplicit
             )
             favoriteAlbums.insert(upgraded, at: 0)
         }
@@ -771,6 +896,7 @@ final class YouTubeMusicService: ObservableObject {
     private static let artistsSearchParams = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
     private static let songsSearchParams   = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
     private static let albumsSearchParams  = "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D"
+    private static let videosSearchParams  = "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
 
     func cachedAlbumBrowseId(for track: PlayableTrack) -> String? {
         albumBrowseIDByTrack[track.id]
@@ -808,7 +934,8 @@ final class YouTubeMusicService: ObservableObject {
                 year: t.year,
                 duration: duration,
                 coverURL: t.coverURL,
-                thumbURL: t.thumbURL
+                thumbURL: t.thumbURL,
+                isExplicit: t.isExplicit
             )
             if let data = try? JSONEncoder().encode(recentTracks) {
                 UserDefaults.standard.set(data, forKey: recentTracksKey)
@@ -939,6 +1066,439 @@ final class YouTubeMusicService: ObservableObject {
     }
 
 
+    // MARK: - AI-Slop / Spam Compilation Filter & Taste Ranking
+
+    /// Returns true only when the user explicitly searched for AI-generated music.
+    nonisolated static func queryExplicitlyRequestsAI(_ query: String) -> Bool {
+        let q = normalizeFilterText(query)
+        guard !q.isEmpty else { return false }
+        let phrases = [
+            "ai cover", "ai music", "ai song", "ai version", "ai generated",
+            "ai remix", "ai voice", "ai singer", "ai band", "ai artist",
+            "artificial intelligence", "inteligencia artificial",
+            "musica ia", "cancion ia", "cover ia", "hecha con ia",
+            "hecho con ia", "generada con ia", "generado con ia", "con ia",
+            "suno", "udio", "riffusion", "boomy", "musicfy", "vocaloid"
+        ]
+        if phrases.contains(where: { q.contains($0) }) { return true }
+        let tokens = q.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        return tokens.contains("ai") || tokens.contains("ia")
+    }
+
+    nonisolated private static func normalizeFilterText(_ text: String) -> String {
+        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Detects obvious AI-generated music tags (Suno/Udio/AI Cover/etc.).
+    nonisolated static func isExplicitAIContent(title: String, artist: String = "", subtitle: String = "") -> Bool {
+        let combined = normalizeFilterText("\(title) \(artist) \(subtitle)")
+        guard !combined.isEmpty else { return false }
+        let hardPhrases = [
+            "ai cover", "ai version", "ai music", "ai song", "ai generated",
+            "made with ai", "ai remix", "ai voice", "ai vocal", "ai singer",
+            "ai band", "ai artist", "ai radio", "ai beats", "ai mashup",
+            "suno ai", "suno", "udio ai", "udio", "riffusion", "boomy", "musicfy",
+            "ia cover", "musica ia", "cancion ia", "hecho con ia", "hecha con ia",
+            "generado con ia", "generada con ia", "(ai)", "[ai]", "ft. ai", "feat. ai",
+            "powered by ai"
+        ]
+        if hardPhrases.contains(where: { combined.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Detects generic SEO spam compilation albums (e.g. "Best R&B Albums of 2026", "4K Ultra HD", "Top 100 Songs 2026").
+    nonisolated static func isSpamCompilation(title: String, artist: String = "", subtitle: String = "") -> Bool {
+        let t = normalizeFilterText(title)
+        let s = normalizeFilterText(subtitle)
+        let a = normalizeFilterText(artist)
+        let combined = "\(t) \(s) \(a)"
+
+        if isExplicitAIContent(title: title, artist: artist, subtitle: subtitle) {
+            return true
+        }
+
+        let spamPhrases = [
+            "4k ultra hd", "ultra hd", "copyright free", "no copyright",
+            "royalty free", "type beat", "nonstop mix", "mega mix 20",
+            "background music", "music for studying", "music for sleeping",
+            "relaxing music 20", "study music 20", "sleep music 20",
+            "workout music 20", "hits collection", "greek hits",
+            "full album 20", "playlist 20",
+            "sleep music", "luxury hotel music", "silver screen superstars",
+            "late night jazz lounge", "smooth jazz radio", "soundtrack favourites",
+            "essential musicals", "essential film soundtrack", "knightsbridge"
+        ]
+        if spamPhrases.contains(where: { combined.contains($0) }) {
+            return true
+        }
+
+        let lowQualityPhrases = [
+            "karaoke", "backing track", "sped up", "speed up",
+            "slowed + reverb", "slowed & reverb", "slowed reverb",
+            "8d audio", "nightcore", "tribute to", "tribute band",
+            "in the style of", "originally performed by", "music box version",
+            "lullaby version", "ringtone", "sing2guitar", "sing2piano"
+        ]
+        if lowQualityPhrases.contains(where: { combined.contains($0) }) {
+            return true
+        }
+
+        // Regex catches titles like "Best R&B Albums of 2026", "The Best Greek Music 2026", "Top 50 Hits 2026"
+        let spamPatterns = [
+            #"(?:the\s+)?best\s+[\w\s&\-]{1,28}\b(albums?|music|songs?|hits?|tracks?)\b.*20\d{2}"#,
+            #"(?:the\s+)?best\s+(?:r&b|pop|rock|rap|hip[\s\-]?hop|indie|greek|latin|jazz|country|edm|house|chill)\b.*\b(albums?|music|songs?|hits?)\b"#,
+            #"\btop\s+\d{1,3}\s+[\w\s&\-]{0,20}\b(songs?|hits?|albums?|music|tracks?)\b"#,
+            #"\bgreatest\s+hits\s+20\d{2}\b"#
+        ]
+        for pattern in spamPatterns {
+            if t.range(of: pattern, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns true if an item directly matches what the user typed (so specific searches still surface it).
+    nonisolated private static func directlyMatchesQuery(query: String, title: String, artist: String) -> Bool {
+        let q = normalizeFilterText(query)
+        guard q.count >= 2 else { return false }
+        let t = normalizeFilterText(title)
+        let a = normalizeFilterText(artist)
+        return t == q || a == q || t.contains(q) || a.contains(q)
+    }
+
+    /// Computes a personalization score from the user's listening history (followed artists, recent tracks/albums, favorites).
+    func tasteScore(forArtist artistName: String, verifiedArtistNames: Set<String> = []) -> Int {
+        let key = Self.normalizeArtistKey(artistName)
+        guard !key.isEmpty else { return 0 }
+        var score = 0
+
+        if followedArtists.contains(where: { Self.normalizeArtistKey($0.name) == key }) {
+            score += 80
+        }
+        if favoriteAlbums.contains(where: { Self.normalizeArtistKey($0.artist ?? "") == key }) {
+            score += 45
+        }
+        let recentTrackMatches = recentTracks.filter { Self.normalizeArtistKey($0.artist) == key }.count
+        if recentTrackMatches > 0 {
+            score += 30 + min(recentTrackMatches * 10, 40)
+        }
+        let recentAlbumMatches = recentAlbums.filter { Self.normalizeArtistKey($0.artist ?? "") == key }.count
+        if recentAlbumMatches > 0 {
+            score += 20 + min(recentAlbumMatches * 8, 24)
+        }
+        if verifiedArtistNames.contains(key) {
+            score += 35
+        }
+        return score
+    }
+
+    /// Filters unrequested AI slop / spam compilations and ranks remaining items by relevance, authenticity, and user taste.
+    func filterAndRankAlbums(
+        _ albums: [YouTubeCollectionItem],
+        query: String,
+        strictRecommendation: Bool = false,
+        verifiedArtists: [YouTubeArtistRef] = []
+    ) -> [YouTubeCollectionItem] {
+        let allowAI = !strictRecommendation && Self.queryExplicitlyRequestsAI(query)
+        let verifiedKeys = Set(verifiedArtists.map { Self.normalizeArtistKey($0.name) })
+        let qNorm = Self.normalizeFilterText(query)
+
+        let filtered = albums.filter { album in
+            let isAI = Self.isExplicitAIContent(title: album.title, artist: album.artist ?? "", subtitle: album.subtitle)
+            let isSpam = Self.isSpamCompilation(title: album.title, artist: album.artist ?? "", subtitle: album.subtitle)
+            if strictRecommendation {
+                return !isAI && !isSpam
+            }
+            if isAI {
+                return allowAI || Self.directlyMatchesQuery(query: query, title: album.title, artist: album.artist ?? "")
+            }
+            if isSpam {
+                return Self.directlyMatchesQuery(query: query, title: album.title, artist: album.artist ?? "")
+            }
+            return true
+        }
+
+        return filtered.enumerated().sorted { lhs, rhs in
+            let ls = albumRankScore(lhs.element, qNorm: qNorm, verifiedKeys: verifiedKeys, baseIndex: lhs.offset)
+            let rs = albumRankScore(rhs.element, qNorm: qNorm, verifiedKeys: verifiedKeys, baseIndex: rhs.offset)
+            if ls != rs { return ls > rs }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private func albumRankScore(
+        _ album: YouTubeCollectionItem,
+        qNorm: String,
+        verifiedKeys: Set<String>,
+        baseIndex: Int
+    ) -> Int {
+        var score = tasteScore(forArtist: album.artist ?? "", verifiedArtistNames: verifiedKeys)
+        let titleNorm = Self.normalizeFilterText(album.title)
+        let artistNorm = Self.normalizeFilterText(album.artist ?? "")
+        if !qNorm.isEmpty {
+            if titleNorm == qNorm { score += 60 }
+            else if titleNorm.hasPrefix(qNorm) { score += 30 }
+            else if titleNorm.contains(qNorm) { score += 15 }
+            if artistNorm == qNorm { score += 55 }
+            else if artistNorm.contains(qNorm) { score += 20 }
+        }
+        // Slight preference for original YouTube Music ranking among ties
+        score += max(0, 20 - baseIndex)
+        return score
+    }
+
+    /// Filters unrequested AI slop from tracks and boosts tracks by the user's favorite / recently listened artists.
+    func filterAndRankTracks(
+        _ tracks: [PlayableTrack],
+        query: String,
+        strictRecommendation: Bool = false,
+        verifiedArtists: [YouTubeArtistRef] = []
+    ) -> [PlayableTrack] {
+        let allowAI = !strictRecommendation && Self.queryExplicitlyRequestsAI(query)
+        let verifiedKeys = Set(verifiedArtists.map { Self.normalizeArtistKey($0.name) })
+        let qNorm = Self.normalizeFilterText(query)
+
+        let filtered = tracks.filter { track in
+            let isAI = Self.isExplicitAIContent(title: track.title, artist: track.artist)
+            let isSpam = Self.isSpamCompilation(title: track.title, artist: track.artist)
+            if strictRecommendation {
+                return !isAI && !isSpam
+            }
+            if isAI {
+                return allowAI || Self.directlyMatchesQuery(query: query, title: track.title, artist: track.artist)
+            }
+            if isSpam {
+                let qLow = Self.normalizeFilterText(query)
+                let asksForKaraokeOrCover = qLow.contains("karaoke") || qLow.contains("tribute")
+                    || qLow.contains("backing") || qLow.contains("cover") || qLow.contains("sing2")
+                if asksForKaraokeOrCover { return true }
+                let tLow = Self.normalizeFilterText(track.title + " " + track.artist)
+                let hardKaraoke = tLow.contains("originally performed by") || tLow.contains("in the style of")
+                    || tLow.contains("karaoke") || tLow.contains("sing2guitar") || tLow.contains("sing2piano")
+                if hardKaraoke { return false }
+                return Self.directlyMatchesQuery(query: query, title: track.title, artist: track.artist)
+            }
+            return true
+        }
+
+        return filtered.enumerated().sorted { lhs, rhs in
+            let ls = trackRankScore(lhs.element, qNorm: qNorm, verifiedKeys: verifiedKeys, baseIndex: lhs.offset)
+            let rs = trackRankScore(rhs.element, qNorm: qNorm, verifiedKeys: verifiedKeys, baseIndex: rhs.offset)
+            if ls != rs { return ls > rs }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private func trackRankScore(
+        _ track: PlayableTrack,
+        qNorm: String,
+        verifiedKeys: Set<String>,
+        baseIndex: Int
+    ) -> Int {
+        var score = tasteScore(forArtist: track.artist, verifiedArtistNames: verifiedKeys)
+        let titleNorm = Self.normalizeFilterText(track.title)
+        let artistNorm = Self.normalizeFilterText(track.artist)
+        if !qNorm.isEmpty {
+            if titleNorm == qNorm { score += 50 }
+            else if titleNorm.hasPrefix(qNorm) { score += 25 }
+            else if titleNorm.contains(qNorm) { score += 12 }
+            if artistNorm == qNorm { score += 45 }
+            else if artistNorm.contains(qNorm) { score += 18 }
+        }
+        // Preserve YouTube Music's strong default ordering when scores are close
+        score += max(0, 24 - baseIndex)
+        return score
+    }
+
+    /// Fetches live autocomplete query suggestions from YouTube Music (`music/get_search_suggestions`).
+    func fetchSearchSuggestions(query: String, limit: Int = 3) async -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let json = try? await postWebRemix(
+                  endpoint: "music/get_search_suggestions",
+                  body: ["input": trimmed]
+              ) else { return [trimmed] }
+
+        var results: [String] = []
+        var seen = Set<String>()
+
+        func collect(from obj: Any) {
+            if let dict = obj as? [String: Any] {
+                if let renderer = dict["searchSuggestionRenderer"] as? [String: Any],
+                   let suggestion = renderer["suggestion"] as? [String: Any],
+                   let runs = suggestion["runs"] as? [[String: Any]] {
+                    let text = runs.compactMap { $0["text"] as? String }.joined()
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = text.lowercased()
+                    if !text.isEmpty && seen.insert(key).inserted {
+                        results.append(text)
+                    }
+                }
+                for v in dict.values { collect(from: v) }
+            } else if let arr = obj as? [Any] {
+                for item in arr { collect(from: item) }
+            }
+        }
+
+        collect(from: json)
+        let exactKey = trimmed.lowercased()
+        if !seen.contains(exactKey) {
+            results.insert(trimmed, at: 0)
+        }
+        return Array(results.prefix(limit))
+    }
+
+    /// Searches official YouTube Music videos matching `query` (filtered against AI slop, karaoke, and random reaction spam).
+    func searchVideos(query: String, limit: Int = 12) async -> [PlayableTrack] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let json = try? await postWebRemix(
+                  endpoint: "search",
+                  body: ["query": trimmed, "params": Self.videosSearchParams]
+              ) else { return [] }
+        var trackToArtist: [String: String] = [:]
+        var nameToBrowse: [String: String] = [:]
+        var albumToTrack: [String: String] = [:]
+        let raw = Self.extractTracks(
+            from: json,
+            artistByTrack: &trackToArtist,
+            artistByName: &nameToBrowse,
+            albumByTrack: &albumToTrack
+        )
+        recordArtistLinks(trackToArtist, byName: nameToBrowse, albumByTrack: albumToTrack)
+
+        let qLow = Self.normalizeFilterText(trimmed)
+        let allowNoise = qLow.contains("reaction") || qLow.contains("unboxing") || qLow.contains("tutorial")
+        var seen = Set<String>()
+        let unique = raw.filter { seen.insert($0.id).inserted }.filter { v in
+            if !allowNoise {
+                let tLow = Self.normalizeFilterText(v.title)
+                if tLow.contains("reaction") || tLow.contains("unboxing") || tLow.contains("tutorial") {
+                    return false
+                }
+            }
+            return true
+        }
+        let ranked = filterAndRankTracks(unique, query: trimmed, strictRecommendation: false)
+        return Array(ranked.prefix(limit)).map { v in
+            PlayableTrack(
+                id: v.id, code: v.code, rawPos: v.rawPos, msgID: v.msgID,
+                title: v.title, artist: v.artist, collectionTitle: "Video musical",
+                year: v.year, duration: v.duration, coverURL: v.coverURL,
+                thumbURL: v.thumbURL, isExplicit: v.isExplicit
+            )
+        }
+    }
+
+    /// Normalizes a music video title by stripping common video suffixes so it matches album track titles accurately.
+    nonisolated static func normalizeVideoBaseTitle(_ raw: String) -> String {
+        var s = normalizeFilterText(raw)
+        let patterns = [
+            #"\s*[\(\[]\s*(?:official\s*(?:music\s*)?video|music\s*video|lyric\s*video|lyrics|visualizer|visualiser|audio|official\s*audio|video\s*oficial|hd|4k|hq|live(?:\s+version|\s+from\s+[^\)\]]*)?|angry\s+live\s+version|acoustic|performance|vevo|behind\s+the\s+scenes|explicit|clean)\s*[\)\]]"#,
+            #"\s*[-–|]\s*(?:official\s*(?:music\s*)?video|music\s*video|lyric\s*video|video\s*oficial|visualizer|official\s*audio).*$"#
+        ]
+        for pat in patterns {
+            s = s.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Fetches official music videos strictly belonging to a specific album (matching its artist and its track titles or album title).
+    func fetchAlbumVideos(artist: String, albumTitle: String, trackTitles: [String] = [], limit: Int = 8) async -> [PlayableTrack] {
+        let a = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty else { return [] }
+
+        let aKey = Self.normalizeArtistKey(a)
+        let albumNorm = Self.normalizeVideoBaseTitle(t)
+        let trackNorms = trackTitles
+            .map { Self.normalizeVideoBaseTitle($0) }
+            .filter { $0.count >= 2 }
+
+        var queries: [String] = []
+        if !t.isEmpty { queries.append("\(a) \(t) official video") }
+        for tr in trackTitles.prefix(4) {
+            let trimmed = tr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let q = "\(a) \(trimmed)"
+                if !queries.contains(q) { queries.append(q) }
+            }
+        }
+        guard !queries.isEmpty else { return [] }
+
+        var gathered: [PlayableTrack] = []
+        await withTaskGroup(of: [PlayableTrack].self) { group in
+            for q in queries {
+                group.addTask { [weak self] in
+                    guard let self else { return [] }
+                    return await self.searchVideos(query: q, limit: 10)
+                }
+            }
+            for await batch in group {
+                gathered.append(contentsOf: batch)
+            }
+        }
+
+        var seen = Set<String>()
+        let unique = gathered.filter { seen.insert($0.id).inserted }
+        let matched = unique.filter { v in
+            let vKey = Self.normalizeArtistKey(v.artist)
+            let artistOK = vKey == aKey || vKey.contains(aKey) || aKey.contains(vKey)
+            guard artistOK else { return false }
+
+            let vBase = Self.normalizeVideoBaseTitle(v.title)
+            guard !vBase.isEmpty else { return false }
+
+            if !trackNorms.isEmpty {
+                let matchesTrack = trackNorms.contains { tn in
+                    vBase == tn || vBase.contains(tn) || (tn.count >= 4 && tn.contains(vBase))
+                }
+                if matchesTrack { return true }
+            }
+            if albumNorm.count >= 3 && (vBase == albumNorm || vBase.contains(albumNorm)) {
+                return true
+            }
+            return false
+        }
+
+        let sorted = matched.sorted { lhs, rhs in
+            (Int(lhs.year ?? "") ?? 0) > (Int(rhs.year ?? "") ?? 0)
+        }
+        return Array(sorted.prefix(limit))
+    }
+
+    /// Fetches all available official music videos for an artist, merged with their page carousel and sorted newest-first by release year.
+    func fetchArtistAllVideos(artistName: String, seedVideos: [PlayableTrack], limit: Int = 40) async -> [PlayableTrack] {
+        let a = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty else { return seedVideos }
+
+        let aKey = Self.normalizeArtistKey(a)
+        let searched = await searchVideos(query: a, limit: limit)
+        let officialOnly = searched.filter { v in
+            let vKey = Self.normalizeArtistKey(v.artist)
+            return vKey == aKey || vKey.contains(aKey) || aKey.contains(vKey)
+        }
+
+        var seen = Set<String>()
+        var combined: [PlayableTrack] = []
+        for v in seedVideos + officialOnly {
+            if seen.insert(v.id).inserted {
+                combined.append(v)
+            }
+        }
+        return combined.sorted { lhs, rhs in
+            let ly = Int(lhs.year ?? "") ?? 0
+            let ry = Int(rhs.year ?? "") ?? 0
+            if ly != ry { return ly > ry }
+            return false
+        }
+    }
+
     /// Searches official YouTube Music albums matching `query` (reusing `albumsSearchParams` & `collectAlbumItems`).
     func searchAlbums(query: String, limit: Int = 6) async -> [YouTubeCollectionItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -950,7 +1510,9 @@ final class YouTubeMusicService: ObservableObject {
         var candidates: [YouTubeCollectionItem] = []
         Self.collectAlbumItems(in: json, into: &candidates)
         var seen = Set<String>()
-        return candidates.filter { seen.insert($0.browseId).inserted }.prefix(limit).map { $0 }
+        let unique = candidates.filter { seen.insert($0.browseId).inserted }
+        let ranked = filterAndRankAlbums(unique, query: trimmed, strictRecommendation: false)
+        return Array(ranked.prefix(limit))
     }
 
     func searchAll(query: String) async throws -> YouTubeSearchResult {
@@ -995,7 +1557,25 @@ final class YouTubeMusicService: ObservableObject {
             }
         }
 
+        let allowAI = Self.queryExplicitlyRequestsAI(trimmed)
+        artists = artists.filter { a in
+            if allowAI || Self.directlyMatchesQuery(query: trimmed, title: a.name, artist: a.name) {
+                return true
+            }
+            return !Self.isExplicitAIContent(title: a.name)
+        }
         artists = Self.rankArtists(artists, query: trimmed)
+        // Boost artists the user already listens to / follows without breaking exact matches
+        let exactNorm = Self.normalizeFilterText(trimmed)
+        artists = artists.enumerated().sorted { lhs, rhs in
+            let lExact = Self.normalizeFilterText(lhs.element.name) == exactNorm ? 1000 : 0
+            let rExact = Self.normalizeFilterText(rhs.element.name) == exactNorm ? 1000 : 0
+            let ls = lExact + tasteScore(forArtist: lhs.element.name) + max(0, 20 - lhs.offset)
+            let rs = rExact + tasteScore(forArtist: rhs.element.name) + max(0, 20 - rhs.offset)
+            if ls != rs { return ls > rs }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        tracks = filterAndRankTracks(tracks, query: trimmed, strictRecommendation: false, verifiedArtists: artists)
         // Store verified artist mappings last so official artist pages always win
         for a in artists {
             if let bid = a.browseId, bid.hasPrefix("UC") {
@@ -1003,7 +1583,60 @@ final class YouTubeMusicService: ObservableObject {
             }
         }
         recordArtistLinks(trackToArtist, byName: nameToBrowse, albumByTrack: albumToTrack)
-        return YouTubeSearchResult(artists: artists, tracks: tracks)
+        let continuation = songsJSON.flatMap { Self.extractContinuationToken(from: $0) }
+        return YouTubeSearchResult(artists: artists, tracks: tracks, songsContinuation: continuation)
+    }
+
+    /// Loads the next page of official song results using YouTube Music's continuation token.
+    func fetchMoreSearchSongs(continuation: String, query: String) async -> (tracks: [PlayableTrack], nextContinuation: String?) {
+        let token = continuation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty,
+              let json = try? await postWebRemix(
+                  endpoint: "search",
+                  body: ["continuation": token]
+              ) else {
+            return ([], nil)
+        }
+        var trackToArtist: [String: String] = [:]
+        var nameToBrowse: [String: String] = [:]
+        var albumToTrack: [String: String] = [:]
+        let rawTracks = Self.extractTracks(
+            from: json,
+            artistByTrack: &trackToArtist,
+            artistByName: &nameToBrowse,
+            albumByTrack: &albumToTrack
+        )
+        recordArtistLinks(trackToArtist, byName: nameToBrowse, albumByTrack: albumToTrack)
+        let clean = filterAndRankTracks(rawTracks, query: query, strictRecommendation: false)
+        let nextToken = Self.extractContinuationToken(from: json)
+        return (clean, nextToken)
+    }
+
+    nonisolated private static func extractContinuationToken(from obj: Any) -> String? {
+        if let dict = obj as? [String: Any] {
+            if let cont = dict["nextContinuationData"] as? [String: Any],
+               let token = cont["continuation"] as? String, !token.isEmpty {
+                return token
+            }
+            if let contItem = dict["continuationItemRenderer"] as? [String: Any],
+               let ep = contItem["continuationEndpoint"] as? [String: Any],
+               let cmd = ep["continuationCommand"] as? [String: Any],
+               let token = cmd["token"] as? String, !token.isEmpty {
+                return token
+            }
+            for v in dict.values {
+                if let found = extractContinuationToken(from: v) {
+                    return found
+                }
+            }
+        } else if let arr = obj as? [Any] {
+            for item in arr {
+                if let found = extractContinuationToken(from: item) {
+                    return found
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Home Shelves (WEB_REMIX browse FEmusic_home)
@@ -1017,7 +1650,19 @@ final class YouTubeMusicService: ObservableObject {
                 let json = try await postWebRemix(endpoint: "browse", body: ["browseId": "FEmusic_home"])
                 var trackToArtist: [String: String] = [:]
                 var nameToBrowse: [String: String] = [:]
-                homeShelves = Self.extractShelves(from: json, artistByTrack: &trackToArtist, artistByName: &nameToBrowse)
+                let rawShelves = Self.extractShelves(from: json, artistByTrack: &trackToArtist, artistByName: &nameToBrowse)
+                homeShelves = rawShelves.compactMap { shelf in
+                    let cleanTracks = shelf.tracks.filter {
+                        !Self.isExplicitAIContent(title: $0.title, artist: $0.artist) &&
+                        !Self.isSpamCompilation(title: $0.title, artist: $0.artist)
+                    }
+                    if cleanTracks.isEmpty { return nil }
+                    return YouTubeShelf(
+                        id: shelf.id,
+                        title: shelf.title,
+                        tracks: cleanTracks
+                    )
+                }
                 recordArtistLinks(trackToArtist, byName: nameToBrowse)
             } catch {
                 if homeShelves.isEmpty {
@@ -1507,7 +2152,8 @@ final class YouTubeMusicService: ObservableObject {
             year: track.year,
             duration: track.duration,
             coverURL: track.coverURL,
-            thumbURL: track.thumbURL
+            thumbURL: track.thumbURL,
+            isExplicit: track.isExplicit
         )
     }
 
@@ -1659,7 +2305,8 @@ final class YouTubeMusicService: ObservableObject {
                 year: nil,
                 duration: duration,
                 coverURL: hdCover,
-                thumbURL: crispThumb
+                thumbURL: crispThumb,
+                isExplicit: Self.hasExplicitBadge(in: ppv) ? true : nil
             )
         }
 
@@ -1820,7 +2467,14 @@ final class YouTubeMusicService: ObservableObject {
         for (k, v) in extra { payload[k] = v }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, resp) = try await session.data(for: req)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch let err as URLError where err.code == .timedOut || err.code == .networkConnectionLost || err.code == .cannotConnectToHost {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            (data, resp) = try await session.data(for: req)
+        }
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw YouTubeMusicError.badResponse(http.statusCode)
         }
@@ -1944,6 +2598,25 @@ final class YouTubeMusicService: ObservableObject {
         }
 
         let expiresIn = Double((streamingData["expiresInSeconds"] as? String) ?? "") ?? 18000
+        let muxedFormats = (streamingData["formats"] as? [[String: Any]]) ?? []
+        let muxedVideoURL: URL? = muxedFormats
+            .filter { fmt in
+                guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
+                      let raw = fmt["url"] as? String, !raw.isEmpty else { return false }
+                return mime.hasPrefix("video/mp4")
+            }
+            .sorted { a, b in
+                let ia = (a["itag"] as? Int) ?? 0
+                let ib = (b["itag"] as? Int) ?? 0
+                if ia == 22 && ib != 22 { return true }
+                if ib == 22 && ia != 22 { return false }
+                if ia == 18 && ib != 18 { return true }
+                if ib == 18 && ia != 18 { return false }
+                return ((a["bitrate"] as? Int) ?? 0) > ((b["bitrate"] as? Int) ?? 0)
+            }
+            .first
+            .flatMap { ($0["url"] as? String).flatMap(URL.init(string:)) }
+
         return ResolvedYouTubeStream(
             videoId: videoId,
             url: streamURL,
@@ -1952,7 +2625,8 @@ final class YouTubeMusicService: ObservableObject {
             itag: (chosen["itag"] as? Int) ?? 140,
             contentLength: contentLength,
             duration: resolvedDuration,
-            expiresAt: Date().addingTimeInterval(max(600, expiresIn))
+            expiresAt: Date().addingTimeInterval(max(600, expiresIn)),
+            muxedVideoURL: muxedVideoURL
         )
     }
 
@@ -2284,7 +2958,8 @@ final class YouTubeMusicService: ObservableObject {
                                 year: track.year,
                                 duration: track.duration,
                                 coverURL: track.coverURL,
-                                thumbURL: track.thumbURL
+                                thumbURL: track.thumbURL,
+                                isExplicit: track.isExplicit
                             )
                             topSongs.append(fixed)
                         }
@@ -2312,7 +2987,13 @@ final class YouTubeMusicService: ObservableObject {
                     } else if title.contains("video") {
                         for entry in items {
                             if let vid = parseTwoRowItem(entry, artistByTrack: &artistByTrack, artistByName: &artistByName), seenVideos.insert(vid.id).inserted {
-                                videos.append(vid)
+                                let tagged = PlayableTrack(
+                                    id: vid.id, code: vid.code, rawPos: vid.rawPos, msgID: vid.msgID,
+                                    title: vid.title, artist: vid.artist, collectionTitle: "Video musical",
+                                    year: vid.year, duration: vid.duration, coverURL: vid.coverURL,
+                                    thumbURL: vid.thumbURL, isExplicit: vid.isExplicit
+                                )
+                                videos.append(tagged)
                             }
                         }
                     } else if title.contains("también") || title.contains("similar") || title.contains("fan") {
@@ -2333,6 +3014,7 @@ final class YouTubeMusicService: ObservableObject {
 
         let dedupedAlbums = sortAndDedupeCollections(albums)
         let dedupedSingles = sortAndDedupeCollections(singlesAndEPs)
+        let sortedVideos = videos.sorted { (Int($0.year ?? "") ?? 0) > (Int($1.year ?? "") ?? 0) }
         let latestRelease = pickLatestRelease(albums: dedupedAlbums, singles: dedupedSingles)
         let page = YouTubeArtistPage(
             name: name,
@@ -2344,7 +3026,7 @@ final class YouTubeMusicService: ObservableObject {
             topSongs: topSongs,
             albums: dedupedAlbums,
             singlesAndEPs: dedupedSingles,
-            videos: videos,
+            videos: sortedVideos,
             similarArtists: similarArtists
         )
         return (page: page, albumsMore: albumsMore, singlesMore: singlesMore)
@@ -2560,6 +3242,7 @@ final class YouTubeMusicService: ObservableObject {
         let crispThumb = extractBestThumbnail(from: item["thumbnailRenderer"], size: 544)
 
         let explicit = hasExplicitBadge(in: item)
+        let extractedYear = parts.first(where: { $0.range(of: #"^(?:19|20)\d{2}$"#, options: .regularExpression) != nil })
         return PlayableTrack(
             id: "yt_\(vid)",
             code: "yt",
@@ -2568,7 +3251,7 @@ final class YouTubeMusicService: ObservableObject {
             title: title,
             artist: artist,
             collectionTitle: "YouTube Music",
-            year: nil,
+            year: extractedYear,
             duration: 0,
             coverURL: hdCover,
             thumbURL: crispThumb,
@@ -2624,7 +3307,7 @@ final class YouTubeMusicService: ObservableObject {
                     let subtitle = (cols.indices.contains(1) ? textFromFlexColumn(cols[1]) : nil) ?? ""
                     let cover = extractBestThumbnail(from: item["thumbnail"], size: 1200)
                     if !results.contains(where: { $0.browseId == bid }) {
-                        results.append(YouTubeCollectionItem(id: bid, title: title, subtitle: subtitle, browseId: bid, coverURL: cover))
+                        results.append(YouTubeCollectionItem(id: bid, title: title, subtitle: subtitle, browseId: bid, coverURL: cover, isExplicit: hasExplicitBadge(in: item) ? true : nil))
                     }
                 }
                 return

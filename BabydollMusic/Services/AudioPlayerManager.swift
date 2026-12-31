@@ -28,6 +28,12 @@ final class AudioPlayerManager: ObservableObject {
     /// Últimas canciones que sonaron (la actual primero): se quedan en caché para volver sin esperar.
     private var recentTrackIDs: [String] = []
     @Published private(set) var isPlaying = false
+    @Published var isVideoModeActive: Bool = true
+    @Published private(set) var activeVideoPlayer: AVPlayer? = nil
+
+    var isPlayingVideoTrack: Bool {
+        currentTrack?.isMusicVideo == true
+    }
     @Published private(set) var isBuffering = false
     @Published private(set) var playbackError: String?
     @Published private(set) var isCrossfading = false
@@ -1225,14 +1231,27 @@ final class AudioPlayerManager: ObservableObject {
                         self.authoritativeYTDuration = resolvedDur
                         self.duration = resolvedDur
                     }
-                    self.startItem(
-                        url: stream.url,
-                        mimeOverride: nil,
-                        recordPlay: recordPlay,
-                        track: track,
-                        httpHeaders: ["User-Agent": stream.userAgent],
-                        mimeHint: stream.mimeType
-                    )
+                    if track.isMusicVideo, let videoURL = stream.muxedVideoURL {
+                        self.startItem(
+                            url: videoURL,
+                            mimeOverride: nil,
+                            recordPlay: recordPlay,
+                            track: track,
+                            httpHeaders: ["User-Agent": stream.userAgent],
+                            mimeHint: "video/mp4",
+                            isMuxedVideo: true
+                        )
+                    } else {
+                        self.startItem(
+                            url: stream.url,
+                            mimeOverride: nil,
+                            recordPlay: recordPlay,
+                            track: track,
+                            httpHeaders: ["User-Agent": stream.userAgent],
+                            mimeHint: stream.mimeType,
+                            isMuxedVideo: false
+                        )
+                    }
                 } catch {
                     guard let self, !Task.isCancelled, self.currentTrack?.id == expectedID else { return }
                     self.isBuffering = false
@@ -1260,7 +1279,8 @@ final class AudioPlayerManager: ObservableObject {
         recordPlay: Bool,
         track: PlayableTrack,
         httpHeaders: [String: String] = [:],
-        mimeHint: String? = nil
+        mimeHint: String? = nil,
+        isMuxedVideo: Bool = false
     ) {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -1282,19 +1302,22 @@ final class AudioPlayerManager: ObservableObject {
             options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders
         }
         let item: AVPlayerItem
-        if mimeOverride == nil, let readyItem = takePreload(for: track.id) {
+        if !isMuxedVideo, mimeOverride == nil, let readyItem = takePreload(for: track.id) {
             // Ya está descargada/precargada: cambio instantáneo de reproductor
             let old = player
             activeIsA.toggle()
             old.pause()
             old.replaceCurrentItem(with: nil)
             old.volume = 0
+            activeVideoPlayer = nil
             item = readyItem
         } else {
             discardPreload()
             let asset: AVURLAsset
             if let cached {
                 asset = AVURLAsset(url: cached, options: options)
+            } else if isMuxedVideo {
+                asset = AVURLAsset(url: url, options: options)
             } else if track.code == "yt", mimeOverride == nil && !url.isFileURL {
                 // Isolated progressive loader for YouTube Music only; Babydoll streams directly like v283
                 let loader = ProgressiveAudioLoader(
@@ -1311,8 +1334,16 @@ final class AudioPlayerManager: ObservableObject {
             item = AVPlayerItem(asset: asset)
             item.preferredPeakBitRate = 0 // máxima calidad original
             item.preferredForwardBufferDuration = cached != nil ? 0 : 18.0
-            EqualizerManager.shared.attachTap(to: item)
+            if !isMuxedVideo {
+                EqualizerManager.shared.attachTap(to: item)
+            }
             player.replaceCurrentItem(with: item)
+            if isMuxedVideo {
+                activeVideoPlayer = player
+                isVideoModeActive = true
+            } else {
+                activeVideoPlayer = nil
+            }
         }
         // En archivo local, reproducir sin esperar buffer artificial
         player.automaticallyWaitsToMinimizeStalling = (cached == nil)

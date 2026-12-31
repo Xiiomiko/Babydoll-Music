@@ -313,6 +313,11 @@ struct PlayableTrack: Codable, Hashable, Identifiable {
         return downloadURL ?? streamURL
     }
 
+    /// True when this YouTube Music item is an official music video (shows inline video player & ±15s controls).
+    var isMusicVideo: Bool {
+        code == "yt" && collectionTitle == "Video musical"
+    }
+
     var formattedDuration: String {
         guard duration > 0 else { return "" }
         let total = Int(duration.rounded())

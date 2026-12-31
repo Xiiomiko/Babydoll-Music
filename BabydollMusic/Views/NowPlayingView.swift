@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import CoreText
 import SwiftUI
@@ -871,6 +872,7 @@ struct NowPlayingView: View {
     }
 
     private var useExpandedPlayerHero: Bool {
+        if player.isPlayingVideoTrack { return false }
         switch userStore.animatedArtworkMode {
         case .off:
             return false
@@ -1109,16 +1111,45 @@ struct NowPlayingView: View {
                         })
                         .offset(y: cal.progressBarOffsetY - 14.5)
                         .inspectableLayout(id: "np.scrubber", label: "NowPlaying · Barra tiempo", screen: "NowPlaying")
-                        .padding(.bottom, 42)
+                        .padding(.bottom, player.isPlayingVideoTrack && player.activeVideoPlayer != nil ? 12 : 42)
+
+                        if player.isPlayingVideoTrack && player.activeVideoPlayer != nil {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) {
+                                    player.isVideoModeActive.toggle()
+                                }
+                            } label: {
+                                Label(
+                                    player.isVideoModeActive
+                                        ? userStore.t("Desactivar video", "Turn Off Video", "Desativar vídeo")
+                                        : userStore.t("Activar video", "Turn On Video", "Ativar vídeo"),
+                                    systemImage: player.isVideoModeActive ? "tv.slash" : "tv"
+                                )
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(.white.opacity(0.14), in: Capsule())
+                                .blendMode(.plusLighter)
+                            }
+                            .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
+                            .offset(y: cal.progressBarOffsetY - 12)
+                            .padding(.bottom, 18)
+                        }
 
                         // Main transport controls
                         HStack(spacing: 42) {
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                player.previousTrack()
+                                if player.isPlayingVideoTrack {
+                                    player.seek(to: max(0, player.currentTime - 15))
+                                } else {
+                                    player.previousTrack()
+                                }
                             } label: {
-                                Image(systemName: "backward.fill")
-                                    .font(.system(size: 32, weight: .semibold))
+                                Image(systemName: player.isPlayingVideoTrack ? "gobackward.15" : "backward.fill")
+                                    .font(.system(size: player.isPlayingVideoTrack ? 30 : 32, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 48, height: 48)
                             }
@@ -1147,10 +1178,15 @@ struct NowPlayingView: View {
 
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                player.nextTrack(userInitiated: true)
+                                if player.isPlayingVideoTrack {
+                                    let maxDur = player.duration > 0 ? player.duration : (player.currentTime + 15)
+                                    player.seek(to: min(maxDur, player.currentTime + 15))
+                                } else {
+                                    player.nextTrack(userInitiated: true)
+                                }
                             } label: {
-                                Image(systemName: "forward.fill")
-                                    .font(.system(size: 32, weight: .semibold))
+                                Image(systemName: player.isPlayingVideoTrack ? "goforward.15" : "forward.fill")
+                                    .font(.system(size: player.isPlayingVideoTrack ? 30 : 32, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .frame(width: 48, height: 48)
                             }
@@ -1453,19 +1489,31 @@ struct NowPlayingView: View {
                     // Single flying hero artwork (matches bmToggleQueue in index.html)
                     .overlay(alignment: .topLeading) {
                         ZStack {
-                            CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
-                                .id(track.id)
-                                .transition(.opacity)
-                            AnimatedArtworkOverlay(
-                                artist: track.artist,
-                                album: track.collectionTitle,
-                                trackTitle: track.title,
-                                enabled: userStore.animatedArtworkMode != .off && !showLyrics && !showQueue,
-                                isVisible: isPresented && !showLyrics && !showQueue
-                            )
+                            if player.isPlayingVideoTrack,
+                               player.isVideoModeActive,
+                               let videoPlayer = player.activeVideoPlayer,
+                               !(showLyrics || showQueue) {
+                                NowPlayingVideoPlayerView(player: videoPlayer)
+                                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .transition(.opacity)
+                            } else {
+                                CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
+                                    .id(track.id)
+                                    .transition(.opacity)
+                                    .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 12 : 16, style: .continuous))
+                                AnimatedArtworkOverlay(
+                                    artist: track.artist,
+                                    album: track.collectionTitle,
+                                    trackTitle: track.title,
+                                    enabled: userStore.animatedArtworkMode != .off && !showLyrics && !showQueue && !player.isPlayingVideoTrack,
+                                    isVisible: isPresented && !showLyrics && !showQueue && !player.isPlayingVideoTrack
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 12 : 16, style: .continuous))
+                            }
                         }
                         .animation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: player.isCrossfading ? 0.95 : 0.35), value: track.id)
-                        .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 12 : 16, style: .continuous))
                             .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying) ? cal.artworkPausedScale : 1.0)
                             .shadow(
                                 color: .black.opacity((showQueue || showLyrics) ? 0.36 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
@@ -4372,5 +4420,30 @@ private struct LyricsProviderPickerSheet: View {
         .buttonStyle(.plain)
         .disabled(loadingProvider != nil || isResettingAuto)
         .opacity(isNotFound ? 0.65 : 1.0)
+    }
+}
+
+
+// MARK: - Inline Music Video Player (uses AVPlayerLayer directly with NowPlayingView's dynamic background)
+private struct NowPlayingVideoPlayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> VideoContainerView {
+        let view = VideoContainerView()
+        view.backgroundColor = .clear
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: VideoContainerView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+
+    final class VideoContainerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }

@@ -291,10 +291,15 @@ struct HomeView: View {
                                                 )
 
                                             VStack(alignment: .leading, spacing: 2) {
-                                                Text(track.title)
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
+                                                HStack(spacing: 4) {
+                                                    Text(track.title)
+                                                        .font(.system(size: 15, weight: .semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    if track.isExplicit == true {
+                                                        ExplicitBadge(useVibrancy: false)
+                                                    }
+                                                }
                                                 Text(track.artist)
                                                     .font(.system(size: 13))
                                                     .foregroundStyle(.secondary)
