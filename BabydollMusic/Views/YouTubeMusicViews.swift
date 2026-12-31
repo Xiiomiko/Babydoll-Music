@@ -1550,7 +1550,7 @@ struct YouTubeArtistView: View {
 
     private func videosShelf(_ videos: [PlayableTrack]) -> some View {
         let sortedVideos = yt.sortVideosByDate(videos)
-        ScrollView(.horizontal, showsIndicators: false) {
+        return ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 14) {
                 ForEach(sortedVideos) { video in
                     Button {
