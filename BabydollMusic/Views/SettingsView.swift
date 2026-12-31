@@ -320,6 +320,19 @@ struct SettingsView: View {
                         }
                     }
 
+                    Button {
+                        ytDownloader.useAppDownloadsFolder()
+                    } label: {
+                        Label(
+                            userStore.t(
+                                "Usar carpeta de la app (En mi iPhone)",
+                                "Use App Folder (On My iPhone)",
+                                "Usar pasta do app (No meu iPhone)"
+                            ),
+                            systemImage: "iphone.and.arrow.forward.inward"
+                        )
+                    }
+
                     if ytDownloader.savedFolderName != nil {
                         Button(role: .destructive) {
                             ytDownloader.clearFolder()

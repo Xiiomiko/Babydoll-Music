@@ -1914,9 +1914,9 @@ struct TrackMenuContent: View {
                 }
             }
 
-            if track.code != "yt", let dlURL = track.downloadURL {
+            if track.code != "yt", (track.downloadURL ?? track.streamURL) != nil {
                 Button {
-                    openURL(dlURL)
+                    YouTubeDirectDownloader.shared.downloadBabydollTrack(track)
                 } label: {
                     Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
                 }

@@ -38,7 +38,10 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var activeVideoPlayer: AVPlayer? = nil
     @Published private(set) var lastVideoDiagnosticNote: String? = nil
     @Published var videoQuality: VideoQualityOption = VideoQualityOption.current
+    var isPiPActive: Bool = false
     private var separateVideoPlayer: AVPlayer? = nil
+    private var bgObserver: NSObjectProtocol? = nil
+    private var fgObserver: NSObjectProtocol? = nil
 
     func setVideoQuality(_ quality: VideoQualityOption) {
         videoQuality = quality
@@ -74,8 +77,8 @@ final class AudioPlayerManager: ObservableObject {
                                 if resumeTime > 0.3 {
                                     self.seek(to: resumeTime)
                                 }
-                                if !wasPlaying {
-                                    self.pause()
+                                if !wasPlaying && self.isPlaying {
+                                    self.togglePlayPause()
                                 }
                             } else if let videoOnly = stream.videoOnlyURL {
                                 self.startSeparateVideoPlayer(
@@ -314,6 +317,76 @@ final class AudioPlayerManager: ObservableObject {
             try session.setActive(true)
         } catch {
             // Audio session activation will retry on playback start.
+        }
+        setupBackgroundVideoObservers()
+    }
+
+    private func setupBackgroundVideoObservers() {
+        if bgObserver == nil {
+            bgObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    // Give automatic PiP a moment to activate before disabling the video track for background audio
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard self.isPlayingVideoTrack, !self.isPiPActive else { return }
+                    if self.activeVideoPlayer === self.player {
+                        self.setVideoTracksEnabled(false, on: self.player.currentItem)
+                    } else if let vp = self.separateVideoPlayer {
+                        vp.pause()
+                    }
+                    if self.isPlaying && self.player.timeControlStatus != .playing {
+                        self.player.play()
+                    }
+                }
+            }
+        }
+        if fgObserver == nil {
+            fgObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncPlaybackStateFromPlayer()
+                    self.setVideoTracksEnabled(self.isVideoModeActive, on: self.player.currentItem)
+                    if self.isPlaying && self.isVideoModeActive, let vp = self.separateVideoPlayer {
+                        self.syncSeparateVideoPlayer(audioSeconds: self.exactPlaybackTime())
+                        if vp.timeControlStatus == .paused {
+                            vp.play()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps UI play/pause state in sync when iOS pauses AVPlayer externally (e.g. closing PiP or leaving the app).
+    func syncPlaybackStateFromPlayer() {
+        let actuallyPlaying = player.timeControlStatus == .playing
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || player.rate > 0
+        if isPlaying && !actuallyPlaying {
+            isPlaying = false
+            separateVideoPlayer?.pause()
+            isBuffering = false
+            updateNowPlayingInfo()
+        } else if !isPlaying && player.timeControlStatus == .playing && player.rate > 0 {
+            isPlaying = true
+            updateNowPlayingInfo()
+        }
+    }
+
+    func setVideoTracksEnabled(_ enabled: Bool, on item: AVPlayerItem?) {
+        guard let item else { return }
+        for track in item.tracks {
+            if track.assetTrack?.mediaType == .video {
+                track.isEnabled = enabled
+            }
         }
     }
 
@@ -1309,6 +1382,20 @@ final class AudioPlayerManager: ObservableObject {
         }
 
         if track.code == "yt" {
+            // Check local Apple Music–style offline download first (supports both .m4a audio and .mp4 video)
+            if let offlineURL = YouTubeDirectDownloader.shared.localFileURL(for: track.id) {
+                let isVideoFile = offlineURL.pathExtension.lowercased() == "mp4"
+                teardownSeparateVideoPlayer()
+                startItem(
+                    url: offlineURL,
+                    mimeOverride: nil,
+                    recordPlay: recordPlay,
+                    track: track,
+                    mimeHint: isVideoFile ? "video/mp4" : "audio/mp4",
+                    isMuxedVideo: isVideoFile
+                )
+                return
+            }
             // Isolated YouTube Music path (InnerTube VISIONOS stream)
             let knownYTDuration = YouTubeMusicService.shared.cachedDuration(for: track.msgID)
                 ?? (track.duration > 0 ? track.duration : nil)
@@ -1400,6 +1487,19 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
 
+        if let offlineURL = YouTubeDirectDownloader.shared.localFileURL(for: track.id) {
+            let isVideoFile = offlineURL.pathExtension.lowercased() == "mp4"
+            teardownSeparateVideoPlayer()
+            startItem(
+                url: offlineURL,
+                mimeOverride: nil,
+                recordPlay: recordPlay,
+                track: track,
+                mimeHint: isVideoFile ? "video/mp4" : "audio/mp4",
+                isMuxedVideo: isVideoFile
+            )
+            return
+        }
         guard let streamURL = track.streamURL else {
             playbackError = "URL de audio inválida."
             isPlaying = false

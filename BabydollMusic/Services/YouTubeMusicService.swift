@@ -72,6 +72,7 @@ struct ResolvedYouTubeStream: Sendable {
     let muxedVideoURL: URL?
     let muxedVideoUserAgent: String?
     let videoOnlyURL: URL?
+    var bestVideoOnlyURL: URL? = nil
     let videoResolutionNote: String?
 
     var isValid: Bool {
@@ -3161,6 +3162,7 @@ final class YouTubeMusicService: ObservableObject {
 
         let expiresIn = Double((streamingData["expiresInSeconds"] as? String) ?? "") ?? 18000
         var muxedVideoURL: URL? = Self.pickMuxedVideoURL(from: streamingData)
+        let bestVideoOnlyURL: URL? = Self.pickVideoOnlyURL(from: streamingData, quality: .p1080)
         var videoOnlyURL: URL? = nil
         var videoResolutionNote: String = "IOS-full: "
         if muxedVideoURL != nil {
@@ -3188,8 +3190,9 @@ final class YouTubeMusicService: ObservableObject {
             duration: resolvedDuration,
             expiresAt: Date().addingTimeInterval(max(600, expiresIn)),
             muxedVideoURL: muxedVideoURL,
-            muxedVideoUserAgent: (muxedVideoURL != nil || videoOnlyURL != nil) ? iosUA : nil,
+            muxedVideoUserAgent: (muxedVideoURL != nil || videoOnlyURL != nil || bestVideoOnlyURL != nil) ? iosUA : nil,
             videoOnlyURL: videoOnlyURL,
+            bestVideoOnlyURL: bestVideoOnlyURL,
             videoResolutionNote: videoResolutionNote
         )
     }
@@ -3309,7 +3312,8 @@ final class YouTubeMusicService: ObservableObject {
 
         let expiresIn = Double((streamingData["expiresInSeconds"] as? String) ?? "") ?? 18000
         var muxedVideoURL: URL? = Self.pickMuxedVideoURL(from: streamingData)
-        var muxedVideoUserAgent: String? = muxedVideoURL != nil ? liveUA : nil
+        let bestVideoOnlyURL: URL? = Self.pickVideoOnlyURL(from: streamingData, quality: .p1080)
+        var muxedVideoUserAgent: String? = (muxedVideoURL != nil || bestVideoOnlyURL != nil) ? liveUA : nil
         var videoOnlyURL: URL? = nil
         var videoResolutionNote: String? = muxedVideoURL != nil ? "\(liveClientName): muxedMP4" : nil
         if muxedVideoURL == nil,
@@ -3360,6 +3364,7 @@ final class YouTubeMusicService: ObservableObject {
             muxedVideoURL: muxedVideoURL,
             muxedVideoUserAgent: muxedVideoUserAgent,
             videoOnlyURL: videoOnlyURL,
+            bestVideoOnlyURL: bestVideoOnlyURL,
             videoResolutionNote: videoResolutionNote
         )
     }
@@ -4210,21 +4215,285 @@ final class YouTubeMusicService: ObservableObject {
 
 // MARK: - Direct On-Device YouTube Downloader (Zero Render / Zero Cloudflare Bandwidth)
 
+struct DownloadedTrackRecord: Codable, Identifiable, Hashable {
+    let id: String
+    let track: PlayableTrack
+    let fileName: String
+    let coverFileName: String?
+    let fileSizeBytes: Int64
+    let downloadedAt: Date
+    let playlistTitle: String?
+
+    var albumGroupKey: String {
+        let col = track.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !col.isEmpty && col != "video musical" && col != "single" && col != "canción" {
+            return "\(artist)|\(col)"
+        }
+        return "\(artist)|\(track.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+}
+
 @MainActor
 final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPickerDelegate {
     static let shared = YouTubeDirectDownloader()
 
     private let folderBookmarkKey = "bm.yt.downloadFolderBookmark.v1"
     private let folderNameKey = "bm.yt.downloadFolderName.v1"
+    private let useAppFolderKey = "bm.yt.useAppDownloadsFolder.v1"
 
     @Published private(set) var savedFolderName: String?
     @Published private(set) var activeTrackIDs: Set<String> = []
+    @Published private(set) var downloadedTracks: [DownloadedTrackRecord] = []
 
     private var onFolderPicked: ((URL?) -> Void)?
 
+    var appDownloadsFolderURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("Babydoll Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private var indexFileURL: URL {
+        appDownloadsFolderURL.appendingPathComponent(".index.json")
+    }
+
+    private var coversFolderURL: URL {
+        let dir = appDownloadsFolderURL.appendingPathComponent(".covers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var formattedTotalSize: String {
+        let total = downloadedTracks.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+
+    func downloadedTracks(for mode: AppSourceMode) -> [DownloadedTrackRecord] {
+        switch mode {
+        case .youtube:
+            return downloadedTracks.filter { $0.track.code == "yt" }
+        case .babydoll:
+            return downloadedTracks.filter { $0.track.code != "yt" }
+        }
+    }
+
+    func formattedTotalSize(for mode: AppSourceMode) -> String {
+        let total = downloadedTracks(for: mode).reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+
     private override init() {
         super.init()
-        savedFolderName = UserDefaults.standard.string(forKey: folderNameKey)
+        if UserDefaults.standard.bool(forKey: useAppFolderKey) {
+            savedFolderName = "En mi iPhone (Babydoll Downloads)"
+        } else {
+            savedFolderName = UserDefaults.standard.string(forKey: folderNameKey)
+        }
+        loadDownloadedIndex()
+    }
+
+    func isDownloaded(_ trackID: String) -> Bool {
+        localFileURL(for: trackID) != nil
+    }
+
+    func localFileURL(for trackID: String) -> URL? {
+        guard let rec = downloadedTracks.first(where: { $0.id == trackID }) else { return nil }
+        let url = appDownloadsFolderURL.appendingPathComponent(rec.fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func localCoverURL(for trackID: String) -> URL? {
+        guard let rec = downloadedTracks.first(where: { $0.id == trackID }),
+              let coverName = rec.coverFileName else { return nil }
+        let url = coversFolderURL.appendingPathComponent(coverName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func removeExternalFileIfPresent(named fileName: String) {
+        guard let folderURL = resolveSavedFolderURL() else { return }
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+        let target = folderURL.appendingPathComponent(fileName)
+        let coordinator = NSFileCoordinator()
+        var coordError: NSError?
+        coordinator.coordinate(writingItemAt: target, options: .forDeleting, error: &coordError) { url in
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    func deleteDownload(trackID: String) {
+        deleteDownloads(trackIDs: [trackID])
+    }
+
+    func deleteDownloads(trackIDs: [String]) {
+        let idSet = Set(trackIDs)
+        guard !idSet.isEmpty else { return }
+        let fm = FileManager.default
+        let targets = downloadedTracks.filter { idSet.contains($0.id) }
+        for rec in targets {
+            let fileURL = appDownloadsFolderURL.appendingPathComponent(rec.fileName)
+            try? fm.removeItem(at: fileURL)
+            removeExternalFileIfPresent(named: rec.fileName)
+            if let coverName = rec.coverFileName {
+                let coverURL = coversFolderURL.appendingPathComponent(coverName)
+                try? fm.removeItem(at: coverURL)
+            }
+        }
+        downloadedTracks.removeAll { idSet.contains($0.id) }
+        saveDownloadedIndex()
+    }
+
+    func deleteAllDownloads(for mode: AppSourceMode? = nil) {
+        let ids: [String]
+        if let mode {
+            ids = downloadedTracks(for: mode).map(\.id)
+        } else {
+            ids = downloadedTracks.map(\.id)
+        }
+        deleteDownloads(trackIDs: ids)
+    }
+
+    func downloadBabydollTrack(_ track: PlayableTrack, playlistTitle: String? = nil) {
+        guard track.code != "yt", let remoteURL = track.downloadURL ?? track.streamURL else { return }
+        guard !activeTrackIDs.contains(track.id) else { return }
+        ensureFolderThenRun { [weak self] in
+            self?.performBabydollTrackDownload(track: track, remoteURL: remoteURL, playlistTitle: playlistTitle)
+        }
+    }
+
+    private func performBabydollTrackDownload(track: PlayableTrack, remoteURL: URL, playlistTitle: String?) {
+        guard !activeTrackIDs.contains(track.id) else { return }
+        activeTrackIDs.insert(track.id)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        Task {
+            defer { activeTrackIDs.remove(track.id) }
+            do {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BabydollDownloads", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let baseName = sanitizeFilename("\(track.artist) - \(track.title)")
+                let ext = remoteURL.pathExtension.isEmpty ? "m4a" : remoteURL.pathExtension.lowercased()
+                let rawTemp = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+                let finalURL = dir.appendingPathComponent("\(baseName).\(ext)")
+                defer { try? FileManager.default.removeItem(at: rawTemp) }
+
+                let (data, resp) = try await URLSession.shared.data(from: remoteURL)
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw makeDownloadError("HTTP \(http.statusCode) al descargar la canción.")
+                }
+                try data.write(to: rawTemp, options: .atomic)
+
+                let metadata = await buildMetadataItems(for: track)
+                let fileType: AVFileType = (ext == "mp4") ? .mp4 : .m4a
+                let outURL: URL
+                if ext == "m4a" || ext == "mp4" {
+                    outURL = await embedMetadata(into: rawTemp, fileType: fileType, metadata: metadata, outputURL: finalURL)
+                } else {
+                    if FileManager.default.fileExists(atPath: finalURL.path) {
+                        try? FileManager.default.removeItem(at: finalURL)
+                    }
+                    try FileManager.default.moveItem(at: rawTemp, to: finalURL)
+                    outURL = finalURL
+                }
+
+                await persistCopyAndRecord(track: track, tempURL: outURL, playlistTitle: playlistTitle)
+
+                if let folderURL = resolveSavedFolderURL() {
+                    if let savedName = try? saveToSecurityScopedFolder(fileURL: outURL, folderURL: folderURL) {
+                        try? FileManager.default.removeItem(at: outURL)
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        presentInfoAlert(
+                            title: "Descarga completa",
+                            message: "Se guardó \(savedName) en \(savedFolderName ?? folderURL.lastPathComponent) y en Biblioteca › Descargas."
+                        )
+                        return
+                    }
+                }
+                try? FileManager.default.removeItem(at: outURL)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                presentInfoAlert(
+                    title: "Descarga completa",
+                    message: "Se guardó \(outURL.lastPathComponent) en Biblioteca › Descargas."
+                )
+            } catch {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                presentErrorAlert(message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func loadDownloadedIndex() {
+        guard let data = try? Data(contentsOf: indexFileURL),
+              let items = try? JSONDecoder().decode([DownloadedTrackRecord].self, from: data) else {
+            downloadedTracks = []
+            return
+        }
+        let fm = FileManager.default
+        downloadedTracks = items.filter {
+            fm.fileExists(atPath: appDownloadsFolderURL.appendingPathComponent($0.fileName).path)
+        }
+    }
+
+    private func saveDownloadedIndex() {
+        if let data = try? JSONEncoder().encode(downloadedTracks) {
+            try? data.write(to: indexFileURL, options: .atomic)
+        }
+    }
+
+    private func cacheCoverLocally(for track: PlayableTrack) async -> String? {
+        guard let artURL = track.coverURL ?? track.thumbURL else { return nil }
+        var req = URLRequest(url: artURL, timeoutInterval: 15)
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (rawData, _) = try? await URLSession.shared.data(for: req),
+              let img = UIImage(data: rawData),
+              let jpegData = img.jpegData(compressionQuality: 0.88) else {
+            return nil
+        }
+        let safeID = sanitizeFilename(track.id)
+        let coverName = "\(safeID).jpg"
+        let dest = coversFolderURL.appendingPathComponent(coverName)
+        do {
+            try jpegData.write(to: dest, options: .atomic)
+            return coverName
+        } catch {
+            return nil
+        }
+    }
+
+    private func persistCopyAndRecord(track: PlayableTrack, tempURL: URL, playlistTitle: String? = nil) async {
+        let fm = FileManager.default
+        let dest = appDownloadsFolderURL.appendingPathComponent(tempURL.lastPathComponent)
+        if fm.fileExists(atPath: dest.path) {
+            try? fm.removeItem(at: dest)
+        }
+        guard (try? fm.copyItem(at: tempURL, to: dest)) != nil else { return }
+        let fileSize = ((try? fm.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        let coverName = await cacheCoverLocally(for: track)
+        let record = DownloadedTrackRecord(
+            id: track.id,
+            track: track,
+            fileName: dest.lastPathComponent,
+            coverFileName: coverName,
+            fileSizeBytes: fileSize,
+            downloadedAt: Date(),
+            playlistTitle: playlistTitle
+        )
+        downloadedTracks.removeAll { $0.id == track.id }
+        downloadedTracks.insert(record, at: 0)
+        saveDownloadedIndex()
+    }
+
+    func useAppDownloadsFolder() {
+        _ = appDownloadsFolderURL
+        UserDefaults.standard.removeObject(forKey: folderBookmarkKey)
+        UserDefaults.standard.set(true, forKey: useAppFolderKey)
+        let name = "En mi iPhone (Babydoll Downloads)"
+        UserDefaults.standard.set(name, forKey: folderNameKey)
+        savedFolderName = name
     }
 
     func isDownloading(_ id: String) -> Bool {
@@ -4247,6 +4516,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
     func clearFolder() {
         UserDefaults.standard.removeObject(forKey: folderBookmarkKey)
         UserDefaults.standard.removeObject(forKey: folderNameKey)
+        UserDefaults.standard.removeObject(forKey: useAppFolderKey)
         savedFolderName = nil
     }
 
@@ -4257,6 +4527,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         let folderName = url.lastPathComponent.isEmpty ? "Archivos" : url.lastPathComponent
         do {
             let data = try createBookmarkData(for: url)
+            UserDefaults.standard.set(false, forKey: useAppFolderKey)
             UserDefaults.standard.set(data, forKey: folderBookmarkKey)
             UserDefaults.standard.set(folderName, forKey: folderNameKey)
             savedFolderName = folderName
@@ -4342,26 +4613,24 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
     }
 
     private func ensureFolderThenRun(_ action: @escaping () -> Void) {
-        if resolveSavedFolderURL() != nil {
+        if UserDefaults.standard.bool(forKey: useAppFolderKey) || resolveSavedFolderURL() != nil {
             action()
         } else {
-            pickFolder { picked in
-                if picked != nil {
-                    action()
-                }
-            }
+            // Save directly to En mi iPhone / Babydoll Music / Babydoll Downloads so downloads always work
+            useAppDownloadsFolder()
+            action()
         }
     }
 
-    func downloadAndShare(track: PlayableTrack) {
+    func downloadAndShare(track: PlayableTrack, playlistTitle: String? = nil) {
         guard track.code == "yt", !track.msgID.isEmpty else { return }
         guard !activeTrackIDs.contains(track.id) else { return }
         ensureFolderThenRun { [weak self] in
-            self?.performTrackDownload(track: track)
+            self?.performTrackDownload(track: track, playlistTitle: playlistTitle)
         }
     }
 
-    private func performTrackDownload(track: PlayableTrack) {
+    private func performTrackDownload(track: PlayableTrack, playlistTitle: String? = nil) {
         guard !activeTrackIDs.contains(track.id) else { return }
         activeTrackIDs.insert(track.id)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -4370,16 +4639,29 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
             defer { activeTrackIDs.remove(track.id) }
             do {
                 let tempURL = try await downloadTrackToTemp(track: track)
+                // Always persist locally for the Apple Music–style Descargas library & offline playback
+                await persistCopyAndRecord(track: track, tempURL: tempURL, playlistTitle: playlistTitle)
+
                 if let folderURL = resolveSavedFolderURL() {
                     if let savedName = try? saveToSecurityScopedFolder(fileURL: tempURL, folderURL: folderURL) {
                         try? FileManager.default.removeItem(at: tempURL)
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         presentInfoAlert(
                             title: "Descarga completa",
-                            message: "Se guardó \(savedName) en \(savedFolderName ?? folderURL.lastPathComponent)."
+                            message: "Se guardó \(savedName) en \(savedFolderName ?? folderURL.lastPathComponent) y en Biblioteca › Descargas."
                         )
                         return
                     }
+                }
+                if UserDefaults.standard.bool(forKey: useAppFolderKey) {
+                    let savedName = tempURL.lastPathComponent
+                    try? FileManager.default.removeItem(at: tempURL)
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    presentInfoAlert(
+                        title: "Descarga completa",
+                        message: "Se guardó \(savedName) en Biblioteca › Descargas y en Archivos › En mi iPhone › Babydoll Music › Babydoll Downloads."
+                    )
+                    return
                 }
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 presentShareSheet(items: [tempURL])
@@ -4407,22 +4689,45 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
 
         Task {
             defer { activeTrackIDs.remove(key) }
-            var tempURLs: [URL] = []
-            for tr in ytTracks {
-                if let url = try? await downloadTrackToTemp(track: tr) {
-                    tempURLs.append(url)
+            let trimmedAlbum = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            var savedPairs: [(track: PlayableTrack, url: URL)] = []
+
+            for (idx, tr) in ytTracks.enumerated() {
+                let effectivePos = tr.rawPos > 0 ? tr.rawPos : (idx + 1)
+                let effectiveCollection = tr.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? trimmedAlbum
+                    : tr.collectionTitle
+                let enriched = PlayableTrack(
+                    id: tr.id,
+                    code: tr.code,
+                    rawPos: effectivePos,
+                    msgID: tr.msgID,
+                    title: tr.title,
+                    artist: tr.artist,
+                    collectionTitle: effectiveCollection,
+                    year: tr.year,
+                    duration: tr.duration,
+                    coverURL: tr.coverURL,
+                    thumbURL: tr.thumbURL,
+                    isExplicit: tr.isExplicit
+                )
+                if let url = try? await downloadTrackToTemp(track: enriched) {
+                    await persistCopyAndRecord(track: enriched, tempURL: url)
+                    savedPairs.append((enriched, url))
                 }
             }
-            guard !tempURLs.isEmpty else {
+
+            guard !savedPairs.isEmpty else {
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
                 presentErrorAlert(message: "No se pudo descargar ninguna canción del álbum.")
                 return
             }
+
             if let folderURL = resolveSavedFolderURL() {
                 var savedCount = 0
-                for file in tempURLs {
-                    if (try? saveToSecurityScopedFolder(fileURL: file, folderURL: folderURL)) != nil {
-                        try? FileManager.default.removeItem(at: file)
+                for pair in savedPairs {
+                    if (try? saveToSecurityScopedFolder(fileURL: pair.url, folderURL: folderURL)) != nil {
+                        try? FileManager.default.removeItem(at: pair.url)
                         savedCount += 1
                     }
                 }
@@ -4430,13 +4735,26 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     presentInfoAlert(
                         title: "Álbum descargado",
-                        message: "Se guardaron \(savedCount) de \(ytTracks.count) pistas en \(savedFolderName ?? folderURL.lastPathComponent)."
+                        message: "Se guardaron \(savedCount) de \(ytTracks.count) pistas en \(savedFolderName ?? folderURL.lastPathComponent) y en Biblioteca › Descargas."
                     )
                     return
                 }
             }
+
+            if UserDefaults.standard.bool(forKey: useAppFolderKey) {
+                for pair in savedPairs {
+                    try? FileManager.default.removeItem(at: pair.url)
+                }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                presentInfoAlert(
+                    title: "Álbum descargado",
+                    message: "Se guardaron \(savedPairs.count) de \(ytTracks.count) pistas en Biblioteca › Descargas."
+                )
+                return
+            }
+
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            presentShareSheet(items: tempURLs)
+            presentShareSheet(items: savedPairs.map(\.url))
         }
     }
 
@@ -4474,57 +4792,231 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
     }
 
-    private func downloadRemoteFile(url: URL, userAgent: String, destination: URL) async throws -> URL {
-        var req = URLRequest(url: url, timeoutInterval: 120)
-        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (tempURL, resp) = try await URLSession.shared.download(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw URLError(.badServerResponse)
+    private func makeDownloadError(_ message: String) -> NSError {
+        NSError(domain: "BabydollDownloader", code: -1011, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func parseTotalLength(from response: HTTPURLResponse) -> Int64? {
+        if let cr = response.value(forHTTPHeaderField: "Content-Range") ?? response.value(forHTTPHeaderField: "content-range"),
+           let slashIdx = cr.lastIndex(of: "/") {
+            let totalStr = cr[cr.index(after: slashIdx)...].trimmingCharacters(in: .whitespaces)
+            if let total = Int64(totalStr), total > 0 { return total }
         }
+        if let cl = response.value(forHTTPHeaderField: "Content-Length") ?? response.value(forHTTPHeaderField: "content-length"),
+           let len = Int64(cl.trimmingCharacters(in: .whitespaces)), len > 0 {
+            return len
+        }
+        return nil
+    }
+
+    private func downloadRemoteFile(url: URL, userAgent: String, destination: URL) async throws -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path) {
             try? fm.removeItem(at: destination)
         }
-        try fm.moveItem(at: tempURL, to: destination)
+
+        // YouTube googlevideo.com CDNs often return HTTP 403 (-1011) on un-ranged full downloads.
+        // Download in 2 MB byte-range chunks (matching AVPlayer / yt-dlp behavior).
+        let chunkSize: Int64 = 2 * 1024 * 1024
+        var offset: Int64 = 0
+        var totalLength: Int64? = nil
+
+        fm.createFile(atPath: destination.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: destination) else {
+            throw makeDownloadError("No se pudo crear el archivo temporal.")
+        }
+        defer { try? handle.close() }
+
+        while true {
+            let endByte = (totalLength.map { min(offset + chunkSize - 1, $0 - 1) }) ?? (offset + chunkSize - 1)
+            var req = URLRequest(url: url, timeoutInterval: 60)
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("*/*", forHTTPHeaderField: "Accept")
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            req.setValue("bytes=\(offset)-\(endByte)", forHTTPHeaderField: "Range")
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                throw makeDownloadError("Respuesta inválida del servidor.")
+            }
+
+            if !(200...299).contains(http.statusCode) {
+                try? handle.close()
+                try? fm.removeItem(at: destination)
+                throw makeDownloadError("HTTP \(http.statusCode) al descargar desde YouTube.")
+            }
+
+            if totalLength == nil {
+                totalLength = parseTotalLength(from: http)
+            }
+
+            if data.isEmpty { break }
+            try handle.write(contentsOf: data)
+            offset += Int64(data.count)
+
+            // Server ignored Range and returned the full body in one shot
+            if http.statusCode == 200 { break }
+            if let total = totalLength, offset >= total { break }
+            if Int64(data.count) < chunkSize && totalLength == nil { break }
+        }
+
         return destination
     }
 
-    private func downloadTrackToTemp(track: PlayableTrack) async throws -> URL {
+    private func buildMetadataItems(for track: PlayableTrack) async -> [AVMetadataItem] {
+        var items: [AVMetadataItem] = []
+
+        func makeStringItem(_ key: AVMetadataKey, value: String) -> AVMutableMetadataItem {
+            let item = AVMutableMetadataItem()
+            item.keySpace = .iTunes
+            item.key = key as NSString
+            item.value = value as NSString
+            item.dataType = kCMMetadataBaseDataType_UTF8 as String
+            return item
+        }
+
+        let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty {
+            items.append(makeStringItem(.iTunesMetadataKeySongName, value: title))
+        }
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !artist.isEmpty {
+            items.append(makeStringItem(.iTunesMetadataKeyArtist, value: artist))
+        }
+        if !artist.isEmpty {
+            items.append(makeStringItem(.iTunesMetadataKeyAlbumArtist, value: artist))
+        }
+        let album = track.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !album.isEmpty {
+            items.append(makeStringItem(.iTunesMetadataKeyAlbum, value: album))
+        }
+        if let year = track.year?.trimmingCharacters(in: .whitespacesAndNewlines), !year.isEmpty {
+            items.append(makeStringItem(.iTunesMetadataKeyReleaseDate, value: year))
+        }
+        // Standard MP4/M4A iTunes track number (`trkn`): 8 bytes big-endian [0, 0, numHi, numLo, totalHi, totalLo, 0, 0]
+        if !track.isMusicVideo && track.rawPos > 0 {
+            let num = UInt16(min(track.rawPos, Int(UInt16.max)))
+            let trknBytes: [UInt8] = [0, 0, UInt8((num >> 8) & 0xFF), UInt8(num & 0xFF), 0, 0, 0, 0]
+            let trknItem = AVMutableMetadataItem()
+            trknItem.keySpace = .iTunes
+            trknItem.key = AVMetadataKey.iTunesMetadataKeyTrackNumber as NSString
+            trknItem.value = Data(trknBytes) as NSData
+            trknItem.dataType = kCMMetadataBaseDataType_RawData as String
+            items.append(trknItem)
+        }
+
+        if let artURL = track.coverURL ?? track.thumbURL {
+            var req = URLRequest(url: artURL, timeoutInterval: 15)
+            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            if let (rawData, _) = try? await URLSession.shared.data(for: req),
+               let img = UIImage(data: rawData),
+               let jpegData = img.jpegData(compressionQuality: 0.92) {
+                let artItem = AVMutableMetadataItem()
+                artItem.keySpace = .iTunes
+                artItem.key = AVMetadataKey.iTunesMetadataKeyCoverArt as NSString
+                artItem.value = jpegData as NSData
+                artItem.dataType = kCMMetadataBaseDataType_JPEG as String
+                items.append(artItem)
+            }
+        }
+        return items
+    }
+
+    private func embedMetadata(into inputURL: URL, fileType: AVFileType, metadata: [AVMetadataItem], outputURL: URL) async -> URL {
+        guard !metadata.isEmpty else { return inputURL }
+        let asset = AVURLAsset(url: inputURL)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: outputURL.path) {
+            try? fm.removeItem(at: outputURL)
+        }
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            return inputURL
+        }
+        exporter.outputURL = outputURL
+        exporter.outputFileType = fileType
+        exporter.metadata = metadata
+        exporter.shouldOptimizeForNetworkUse = true
+        await exporter.export()
+        if exporter.status == .completed {
+            if inputURL != outputURL {
+                try? fm.removeItem(at: inputURL)
+            }
+            return outputURL
+        }
+        return inputURL
+    }
+
+    private func downloadTrackToTemp(track: PlayableTrack, allowRetry: Bool = true) async throws -> URL {
         let stream = try await YouTubeMusicService.shared.resolveStream(videoId: track.msgID)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BabydollDownloads", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let baseName = sanitizeFilename("\(track.artist) - \(track.title)")
+        async let metaTask = buildMetadataItems(for: track)
 
-        if track.isMusicVideo {
-            if let muxed = stream.muxedVideoURL, !isHLS(muxed) {
-                let dest = dir.appendingPathComponent("\(baseName).mp4")
-                return try await downloadRemoteFile(
-                    url: muxed,
-                    userAgent: stream.muxedVideoUserAgent ?? stream.userAgent,
-                    destination: dest
-                )
-            }
-            if let videoOnly = stream.videoOnlyURL, !isHLS(videoOnly), !isHLS(stream.url) {
-                let audioTemp = dir.appendingPathComponent("\(UUID().uuidString).m4a")
-                let videoTemp = dir.appendingPathComponent("\(UUID().uuidString).mp4")
-                let finalURL = dir.appendingPathComponent("\(baseName).mp4")
-                defer {
-                    try? FileManager.default.removeItem(at: audioTemp)
-                    try? FileManager.default.removeItem(at: videoTemp)
+        do {
+            if track.isMusicVideo {
+                // Always prefer highest-quality H.264 video (1080p/1080p60) + best audio muxed into MP4,
+                // even when HLS is present for inline playback.
+                let bestVideoURL = [stream.bestVideoOnlyURL, stream.videoOnlyURL]
+                    .compactMap { $0 }
+                    .first { !isHLS($0) }
+                if let videoOnly = bestVideoURL, !isHLS(stream.url) {
+                    let audioTemp = dir.appendingPathComponent("\(UUID().uuidString).m4a")
+                    let videoTemp = dir.appendingPathComponent("\(UUID().uuidString).mp4")
+                    let finalURL = dir.appendingPathComponent("\(baseName).mp4")
+                    defer {
+                        try? FileManager.default.removeItem(at: audioTemp)
+                        try? FileManager.default.removeItem(at: videoTemp)
+                    }
+                    async let aTask = downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: audioTemp)
+                    async let vTask = downloadRemoteFile(url: videoOnly, userAgent: stream.muxedVideoUserAgent ?? stream.userAgent, destination: videoTemp)
+                    let (localAudio, localVideo) = try await (aTask, vTask)
+                    let metadata = await metaTask
+                    return try await muxAudioAndVideo(audioURL: localAudio, videoURL: localVideo, outputURL: finalURL, metadata: metadata)
                 }
-                async let aTask = downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: audioTemp)
-                async let vTask = downloadRemoteFile(url: videoOnly, userAgent: stream.muxedVideoUserAgent ?? stream.userAgent, destination: videoTemp)
-                let (localAudio, localVideo) = try await (aTask, vTask)
-                return try await muxAudioAndVideo(audioURL: localAudio, videoURL: localVideo, outputURL: finalURL)
+                if let muxed = stream.muxedVideoURL, !isHLS(muxed) {
+                    let rawTemp = dir.appendingPathComponent("\(UUID().uuidString).mp4")
+                    let finalURL = dir.appendingPathComponent("\(baseName).mp4")
+                    _ = try await downloadRemoteFile(
+                        url: muxed,
+                        userAgent: stream.muxedVideoUserAgent ?? stream.userAgent,
+                        destination: rawTemp
+                    )
+                    let metadata = await metaTask
+                    let tagged = await embedMetadata(into: rawTemp, fileType: .mp4, metadata: metadata, outputURL: finalURL)
+                    if tagged == rawTemp {
+                        let fm = FileManager.default
+                        if fm.fileExists(atPath: finalURL.path) { try? fm.removeItem(at: finalURL) }
+                        try fm.moveItem(at: rawTemp, to: finalURL)
+                        return finalURL
+                    }
+                    return tagged
+                }
             }
-        }
 
-        // Audio-only direct download (.m4a)
-        let dest = dir.appendingPathComponent("\(baseName).m4a")
-        return try await downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: dest)
+            // Audio-only direct download (.m4a) with embedded metadata & cover art
+            let rawTemp = dir.appendingPathComponent("\(UUID().uuidString).m4a")
+            let finalURL = dir.appendingPathComponent("\(baseName).m4a")
+            _ = try await downloadRemoteFile(url: stream.url, userAgent: stream.userAgent, destination: rawTemp)
+            let metadata = await metaTask
+            let tagged = await embedMetadata(into: rawTemp, fileType: .m4a, metadata: metadata, outputURL: finalURL)
+            if tagged == rawTemp {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: finalURL.path) { try? fm.removeItem(at: finalURL) }
+                try fm.moveItem(at: rawTemp, to: finalURL)
+                return finalURL
+            }
+            return tagged
+        } catch {
+            if allowRetry {
+                YouTubeMusicService.shared.invalidateStreamCache(for: track.msgID)
+                return try await downloadTrackToTemp(track: track, allowRetry: false)
+            }
+            throw error
+        }
     }
 
-    private func muxAudioAndVideo(audioURL: URL, videoURL: URL, outputURL: URL) async throws -> URL {
+    private func muxAudioAndVideo(audioURL: URL, videoURL: URL, outputURL: URL, metadata: [AVMetadataItem] = []) async throws -> URL {
         let composition = AVMutableComposition()
         let videoAsset = AVURLAsset(url: videoURL)
         let audioAsset = AVURLAsset(url: audioURL)
@@ -4554,6 +5046,9 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         }
         exporter.outputURL = outputURL
         exporter.outputFileType = .mp4
+        if !metadata.isEmpty {
+            exporter.metadata = metadata
+        }
         exporter.shouldOptimizeForNetworkUse = true
         await exporter.export()
         if exporter.status == .completed {

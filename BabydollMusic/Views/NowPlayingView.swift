@@ -1623,7 +1623,11 @@ struct NowPlayingView: View {
                                 let visualScale: CGFloat = edgeToEdge ? 1.0 : (player.isPlaying ? 0.90 : 0.78)
                                 Group {
                                     if isShowingInlineVideo, let videoPlayer = player.activeVideoPlayer {
-                                        NowPlayingVideoPlayerView(player: videoPlayer)
+                                        NowPlayingVideoPlayerView(
+                                            player: videoPlayer,
+                                            manager: player,
+                                            allowAutoPiP: player.isVideoModeActive
+                                        )
                                     } else {
                                         ZStack {
                                             CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
@@ -1703,7 +1707,10 @@ struct NowPlayingView: View {
             .frame(width: outerGeo.size.width, height: outerGeo.size.height)
             .fullScreenCover(isPresented: $showFullscreenVideo) {
                 if let videoPlayer = player.activeVideoPlayer {
-                    FullscreenVideoPlayerView(player: videoPlayer)
+                    FullscreenVideoPlayerView(
+                        player: videoPlayer,
+                        allowAutoPiP: player.isVideoModeActive
+                    )
                         .ignoresSafeArea()
                         .onAppear {
                             OrientationLock.allowLandscape()
@@ -4610,34 +4617,98 @@ private struct LyricsProviderPickerSheet: View {
 }
 
 
-// MARK: - Inline Music Video Player (uses AVPlayerLayer directly with NowPlayingView's dynamic background)
+// MARK: - Inline Music Video Player (uses AVPlayerLayer + automatic PiP when video mode is active)
 private struct NowPlayingVideoPlayerView: UIViewRepresentable {
     let player: AVPlayer
+    let manager: AudioPlayerManager
+    let allowAutoPiP: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(manager: manager)
+    }
 
     func makeUIView(context: Context) -> VideoContainerView {
         let view = VideoContainerView()
         view.backgroundColor = .clear
         view.playerLayer.videoGravity = .resizeAspectFill
         view.playerLayer.player = player
+        context.coordinator.manager = manager
+        context.coordinator.setupPiP(for: view.playerLayer, allowAutoPiP: allowAutoPiP)
         return view
     }
 
     func updateUIView(_ uiView: VideoContainerView, context: Context) {
+        context.coordinator.manager = manager
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
         }
+        context.coordinator.setupPiP(for: uiView.playerLayer, allowAutoPiP: allowAutoPiP)
     }
 
     final class VideoContainerView: UIView {
         override static var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
+
+    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
+        weak var manager: AudioPlayerManager?
+        var pipController: AVPictureInPictureController?
+
+        init(manager: AudioPlayerManager?) {
+            self.manager = manager
+        }
+
+        func setupPiP(for playerLayer: AVPlayerLayer, allowAutoPiP: Bool) {
+            guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+            if let existing = pipController, existing.playerLayer === playerLayer {
+                existing.canStartPictureInPictureAutomaticallyFromInline = allowAutoPiP
+                return
+            }
+            let pip = AVPictureInPictureController(playerLayer: playerLayer)
+            pip?.canStartPictureInPictureAutomaticallyFromInline = allowAutoPiP
+            pip?.delegate = self
+            pipController = pip
+        }
+
+        func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                guard let mgr = self?.manager else { return }
+                mgr.isPiPActive = true
+                mgr.setVideoTracksEnabled(true, on: mgr.activeVideoPlayer?.currentItem)
+            }
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+            Task { @MainActor [weak self] in
+                guard let mgr = self?.manager else { return }
+                mgr.isPiPActive = false
+                // Wait briefly for iOS to finalize PiP close (pause vs restore inline)
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                mgr.syncPlaybackStateFromPlayer()
+                if mgr.isPlaying {
+                    mgr.setVideoTracksEnabled(mgr.isVideoModeActive, on: mgr.activeVideoPlayer?.currentItem)
+                }
+            }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            Task { @MainActor [weak self] in
+                guard let mgr = self?.manager else { return }
+                mgr.setVideoTracksEnabled(true, on: mgr.activeVideoPlayer?.currentItem)
+            }
+            completionHandler(true)
+        }
+    }
 }
 
 
-// MARK: - Native iOS Fullscreen Video Player (supports landscape rotation & native controls)
+// MARK: - Native iOS Fullscreen Video Player (supports landscape rotation, native controls & auto PiP)
 private struct FullscreenVideoPlayerView: UIViewControllerRepresentable {
     let player: AVPlayer
+    let allowAutoPiP: Bool
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
@@ -4645,7 +4716,8 @@ private struct FullscreenVideoPlayerView: UIViewControllerRepresentable {
         controller.showsPlaybackControls = true
         controller.entersFullScreenWhenPlaybackBegins = false
         controller.exitsFullScreenWhenPlaybackEnds = false
-        controller.allowsPictureInPicturePlayback = true
+        controller.allowsPictureInPicturePlayback = allowAutoPiP
+        controller.canStartPictureInPictureAutomaticallyFromInline = allowAutoPiP
         return controller
     }
 
@@ -4653,6 +4725,8 @@ private struct FullscreenVideoPlayerView: UIViewControllerRepresentable {
         if uiViewController.player !== player {
             uiViewController.player = player
         }
+        uiViewController.allowsPictureInPicturePlayback = allowAutoPiP
+        uiViewController.canStartPictureInPictureAutomaticallyFromInline = allowAutoPiP
     }
 }
 

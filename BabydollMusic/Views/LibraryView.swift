@@ -5,6 +5,7 @@ struct LibraryView: View {
     @EnvironmentObject private var userStore: UserStore
     @ObservedObject private var modeStore = AppModeStore.shared
     @ObservedObject private var yt = YouTubeMusicService.shared
+    @ObservedObject private var ytDownloader = YouTubeDirectDownloader.shared
 
     var onOpenSettings: () -> Void = {}
 
@@ -60,6 +61,14 @@ struct LibraryView: View {
                             icon: "music.note.list",
                             count: userStore.playlists.count,
                             destination: PlaylistsListView(),
+                            showDivider: true
+                        )
+
+                        libraryNavRow(
+                            title: userStore.t("Descargas", "Downloads", "Downloads"),
+                            icon: "arrow.down.circle",
+                            count: ytDownloader.downloadedTracks(for: .youtube).count,
+                            destination: DownloadsLibraryView(),
                             showDivider: false
                         )
                     } else {
@@ -121,7 +130,7 @@ struct LibraryView: View {
                             icon: "music.note.list",
                             count: userStore.playlists.count,
                             destination: PlaylistsListView(),
-                            showDivider: !catalog.videos.isEmpty
+                            showDivider: true
                         )
 
                         if !catalog.videos.isEmpty {
@@ -129,9 +138,17 @@ struct LibraryView: View {
                                 title: userStore.t("Videos", "Videos", "Vídeos"),
                                 icon: "play.rectangle",
                                 destination: VideosListView(),
-                                showDivider: false
+                                showDivider: true
                             )
                         }
+
+                        libraryNavRow(
+                            title: userStore.t("Descargas", "Downloads", "Downloads"),
+                            icon: "arrow.down.circle",
+                            count: ytDownloader.downloadedTracks(for: .babydoll).count,
+                            destination: DownloadsLibraryView(),
+                            showDivider: false
+                        )
                     }
                 }
                 .padding(.top, 8)
