@@ -531,40 +531,6 @@ private struct NowPlayingMoreMenu: View, Equatable {
                         }
                     }
 
-                    if track.isMusicVideo {
-                        Divider()
-                        Button {
-                            let statusStr: String
-                            let errStr: String
-                            if let item = player.activeVideoPlayer?.currentItem {
-                                switch item.status {
-                                case .readyToPlay: statusStr = "readyToPlay"
-                                case .failed: statusStr = "failed"
-                                default: statusStr = "unknown"
-                                }
-                                errStr = item.error?.localizedDescription ?? "none"
-                            } else {
-                                statusStr = "noItem"
-                                errStr = "none"
-                            }
-                            let diag = """
-                            videoId: \(track.msgID)
-                            title: \(track.title)
-                            artist: \(track.artist)
-                            collectionTitle: \(track.collectionTitle)
-                            isMusicVideo: \(track.isMusicVideo)
-                            activeVideoPlayer: \(player.activeVideoPlayer != nil)
-                            isVideoModeActive: \(player.isVideoModeActive)
-                            itemStatus: \(statusStr)
-                            itemError: \(errStr)
-                            playbackError: \(player.playbackError ?? "none")
-                            videoAPI: \(player.lastVideoDiagnosticNote ?? "skippedOrCached")
-                            """
-                            UIPasteboard.general.string = diag
-                        } label: {
-                            Label("Copiar diagnóstico de video", systemImage: "doc.on.clipboard")
-                        }
-                    }
                 } label: {
                     Color.clear
                         .frame(width: 34, height: 34)
@@ -1154,34 +1120,34 @@ struct NowPlayingView: View {
                         })
                         .offset(y: cal.progressBarOffsetY - 14.5)
                         .inspectableLayout(id: "np.scrubber", label: "NowPlaying · Barra tiempo", screen: "NowPlaying")
-                        .padding(.bottom, player.isPlayingVideoTrack && player.activeVideoPlayer != nil ? 6 : 42)
-
-                        if player.isPlayingVideoTrack && player.activeVideoPlayer != nil {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
-                                    player.isVideoModeActive.toggle()
-                                    if player.isVideoModeActive && showLyrics {
-                                        showLyrics = false
+                        .padding(.bottom, 42)
+                        .overlay(alignment: .bottom) {
+                            if player.isPlayingVideoTrack && player.activeVideoPlayer != nil {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                                        player.isVideoModeActive.toggle()
+                                        if player.isPlayingVideoTrack && showLyrics {
+                                            showLyrics = false
+                                        }
                                     }
+                                } label: {
+                                    Label(
+                                        player.isVideoModeActive
+                                            ? userStore.t("Desactivar video", "Turn Off Video", "Desativar vídeo")
+                                            : userStore.t("Activar video", "Turn On Video", "Ativar vídeo"),
+                                        systemImage: player.isVideoModeActive ? "tv.slash" : "tv"
+                                    )
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.84))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 4.5)
+                                    .background(.white.opacity(0.11), in: Capsule())
+                                    .blendMode(.plusLighter)
                                 }
-                            } label: {
-                                Label(
-                                    player.isVideoModeActive
-                                        ? userStore.t("Desactivar video", "Turn Off Video", "Desativar vídeo")
-                                        : userStore.t("Activar video", "Turn On Video", "Ativar vídeo"),
-                                    systemImage: player.isVideoModeActive ? "tv.slash" : "tv"
-                                )
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.84))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 4.5)
-                                .background(.white.opacity(0.11), in: Capsule())
-                                .blendMode(.plusLighter)
+                                .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
+                                .offset(y: cal.progressBarOffsetY - 24)
                             }
-                            .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.94))
-                            .offset(y: cal.progressBarOffsetY - 18)
-                            .padding(.bottom, 22)
                         }
 
                         // Main transport controls
@@ -1256,47 +1222,54 @@ struct NowPlayingView: View {
 
                             if showVideoExtras {
                                 Spacer(minLength: 8)
-                                Menu {
-                                    Button {
-                                        player.setSleepTimer(minutes: -1)
-                                    } label: {
-                                        if player.sleepTimerMinutes == -1 {
-                                            Label(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"), systemImage: "checkmark")
-                                        } else {
-                                            Text(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"))
-                                        }
-                                    }
-                                    ForEach([60, 45, 30, 15, 10, 5], id: \.self) { mins in
-                                        let label = mins == 60
-                                            ? userStore.t("1 hora", "1 hour", "1 hora")
-                                            : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos")
-                                        Button {
-                                            player.setSleepTimer(minutes: mins)
-                                        } label: {
-                                            if player.sleepTimerMinutes == mins {
-                                                Label(label, systemImage: "checkmark")
-                                            } else {
-                                                Text(label)
+                                // El icono visible va fuera del Menu para evitar el destello/cuadro de vibrancy (igual que ellipsis)
+                                Image(systemName: player.sleepTimerMinutes != 0 ? "moon.zzz.fill" : "moon.zzz")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(player.sleepTimerMinutes != 0 ? 1.0 : 0.82))
+                                    .frame(width: 44, height: 40)
+                                    .overlay {
+                                        Menu {
+                                            Button {
+                                                player.setSleepTimer(minutes: -1)
+                                            } label: {
+                                                if player.sleepTimerMinutes == -1 {
+                                                    Label(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"), systemImage: "checkmark")
+                                                } else {
+                                                    Text(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"))
+                                                }
                                             }
+                                            ForEach([60, 45, 30, 15, 10, 5], id: \.self) { mins in
+                                                let label = mins == 60
+                                                    ? userStore.t("1 hora", "1 hour", "1 hora")
+                                                    : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos")
+                                                Button {
+                                                    player.setSleepTimer(minutes: mins)
+                                                } label: {
+                                                    if player.sleepTimerMinutes == mins {
+                                                        Label(label, systemImage: "checkmark")
+                                                    } else {
+                                                        Text(label)
+                                                    }
+                                                }
+                                            }
+                                            Divider()
+                                            Button {
+                                                player.setSleepTimer(minutes: 0)
+                                            } label: {
+                                                if player.sleepTimerMinutes == 0 {
+                                                    Label(userStore.t("Desactivado", "Off", "Desativado"), systemImage: "checkmark")
+                                                } else {
+                                                    Text(userStore.t("Desactivado", "Off", "Desativado"))
+                                                }
+                                            }
+                                        } label: {
+                                            Color.clear
+                                                .frame(width: 44, height: 40)
+                                                .contentShape(Circle())
                                         }
+                                        .menuIndicator(.hidden)
                                     }
-                                    Divider()
-                                    Button {
-                                        player.setSleepTimer(minutes: 0)
-                                    } label: {
-                                        if player.sleepTimerMinutes == 0 {
-                                            Label(userStore.t("Desactivado", "Off", "Desativado"), systemImage: "checkmark")
-                                        } else {
-                                            Text(userStore.t("Desactivado", "Off", "Desativado"))
-                                        }
-                                    }
-                                } label: {
-                                    Image(systemName: player.sleepTimerMinutes != 0 ? "moon.zzz.fill" : "moon.zzz")
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(player.sleepTimerMinutes != 0 ? 1.0 : 0.82))
-                                        .frame(width: 44, height: 40)
-                                }
-                                .accessibilityLabel(userStore.t("Temporizador de sueño", "Sleep timer", "Temporizador de sono"))
+                                    .accessibilityLabel(userStore.t("Temporizador de sueño", "Sleep timer", "Temporizador de sono"))
                             }
                         }
                         .padding(.horizontal, showVideoExtras ? 24 : 0)
@@ -1314,7 +1287,7 @@ struct NowPlayingView: View {
                             .padding(.bottom, 22)
 
                         // Bottom 3-button footer (Lyrics, AirPlay/Output, Queue)
-                        let lyricsDisabledForVideo = player.isPlayingVideoTrack && player.isVideoModeActive && player.activeVideoPlayer != nil
+                        let lyricsDisabledForVideo = player.isPlayingVideoTrack
                         HStack(spacing: 0) {
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -4567,7 +4540,7 @@ private struct NowPlayingVideoPlayerView: UIViewRepresentable {
     func makeUIView(context: Context) -> VideoContainerView {
         let view = VideoContainerView()
         view.backgroundColor = .clear
-        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.videoGravity = .resizeAspectFill
         view.playerLayer.player = player
         return view
     }
@@ -4701,7 +4674,6 @@ private struct VideoSpeedPopover: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(minWidth: 290)
-        .background(Color.black.opacity(0.78))
         .preferredColorScheme(.dark)
         .gesture(
             DragGesture(minimumDistance: 12)

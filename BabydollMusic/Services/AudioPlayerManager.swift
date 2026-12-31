@@ -1379,7 +1379,7 @@ final class AudioPlayerManager: ObservableObject {
                 asset = AVURLAsset(url: cached, options: options)
             } else if isMuxedVideo {
                 asset = AVURLAsset(url: url, options: options)
-            } else if track.code == "yt", !keepSeparateVideo, !track.isMusicVideo, mimeOverride == nil && !url.isFileURL {
+            } else if track.code == "yt", mimeOverride == nil && !url.isFileURL {
                 // Isolated progressive loader for YouTube Music only; Babydoll streams directly like v283
                 let loader = ProgressiveAudioLoader(
                     trackID: track.id,

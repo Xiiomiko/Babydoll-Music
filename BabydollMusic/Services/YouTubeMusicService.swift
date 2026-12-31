@@ -2547,12 +2547,13 @@ final class YouTubeMusicService: ObservableObject {
         for attempt in 0..<2 {
             let resolved: ResolvedYouTubeStream
             do {
-                // IOS is primary (verified HTTP 206 for audio + avc1 video in ~360ms,
-                // avoiding the ~300ms wasted when VISIONOS returns LOGIN_REQUIRED).
-                resolved = try await requestIOSStream(videoId: videoId, apiKey: liveKey, visitorData: token)
-            } catch YouTubeMusicError.unplayable, YouTubeMusicError.noAudioStream {
-                // Fall back to VISIONOS (or remotely configured playerClient) if IOS fails.
                 resolved = try await requestVisionOSStream(videoId: videoId, visitorData: token)
+            } catch YouTubeMusicError.unplayable, YouTubeMusicError.noAudioStream {
+                // Proven v521 fallback: if VISIONOS returns LOGIN_REQUIRED / empty streamingData,
+                // use the full IOS client for audio + avc1 video.
+                let iosResolved = try await requestIOSStream(videoId: videoId, apiKey: liveKey, visitorData: token)
+                streamCache[videoId] = iosResolved
+                return iosResolved
             }
             if let length = resolved.contentLength, length > 1,
                let tok = token, !(await visitor.isVetted(tok)) {
@@ -2649,10 +2650,10 @@ final class YouTubeMusicService: ObservableObject {
             return mime.hasPrefix("video/mp4") && mime.contains("avc1")
         }
         let rank: [Int: Int] = [
-            137: 0, // 1080p H.264 (sharpest for fullscreen & landscape)
-            299: 1, // 1080p60 H.264
-            136: 2, // 720p H.264 fallback
-            298: 3, // 720p60 H.264 fallback
+            136: 0, // 720p H.264 (proven stable & fast start on iOS)
+            298: 1, // 720p60 H.264
+            137: 2, // 1080p H.264
+            299: 3, // 1080p60 H.264
             135: 4, // 480p H.264
             134: 5  // 360p H.264
         ]
