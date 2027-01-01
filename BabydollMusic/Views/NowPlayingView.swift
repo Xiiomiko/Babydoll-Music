@@ -926,6 +926,8 @@ struct NowPlayingView: View {
     @State private var bottomControlsHeight: CGFloat = 290
     @State private var draggingEntryID: String?
     @State private var lastQueueSwapTime: Date = .distantPast
+    @State private var dragRowOffsetY: CGFloat = 0
+    @State private var dragAccumulatedSteps: Int = 0
     @State private var isDismissDragging = false
     @State private var trackForPlaylist: PlayableTrack?
     @State private var volLowPopCount = 0
@@ -2591,11 +2593,7 @@ struct NowPlayingView: View {
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
                 }
-                Text("\(max(0, player.queue.count - player.currentIndex - 1))")
-                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.6))
-                    .blendMode(cal.textBlend.blendMode)
-                    .padding(.leading, 4)
+
             }
             .padding(.horizontal, 26)
             .padding(.top, 2)
@@ -2640,51 +2638,71 @@ struct NowPlayingView: View {
                                     }
                                     Text(qTrack.artist)
                                         .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(cal.queueSubtitleOpacity))
-                                        .blendMode(cal.textBlend.blendMode)
+                                        .foregroundStyle(.white.opacity(0.56))
+                                        .blendMode(.plusLighter)
                                         .lineLimit(1)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                                // El icono visible se dibuja en queueIconLayer (fuera de la máscara)
-                                if isCurrent {
-                                    Color.clear
-                                        .frame(width: 34, height: 34)
-                                        .anchorPreference(key: QueueIconKey.self, value: .bounds) {
-                                            [QueueIcon(id: entry.id, isCurrent: true, anchor: $0)]
-                                        }
-                                } else {
-                                    Color.clear
-                                        .frame(width: 34, height: 34)
-                                        .contentShape(Rectangle())
-                                        .anchorPreference(key: QueueIconKey.self, value: .bounds) {
-                                            [QueueIcon(id: entry.id, isCurrent: false, anchor: $0)]
-                                        }
-                                        .onDrag {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            player.isReorderingQueue = true
-                                            draggingEntryID = entry.id
-                                            return NSItemProvider(object: entry.id as NSString)
-                                        } preview: {
-                                            Color.clear.frame(width: 1, height: 1)
-                                        }
-                                }
+                                // Handle fijo dentro de la fila: sin desfase ni iconos flotantes
+                                Image(systemName: "line.3.horizontal")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.white.opacity(draggingEntryID == entry.id ? 0.85 : 0.45))
+                                    .blendMode(.plusLighter)
+                                    .frame(width: 38, height: 42)
+                                    .contentShape(Rectangle())
+                                    .highPriorityGesture(
+                                        DragGesture(minimumDistance: 2, coordinateSpace: .named("bmQueueScroll"))
+                                            .onChanged { value in
+                                                if draggingEntryID != entry.id {
+                                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                    player.isReorderingQueue = true
+                                                    draggingEntryID = entry.id
+                                                    dragAccumulatedSteps = 0
+                                                    dragRowOffsetY = 0
+                                                }
+                                                let rowStep: CGFloat = 66
+                                                let totalY = value.translation.height
+                                                let targetSteps = Int((totalY / rowStep).rounded())
+                                                dragRowOffsetY = totalY - CGFloat(dragAccumulatedSteps) * rowStep
+
+                                                if targetSteps != dragAccumulatedSteps {
+                                                    let delta = targetSteps > dragAccumulatedSteps ? 1 : -1
+                                                    let curIdx = player.queue.firstIndex(where: { $0.id == qTrack.id }) ?? idx
+                                                    let destIdx = curIdx + delta
+                                                    let minDest = player.currentIndex + 1
+                                                    let maxDest = player.queue.count - 1
+                                                    if destIdx >= minDest && destIdx <= maxDest {
+                                                        withAnimation(.easeOut(duration: 0.16)) {
+                                                            player.moveQueueItem(from: curIdx, to: destIdx)
+                                                        }
+                                                        dragAccumulatedSteps += delta
+                                                        dragRowOffsetY = totalY - CGFloat(dragAccumulatedSteps) * rowStep
+                                                    }
+                                                }
+                                            }
+                                            .onEnded { _ in
+                                                withAnimation(.easeOut(duration: 0.16)) {
+                                                    dragRowOffsetY = 0
+                                                    draggingEntryID = nil
+                                                }
+                                                dragAccumulatedSteps = 0
+                                                player.isReorderingQueue = false
+                                                player.publishWidgetNow()
+                                            }
+                                    )
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .background {
-                                let isDragging = draggingEntryID == entry.id
-                                if isDragging {
+                                if draggingEntryID == entry.id {
                                     Rectangle()
                                         .fill(Color.white.opacity(0.14))
                                         .blendMode(.plusLighter)
                                         .padding(.horizontal, -18)
-                                } else if isCurrent {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Color.white.opacity(cal.queueRowActiveBg))
-                                        .blendMode(cal.iconsBlend.blendMode)
                                 }
                             }
+                            .offset(y: draggingEntryID == entry.id ? dragRowOffsetY : 0)
                             .zIndex(draggingEntryID == entry.id ? 10 : 0)
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -2783,18 +2801,7 @@ struct NowPlayingView: View {
                             }
                             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .onDrop(
-                                of: [UTType.text],
-                                delegate: QueueDropDelegate(
-                                    isActive: { draggingEntryID != nil },
-                                    onEnter: { moveDraggedEntry(over: entry.id) },
-                                    onDrop: {
-                                        draggingEntryID = nil
-                                        player.isReorderingQueue = false
-                                        player.publishWidgetNow()
-                                    }
-                                )
-                            )
+
                             .scrollTransition(.interactive, axis: .vertical) { content, phase in
                                 let amount = min(abs(phase.value), 1.0)
                                 let eased = amount * amount
