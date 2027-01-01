@@ -129,6 +129,16 @@ final class ImageCache {
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path.path)
                 return img
             }
+            // Archivos locales (fondo de artista elegido por el usuario): no hay
+            // respuesta HTTP, así que se leen directo y no se copian a la caché de disco
+            if url.isFileURL {
+                guard let data = try? Data(contentsOf: url),
+                      let img = self?.decodeImage(from: data, maxPixelSize: maxPixelSize) ?? UIImage(data: data) else { return nil }
+                if shouldCacheInMemory, let self {
+                    self.memory.setObject(img, forKey: url as NSURL, cost: self.estimateCost(img))
+                }
+                return img
+            }
             // 2. Fetch over network
             do {
                 var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 25)

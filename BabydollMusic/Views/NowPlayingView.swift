@@ -592,6 +592,7 @@ private struct NowPlayingMoreMenu: View, Equatable {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(Color.white.opacity(iconOpacity))
+                        .queueFade()
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
                 }
@@ -952,6 +953,11 @@ struct NowPlayingView: View {
     @State private var volEdge: Int = 0
     @State private var lastHwVolWrite: TimeInterval = 0
     @State private var showQueue = false
+    // Relevo portada voladora -> portada de la fila de la cola
+    @State private var queueCoverSettled = false
+    @State private var queueFlyerHidden = false
+    @State private var coverTransitionID = 0
+    private static let playerMorph = Animation.spring(response: 0.46, dampingFraction: 0.88)
     @State private var isReorderingQueue = false
     @State private var showLyrics = false
     @State private var showLyricsProviderSheet = false
@@ -1062,6 +1068,9 @@ struct NowPlayingView: View {
                             }
                         }
                         .frame(width: safeW, height: heroH, alignment: .top)
+                        .background {
+                            Color.clear.matchedGeometryEffect(id: "hero", in: artworkNS)
+                        }
                     }
                     .frame(width: safeW, height: screenH, alignment: .top)
                     .ignoresSafeArea(edges: .top)
@@ -1702,7 +1711,7 @@ struct NowPlayingView: View {
                                 CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 0)
                                     .id(track.id)
                                     .transition(.opacity)
-                                    .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 6 : 10, style: .circular))
+                                    .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 6 : (useExpandedPlayerHero ? 0 : 10), style: .circular))
                                 AnimatedArtworkOverlay(
                                     artist: track.artist,
                                     album: track.collectionTitle,
@@ -1710,23 +1719,23 @@ struct NowPlayingView: View {
                                     enabled: userStore.animatedArtworkMode != .off && !showLyrics && !showQueue && !player.isPlayingVideoTrack,
                                     isVisible: isPresented && !showLyrics && !showQueue && !player.isPlayingVideoTrack
                                 )
-                                .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 6 : 10, style: .circular))
+                                .clipShape(RoundedRectangle(cornerRadius: (showQueue || showLyrics) ? 6 : (useExpandedPlayerHero ? 0 : 10), style: .circular))
                             }
                         }
                         .animation(.timingCurve(0.25, 0.1, 0.25, 1.0, duration: player.isCrossfading ? 0.95 : 0.35), value: track.id)
-                            .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying && !isVideoHeroOverlay) ? cal.artworkPausedScale : 1.0)
+                            .scaleEffect((!(showQueue || showLyrics) && !player.isPlaying && !isVideoHeroOverlay && !useExpandedPlayerHero) ? cal.artworkPausedScale : 1.0)
                             .shadow(
-                                color: isVideoHeroOverlay ? .clear : .black.opacity((showQueue || showLyrics) ? 0.36 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
-                                radius: (showQueue || showLyrics) ? 10 : (player.isPlaying ? cal.artworkShadowRadius : cal.artworkShadowRadius * 0.65),
+                                color: isVideoHeroOverlay ? .clear : .black.opacity((showQueue || showLyrics) ? 0.24 : (player.isPlaying ? cal.artworkShadowOpacity : cal.artworkShadowOpacity * 0.72)),
+                                radius: (showQueue || showLyrics) ? 6 : (player.isPlaying ? cal.artworkShadowRadius : cal.artworkShadowRadius * 0.65),
                                 x: 0,
-                                y: (showQueue || showLyrics) ? 4 : (player.isPlaying ? cal.artworkShadowY : cal.artworkShadowY * 0.55)
+                                y: (showQueue || showLyrics) ? 3 : (player.isPlaying ? cal.artworkShadowY : cal.artworkShadowY * 0.55)
                             )
                             .offset(
-                                x: (showQueue || showLyrics || isVideoHeroOverlay) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
-                                y: (showQueue || showLyrics || isVideoHeroOverlay) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
+                                x: (showQueue || showLyrics || isVideoHeroOverlay || useExpandedPlayerHero) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
+                                y: (showQueue || showLyrics || isVideoHeroOverlay || useExpandedPlayerHero) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
                             )
-                            .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : (showQueue ? 0.0 : 1.0))
-                            .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : "big", in: artworkNS, isSource: false)
+                            .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : (queueFlyerHidden ? 0.0 : 1.0))
+                            .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : ((useExpandedPlayerHero && !isVideoHeroOverlay) ? "hero" : "big"), in: artworkNS, isSource: false)
                             .popupTransitionTarget()
                             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
                             .allowsHitTesting(player.isPlayingVideoTrack && !(showLyrics || showQueue))
@@ -1870,13 +1879,16 @@ struct NowPlayingView: View {
 
     private func toggleQueue() {
         let next = !showQueue
-        withAnimation(.timingCurve(0.24, 1.02, 0.36, 1.0, duration: 0.42)) {
+        let token = resetCoverHandoff()
+        withAnimation(Self.playerMorph) {
             showQueue = next
             if next {
                 showLyrics = false
                 lyricsStaggerIn = false
                 lyricsControlsHidden = false
             }
+        } completion: {
+            finishCoverHandoff(token)
         }
         if next {
             queueStaggerIn = false
@@ -1891,7 +1903,8 @@ struct NowPlayingView: View {
     private func toggleLyrics() {
         if !showLyrics && player.isPlayingVideoTrack { return }
         let next = !showLyrics
-        withAnimation(.timingCurve(0.24, 1.02, 0.36, 1.0, duration: 0.42)) {
+        let token = resetCoverHandoff()
+        withAnimation(Self.playerMorph) {
             showLyrics = next
             if next {
                 showQueue = false
@@ -1906,6 +1919,24 @@ struct NowPlayingView: View {
         } else {
             lyricsStaggerIn = false
             lyricsControlsHidden = false
+        }
+    }
+
+    private func resetCoverHandoff() -> Int {
+        coverTransitionID += 1
+        queueCoverSettled = false
+        queueFlyerHidden = false
+        return coverTransitionID
+    }
+
+    private func finishCoverHandoff(_ token: Int) {
+        guard token == coverTransitionID, showQueue else { return }
+        queueCoverSettled = true
+        // La voladora se oculta cuando la de la fila ya está pintada
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            guard token == coverTransitionID, showQueue else { return }
+            queueFlyerHidden = true
         }
     }
 
@@ -2216,12 +2247,12 @@ struct NowPlayingView: View {
                         .frame(width: 56, height: 56)
                         .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .shadow(color: .black.opacity(0.32), radius: 8, x: 0, y: 3)
-                        .matchedGeometryEffect(id: "thumb", in: artworkNS)
+                        .queueFade()
+                        .shadow(color: .black.opacity(0.24), radius: 6, x: 0, y: 3)
+                        .opacity(queueCoverSettled ? 1 : 0)
                 } else {
                     Color.clear
                         .frame(width: 56, height: 56)
-                        .matchedGeometryEffect(id: "thumb", in: artworkNS)
                 }
             }
             .contentShape(Rectangle())
@@ -2274,8 +2305,10 @@ struct NowPlayingView: View {
             FavoriteStarButton(
                 userStore: userStore,
                 trackID: track.id,
-                opacity: cal.starOpacity,
-                blend: cal.iconsBlend.blendMode
+                // Atenuada para igualar el peso visual del título y los "..."
+                opacity: cal.starOpacity * 0.72,
+                blend: cal.iconsBlend.blendMode,
+                haloOpacity: 0.20
             )
 
             NowPlayingMoreMenu(
@@ -2300,7 +2333,7 @@ struct NowPlayingView: View {
             .equatable()
         }
         .padding(.horizontal, 26)
-        .padding(.top, 2)
+        .padding(.top, 8)
         .modifier(GlobalFrameReader { frame in miniHeaderBottom = frame.maxY })
     }
 
@@ -2360,6 +2393,7 @@ struct NowPlayingView: View {
                 Text(userStore.t("Seguir reproduciendo", "Playing Next", "A seguir"))
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(Color.white.opacity(cal.titleOpacity))
+                    .queueFade()
                     .blendMode(cal.textBlend.blendMode)
                 // Cuando ya suena algo que agregó el autoplay, deja de decir el álbum o playlist
                 let isAutoplay = player.autoplayTrackIDs.contains(track.id)
@@ -2367,12 +2401,14 @@ struct NowPlayingView: View {
                     Text(userStore.t("Reproducción automática", "Autoplay", "Reprodução automática"))
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(cal.artistOpacity))
+                        .queueFade()
                         .vibrantSecondary(cal.textBlend.blendMode)
                         .lineLimit(1)
                 } else if let source = player.queueSourceName, !source.isEmpty {
                     Text(userStore.t("De \(source)", "From \(source)", "De \(source)"))
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(cal.artistOpacity))
+                        .queueFade()
                         .vibrantSecondary(cal.textBlend.blendMode)
                         .lineLimit(1)
                 }
@@ -2391,13 +2427,32 @@ struct NowPlayingView: View {
             let id = player.queueItemIDs.indices.contains(idx) ? player.queueItemIDs[idx] : UUID()
             return QueueUpcomingItem(uuid: id, queueIndex: idx, track: player.queue[idx])
         }
-        return Group {
+        // Tramo final de la cola que agregó el autoplay (vacío: el encabezado va al final)
+        var autoplayStartRow: Int?
+        if userStore.autoplayEnabled && !player.autoplayTrackIDs.contains(track.id) {
+            var row = upcomingItems.count
+            while row > 0 && player.autoplayTrackIDs.contains(upcomingItems[row - 1].track.id) {
+                row -= 1
+            }
+            autoplayStartRow = row
+        }
+        return ZStack(alignment: .topLeading) {
+            // Destino fijo de la portada voladora (la fila UIKit no comparte el namespace)
+            Color.clear
+                .frame(width: 56, height: 56)
+                .matchedGeometryEffect(id: "thumb", in: artworkNS)
+                .padding(.leading, 26)
+                .padding(.top, 8)
+                .allowsHitTesting(false)
+
             if showQueue {
                 QueueCollectionView(
                     currentTrack: track,
                     historyItems: historyItems,
                     upcomingItems: upcomingItems,
                     currentIndex: player.currentIndex,
+                    coverSettled: queueCoverSettled,
+                    autoplayStartRow: autoplayStartRow,
                     totalQueueCount: player.queue.count,
                     isPlaying: player.isPlaying,
                     titleOpacity: cal.titleOpacity,
@@ -2465,6 +2520,10 @@ struct NowPlayingView: View {
                 )
                 // Al reordenar, la lista ocupa el hueco de los controles ocultos
                 .padding(.bottom, isReorderingQueue ? -bottomControlsHeight : 12)
+                .transition(.asymmetric(
+                    insertion: .offset(y: 28).combined(with: .opacity),
+                    removal: .opacity
+                ))
             } else {
                 // Shared mini-header used by Lyrics (stays pinned at top while lyrics scroll)
                 VStack(spacing: 14) {

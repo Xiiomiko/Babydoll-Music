@@ -30,11 +30,202 @@ struct QueueUpcomingItem: Equatable {
     }
 }
 
+// MARK: - Fade por elemento
+
+/// Zona visible de una fila o header, en sus propias coordenadas.
+struct QueueRowFadeState: Equatable {
+    var clipTop: CGFloat?
+    var topFade: CGFloat = 0
+    var bottomEdge: CGFloat?
+    var bottomFade: CGFloat = 50
+    // Zona tapada por la fila que se arrastra
+    var holeTop: CGFloat?
+    var holeBottom: CGFloat?
+
+    func alpha(at y: CGFloat) -> CGFloat {
+        if let holeTop, let holeBottom, y >= holeTop, y < holeBottom { return 0 }
+        var alpha: CGFloat = 1
+        if let clipTop {
+            if y < clipTop { return 0 }
+            if topFade > 0 { alpha *= min(1, (y - clipTop) / topFade) }
+        }
+        if let bottomEdge {
+            alpha *= max(0, min(1, (bottomEdge - y) / bottomFade))
+        }
+        return alpha
+    }
+}
+
+@MainActor
+final class QueueRowFade: ObservableObject {
+    @Published private(set) var state = QueueRowFadeState()
+
+    func update(_ newState: QueueRowFadeState) {
+        if state != newState { state = newState }
+    }
+}
+
+private struct QueueRowFadeKey: EnvironmentKey {
+    static let defaultValue: QueueRowFade? = nil
+}
+
+extension EnvironmentValues {
+    var queueRowFade: QueueRowFade? {
+        get { self[QueueRowFadeKey.self] }
+        set { self[QueueRowFadeKey.self] = newValue }
+    }
+}
+
+/// Difumina cada elemento por separado. Una `layer.mask` en la celda aísla su
+/// contenido y mata plusLighter; por eso esto va ANTES del `blendMode`.
+private struct QueueFadeMask: ViewModifier {
+    @ObservedObject var fade: QueueRowFade
+    // Margen para no recortar sombras ni halos
+    private let bleed: CGFloat = 16
+
+    func body(content: Content) -> some View {
+        content.mask {
+            GeometryReader { geo in
+                gradient(for: geo.frame(in: .named("queueRow")))
+            }
+            .padding(-bleed)
+        }
+    }
+
+    // `frame` es el del área ya ampliada con el margen
+    private func gradient(for frame: CGRect) -> LinearGradient {
+        let state = fade.state
+        let height = max(1, frame.height)
+        var points: [CGFloat] = [frame.minY, frame.maxY]
+        if let clipTop = state.clipTop {
+            points += [clipTop - 0.01, clipTop, clipTop + state.topFade]
+        }
+        if let bottomEdge = state.bottomEdge {
+            points += [bottomEdge - state.bottomFade, bottomEdge]
+        }
+        if let holeTop = state.holeTop, let holeBottom = state.holeBottom {
+            points += [holeTop - 0.01, holeTop, holeBottom - 0.01, holeBottom]
+        }
+        let stops = points
+            .filter { $0 >= frame.minY && $0 <= frame.maxY }
+            .sorted()
+            .map { y in
+                Gradient.Stop(
+                    color: Color.black.opacity(Double(state.alpha(at: y))),
+                    location: (y - frame.minY) / height
+                )
+            }
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
+}
+
+private struct QueueFadeModifier: ViewModifier {
+    @Environment(\.queueRowFade) private var fade
+
+    func body(content: Content) -> some View {
+        if let fade {
+            content.modifier(QueueFadeMask(fade: fade))
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func queueFade() -> some View { modifier(QueueFadeModifier()) }
+
+    fileprivate func queueRow(_ fade: QueueRowFade) -> some View {
+        coordinateSpace(name: "queueRow").environment(\.queueRowFade, fade)
+    }
+}
+
+// MARK: - Encabezado de reproducción automática
+
+@MainActor
+final class QueueStickyState: ObservableObject {
+    /// Cuánto sube "Seguir reproduciendo" empujado por el encabezado de autoplay
+    @Published private(set) var push: CGFloat = 0
+    /// El encabezado de autoplay ya quedó fijo bajo las pills
+    @Published private(set) var stuck = false
+    let titleFade = QueueRowFade()
+
+    func update(push newPush: CGFloat, stuck newStuck: Bool) {
+        if push != newPush { push = newPush }
+        if stuck != newStuck { stuck = newStuck }
+        titleFade.update(QueueRowFadeState(clipTop: newPush > 0.5 ? 0 : nil, topFade: 10))
+    }
+}
+
+private struct QueueUpcomingHeader<Pills: View, Title: View, Autoplay: View>: View {
+    let pills: Pills
+    let title: Title
+    let autoplay: Autoplay
+    @ObservedObject var sticky: QueueStickyState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            pills
+            ZStack(alignment: .topLeading) {
+                title
+                    .offset(y: -sticky.push)
+                    .opacity(sticky.stuck ? 0 : 1)
+                autoplay
+                    .opacity(sticky.stuck ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 38, alignment: .top)
+            .coordinateSpace(name: "queueRow")
+            .environment(\.queueRowFade, sticky.titleFade)
+        }
+        .padding(.top, 2)
+        .padding(.bottom, 8)
+    }
+}
+
+private struct QueueAutoplayTitle: View {
+    let title: String
+    let subtitle: String
+    let titleOpacity: Double
+    let artistOpacity: Double
+    let textBlend: BlendMode
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 5) {
+                Image(systemName: "infinity")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(titleOpacity))
+                    .queueFade()
+                    .blendMode(textBlend)
+                Text(title)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(titleOpacity))
+                    .queueFade()
+                    .blendMode(textBlend)
+                    .lineLimit(1)
+            }
+            Text(subtitle)
+                .font(.system(size: 13))
+                .foregroundStyle(Color.white.opacity(artistOpacity))
+                .queueFade()
+                .vibrantSecondary(textBlend)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 26)
+        .padding(.top, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: View>: UIViewRepresentable {
     let currentTrack: PlayableTrack
     let historyItems: [PlayableTrack]
     let upcomingItems: [QueueUpcomingItem]
     let currentIndex: Int
+    let coverSettled: Bool
+    /// Fila de `upcomingItems` donde empieza la reproducción automática
+    let autoplayStartRow: Int?
     let totalQueueCount: Int
     let isPlaying: Bool
     let titleOpacity: Double
@@ -124,7 +315,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
     /// Sin máscara a propósito: una máscara aquí aísla todo el contenido, así que
     /// plusLighter (vibrancy) y el blur dejan de mezclarse con el fondo.
-    /// El fade inferior lo hace cada fila en `applyHeaderClipMasks`.
+    /// Los fades los hace cada elemento con `queueFade()`.
     final class QueueFadeContainerView: UIView {
         private(set) var collectionView: UICollectionView?
 
@@ -186,11 +377,12 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
     private final class QueueItemCell: UICollectionViewListCell {
         let dragHandleMarker = QueueDragHandleView()
-        // Barra de arrastre: blur real + tinte, de borde a borde y sin esquinas redondeadas
-        private let highlightView = UIVisualEffectView(effect: nil)
-        private let tintOverlay = UIView()
-        private let topHairline = UIView()
-        private let bottomHairline = UIView()
+        let fade = QueueRowFade()
+        var isAutoplayHeader = false
+        // Barra de arrastre: velo claro sobre el fondo, sin blur (se ve gris) ni líneas
+        private let highlightView = UIView()
+        private let shadowView = UIView()
+        private let shadowCutout = CAShapeLayer()
         private var configuredAsUpcoming = false
         private var isDragHighlighted = false
 
@@ -199,20 +391,20 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             backgroundColor = .clear
             clipsToBounds = false
 
+            automaticallyUpdatesBackgroundConfiguration = false
             highlightView.isHidden = true
+            highlightView.alpha = 0
             highlightView.isUserInteractionEnabled = false
+            highlightView.backgroundColor = UIColor.white.withAlphaComponent(0.065)
 
-            tintOverlay.backgroundColor = UIColor.white.withAlphaComponent(0.08)
-            topHairline.backgroundColor = UIColor.white.withAlphaComponent(0.14)
-            bottomHairline.backgroundColor = UIColor.white.withAlphaComponent(0.14)
-            highlightView.contentView.addSubview(tintOverlay)
-            highlightView.contentView.addSubview(topHairline)
-            highlightView.contentView.addSubview(bottomHairline)
-
-            layer.shadowColor = UIColor.black.cgColor
-            layer.shadowOffset = CGSize(width: 0, height: 4)
-            layer.shadowRadius = 12
-            layer.shadowOpacity = 0
+            shadowView.layer.shadowColor = UIColor.black.cgColor
+            shadowView.layer.shadowOffset = CGSize(width: 0, height: 4)
+            shadowView.layer.shadowRadius = 12
+            shadowView.layer.shadowOpacity = 0.28
+            // La sombra no debe oscurecer el interior transparente de la barra
+            shadowCutout.fillRule = .evenOdd
+            shadowView.layer.mask = shadowCutout
+            highlightView.addSubview(shadowView)
 
             // Van en la celda y no en contentView: UIKit reemplaza contentView
             // al asignar contentConfiguration.
@@ -237,10 +429,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 setNeedsLayout()
             }
             let apply = {
-                // Se anima `effect` y no `alpha`, porque alpha < 1 rompe el blur
-                self.highlightView.effect = highlighted ? UIBlurEffect(style: .systemUltraThinMaterialDark) : nil
-                self.highlightView.contentView.alpha = highlighted ? 1.0 : 0.0
-                self.layer.shadowOpacity = highlighted ? 0.32 : 0
+                self.highlightView.alpha = highlighted ? 1.0 : 0.0
             }
             let finish: (Bool) -> Void = { _ in
                 if !self.isDragHighlighted {
@@ -257,7 +446,8 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
         override func prepareForReuse() {
             super.prepareForReuse()
-            layer.mask = nil
+            fade.update(QueueRowFadeState())
+            isAutoplayHeader = false
             layer.zPosition = 0
             setDragHighlighted(false, animated: false)
             setUpcomingHandleEnabled(false)
@@ -266,11 +456,12 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         override func layoutSubviews() {
             super.layoutSubviews()
             highlightView.frame = bounds
-            tintOverlay.frame = bounds
-            layer.shadowPath = UIBezierPath(rect: bounds).cgPath
+            shadowView.frame = bounds
+            shadowView.layer.shadowPath = UIBezierPath(rect: bounds).cgPath
+            let cutout = UIBezierPath(rect: bounds.insetBy(dx: 0, dy: -32))
+            cutout.append(UIBezierPath(rect: bounds))
+            shadowCutout.path = cutout.cgPath
             sendSubviewToBack(highlightView)
-            topHairline.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 0.5)
-            bottomHairline.frame = CGRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5)
             if configuredAsUpcoming {
                 // Zona exacta 44×56 pt al borde derecho (con margen derecho 18 pt)
                 let handleWidth: CGFloat = 44
@@ -298,8 +489,10 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         }
 
         private var hostingController: UIHostingController<AnyView>?
+        let fade = QueueRowFade()
 
-        func configure<V: View>(with rootView: V) {
+        func configure<V: View>(with content: V) {
+            let rootView = content.queueRow(fade)
             if let hc = hostingController {
                 hc.rootView = AnyView(rootView)
             } else {
@@ -334,6 +527,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         case history(id: String)
         case current(id: String)
         case upcoming(id: UUID)
+        case autoplayHeader
     }
 
     // MARK: - Coordinator
@@ -353,6 +547,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         private weak var draggingCell: QueueItemCell?
         private(set) var isReordering = false
         var hasPendingSnapshot = false
+        private let sticky = QueueStickyState()
 
         private var draggingItem: Item?
         private var draggingIndexPath: IndexPath?
@@ -373,6 +568,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         private var arePillsPinned = false
         private let hapticHysteresis: CGFloat = 8
         private static var fadeHeight: CGFloat { 50 }
+        // 8 de padding + 56 de portada + 6 para la sombra
+        private static var currentRowHeight: CGFloat { 70 }
+        private static var currentBottomInset: CGFloat { 14 }
 
         init(parent: QueueCollectionView) {
             self.parent = parent
@@ -427,16 +625,16 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 case .current:
                     let itemSize = NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1.0),
-                        heightDimension: .estimated(62)
+                        heightDimension: .absolute(Self.currentRowHeight)
                     )
                     let item = NSCollectionLayoutItem(layoutSize: itemSize)
                     let groupSize = NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1.0),
-                        heightDimension: .estimated(62)
+                        heightDimension: .absolute(Self.currentRowHeight)
                     )
                     let group = NSCollectionLayoutGroup.vertical(layoutSize: groupSize, subitems: [item])
                     let layoutSection = NSCollectionLayoutSection(group: group)
-                    layoutSection.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0)
+                    layoutSection.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: Self.currentBottomInset, trailing: 0)
                     return layoutSection
 
                 case .upcoming:
@@ -542,8 +740,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
         private func configure(cell: QueueItemCell, item: Item) {
             cell.backgroundConfiguration = UIBackgroundConfiguration.clear()
-            cell.layer.mask = nil
+            let fade = cell.fade
             let isDragged = (item == draggingItem)
+            cell.isAutoplayHeader = (item == .autoplayHeader)
             cell.layer.zPosition = isDragged ? 200 : 0
             cell.setDragHighlighted(isDragged, animated: false)
 
@@ -560,11 +759,13 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                             .frame(width: track.isMusicVideo ? 74 : 42, height: 42)
                             .clipped()
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .queueFade()
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 4) {
                                 Text(track.title)
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(Color.white.opacity(titleOpacity))
+                                    .queueFade()
                                     .blendMode(textBlend)
                                     .lineLimit(1)
                                 if track.isExplicit == true {
@@ -574,6 +775,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                             Text(track.artist)
                                 .font(.system(size: 13))
                                 .foregroundStyle(Color.white.opacity(artistOpacity))
+                                .queueFade()
                                 .vibrantSecondary(textBlend)
                                 .lineLimit(1)
                         }
@@ -581,9 +783,22 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                     }
                     .padding(.horizontal, 26)
                     .frame(height: 56)
+                    .queueRow(fade)
                 }
                 .margins(.all, 0)
                 .minSize(width: 0, height: 56)
+
+            case .autoplayHeader:
+                cell.setUpcomingHandleEnabled(false)
+                let title = autoplayTitle()
+                cell.contentConfiguration = UIHostingConfiguration {
+                    title
+                        .padding(.top, 14)
+                        .frame(height: 64, alignment: .top)
+                        .queueRow(fade)
+                }
+                .margins(.all, 0)
+                .minSize(width: 0, height: 64)
 
             case .current:
                 cell.setUpcomingHandleEnabled(false)
@@ -591,8 +806,11 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 cell.contentConfiguration = UIHostingConfiguration {
                     miniHeader
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: Self.currentRowHeight, alignment: .top)
+                        .queueRow(fade)
                 }
                 .margins(.all, 0)
+                .minSize(width: 0, height: Self.currentRowHeight)
 
             case .upcoming(let uuid):
                 cell.setUpcomingHandleEnabled(true)
@@ -609,11 +827,13 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                                 .frame(width: track.isMusicVideo ? 74 : 42, height: 42)
                                 .clipped()
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .queueFade()
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 4) {
                                     Text(track.title)
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(Color.white.opacity(titleOpacity))
+                                        .queueFade()
                                         .blendMode(textBlend)
                                         .lineLimit(1)
                                     if track.isExplicit == true {
@@ -623,6 +843,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                                 Text(track.artist)
                                     .font(.system(size: 13))
                                     .foregroundStyle(Color.white.opacity(artistOpacity))
+                                    .queueFade()
                                     .vibrantSecondary(textBlend)
                                     .lineLimit(1)
                             }
@@ -631,16 +852,28 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                         Image(systemName: "line.3.horizontal")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(Color.white.opacity(isDragged ? 0.94 : artistOpacity))
+                            .queueFade()
                             .vibrantSecondary(iconsBlend)
                             .frame(width: 44, height: 56)
                     }
                     .padding(.leading, 26)
                     .padding(.trailing, 18)
                     .frame(height: 56)
+                    .queueRow(fade)
                 }
                 .margins(.all, 0)
                 .minSize(width: 0, height: 56)
             }
+        }
+
+        private func autoplayTitle() -> QueueAutoplayTitle {
+            QueueAutoplayTitle(
+                title: parent.localize("Reproducción automática", "Autoplay", "Reprodução automática"),
+                subtitle: parent.localize("Se seguirá reproduciendo música similar", "Similar music will keep playing", "Músicas parecidas continuarão tocando"),
+                titleOpacity: parent.titleOpacity,
+                artistOpacity: parent.artistOpacity,
+                textBlend: parent.textBlend
+            )
         }
 
         private func configureHeader(_ headerView: QueueTransparentHeaderView, indexPath: IndexPath) {
@@ -657,6 +890,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                         Text(titleText)
                             .font(.system(size: 17, weight: .bold))
                             .foregroundStyle(Color.white.opacity(titleOpacity))
+                            .queueFade()
                             .blendMode(textBlend)
                         Spacer()
                         Button {
@@ -667,6 +901,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                             Text(clearText)
                                 .font(.system(size: 15.5, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(artistOpacity))
+                                .queueFade()
                                 .vibrantSecondary(textBlend)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
@@ -682,12 +917,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 let pills = parent.pillsRowContent()
                 let playingNext = parent.playingNextHeaderContent()
                 headerView.configure(with:
-                    VStack(alignment: .leading, spacing: 12) {
-                        pills
-                        playingNext
-                    }
-                    .padding(.top, 2)
-                    .padding(.bottom, 8)
+                    QueueUpcomingHeader(pills: pills, title: playingNext, autoplay: autoplayTitle(), sticky: sticky)
                 )
             }
         }
@@ -701,7 +931,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             let oldUpcoming = upcomingLookup
             let newHistory = Dictionary(uniqueKeysWithValues: parent.historyItems.map { ($0.id, $0) })
             let newUpcoming = Dictionary(uniqueKeysWithValues: parent.upcomingItems.map { ($0.uuid, $0) })
-            let newVisualSig = "\(parent.currentTrack.id)|\(parent.titleOpacity)|\(parent.artistOpacity)|\(parent.textBlend)|\(parent.iconsBlend)|\(parent.isPlaying)"
+            let newVisualSig = "\(parent.currentTrack.id)|\(parent.titleOpacity)|\(parent.artistOpacity)|\(parent.textBlend)|\(parent.iconsBlend)|\(parent.isPlaying)|\(parent.coverSettled)"
             let visualChanged = (newVisualSig != lastVisualSignature)
 
             historyLookup = newHistory
@@ -720,7 +950,11 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             }
 
             snapshot.appendItems([.current(id: parent.currentTrack.id)], toSection: .current)
-            snapshot.appendItems(parent.upcomingItems.map { .upcoming(id: $0.uuid) }, toSection: .upcoming)
+            var upcoming = parent.upcomingItems.map { Item.upcoming(id: $0.uuid) }
+            if let row = parent.autoplayStartRow {
+                upcoming.insert(.autoplayHeader, at: max(0, min(row, upcoming.count)))
+            }
+            snapshot.appendItems(upcoming, toSection: .upcoming)
 
             let newItems = snapshot.itemIdentifiers
             let structureChanged = (previousItems != newItems)
@@ -735,7 +969,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                     if visualChanged || o?.title != n.title || o?.artist != n.artist || o?.isExplicit != n.isExplicit || o?.thumbURL != n.thumbURL || o?.coverURL != n.coverURL {
                         toReconfigure.append(item)
                     }
-                case .current:
+                case .current, .autoplayHeader:
                     if visualChanged {
                         toReconfigure.append(item)
                     }
@@ -829,10 +1063,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             guard let cv = collectionView else { return currentAnchorY() }
             let ip = IndexPath(item: 0, section: Section.current.rawValue)
             guard let attrs = cv.layoutAttributesForItem(at: ip) else {
-                return currentAnchorY() + 70
+                return currentAnchorY() + Self.currentRowHeight + Self.currentBottomInset
             }
-            // 12 = contentInsets.bottom de la sección actual
-            return max(currentAnchorY(), attrs.frame.maxY + 12 - cv.adjustedContentInset.top)
+            return max(currentAnchorY(), attrs.frame.maxY + Self.currentBottomInset - cv.adjustedContentInset.top)
         }
 
         private func updateBottomInset() {
@@ -939,7 +1172,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             }
         }
 
-        // MARK: Crisp Clipping Mask Under Pinned Headers
+        // MARK: Fades en el borde superior, bajo headers fijos y abajo
 
         func reconfigureVisibleHeaders() {
             guard let cv = collectionView else { return }
@@ -966,27 +1199,49 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 }
             }
 
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-
             let currentIP = IndexPath(item: 0, section: Section.current.rawValue)
             let currentMaxY = cv.layoutAttributesForItem(at: currentIP)?.frame.maxY ?? 0
-            // El fade del historial crece con lo que ya pasó bajo el header (0 en reposo arriba)
-            let historyFade = min(Self.fadeHeight, max(0, cv.contentOffset.y))
-            // Fade inferior por vista (solo las que tocan el borde llevan máscara)
-            let bottomEdge = cv.contentOffset.y + cv.bounds.height
-
-            for ip in headerIndexPaths {
-                guard let header = cv.supplementaryView(forElementKind: kind, at: ip) else { continue }
-                applyMask(to: header, clipTop: nil, topFade: 0, bottomEdge: bottomEdge - header.frame.minY)
+            let offsetY = cv.contentOffset.y
+            let topEdge = offsetY + cv.adjustedContentInset.top
+            let bottomEdge = offsetY + cv.bounds.height
+            // Cada fade superior crece con lo que ya pasó por el borde (0 en reposo)
+            func ramp(_ travelled: CGFloat) -> CGFloat {
+                min(Self.fadeHeight, max(0, travelled))
             }
 
-            for cell in cv.visibleCells {
+            for ip in headerIndexPaths {
+                guard let header = cv.supplementaryView(forElementKind: kind, at: ip) as? QueueTransparentHeaderView else { continue }
+                // Solo se difumina arriba cuando la sección lo empuja fuera
+                let pushed = topEdge - header.frame.minY
+                header.fade.update(QueueRowFadeState(
+                    clipTop: pushed > 0.5 ? pushed : nil,
+                    topFade: ramp(pushed),
+                    bottomEdge: bottomEdge - header.frame.minY,
+                    bottomFade: Self.fadeHeight
+                ))
+            }
+
+            // Empuje de "Seguir reproduciendo" y fijado del encabezado de autoplay
+            var autoplayStuck = false
+            var push: CGFloat = 0
+            if let headerIP = headerIndexPaths.first(where: { $0.section == Section.upcoming.rawValue }),
+               let header = cv.supplementaryView(forElementKind: kind, at: headerIP),
+               let ip = dataSource?.indexPath(for: .autoplayHeader),
+               let attrs = cv.layoutAttributesForItem(at: ip) {
+                // 54 = 2 + pills 40 + 12; 14 = aire sobre el texto en su fila; 38 = alto del título
+                let titleTop = header.frame.minY + 54
+                let textTop = attrs.frame.minY + 14
+                autoplayStuck = textTop <= titleTop
+                push = min(38, max(0, titleTop + 38 - textTop))
+            }
+            sticky.update(push: push, stuck: autoplayStuck)
+
+            for case let cell as QueueItemCell in cv.visibleCells {
                 // La celda arrastrada flota por encima de todos los headers, sin recorte.
                 // Se compara la celda: durante el movimiento los indexPath ya no
                 // coinciden con el snapshot.
                 if cell === draggingCell {
-                    cell.layer.mask = nil
+                    cell.fade.update(QueueRowFadeState())
                     cell.layer.zPosition = 200
                     continue
                 }
@@ -995,66 +1250,36 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 let section = cv.indexPath(for: cell)?.section
                     ?? (cell.frame.minY >= currentMaxY ? Section.upcoming.rawValue : Section.current.rawValue)
 
-                var clipTop: CGFloat?
+                var edge = topEdge
                 var topFade: CGFloat = 0
-                if section == Section.history.rawValue || section == Section.upcoming.rawValue,
-                   let headerMaxY = headerMaxYBySection[section] {
-                    topFade = section == Section.history.rawValue ? historyFade : 0
-                    let top = headerMaxY - cell.frame.minY
-                    if top + topFade > 0.5 {
-                        clipTop = top
-                    }
+                if section == Section.current.rawValue {
+                    topFade = ramp(offsetY - currentAnchorY())
+                } else if let headerMaxY = headerMaxYBySection[section] {
+                    edge = max(topEdge, headerMaxY)
+                    topFade = section == Section.history.rawValue
+                        ? ramp(topEdge)
+                        : ramp(offsetY - pillsPinOffsetY())
+                }
+                var clipTop = edge - cell.frame.minY
+                if cell.isAutoplayHeader {
+                    // Entra sobre la zona del título; ya fijo, lo dibuja el header
+                    clipTop = autoplayStuck ? cell.bounds.height + 1 : topEdge - cell.frame.minY
+                    topFade = 0
                 }
 
-                applyMask(
-                    to: cell,
-                    clipTop: clipTop,
+                // Posición en pantalla: las vecinas se mueven con animación
+                let shownFrame = cell.layer.presentation()?.frame ?? cell.frame
+                let dragged = draggingCell?.frame
+
+                cell.fade.update(QueueRowFadeState(
+                    clipTop: clipTop > 0.5 ? clipTop : nil,
                     topFade: topFade,
-                    bottomEdge: bottomEdge - cell.frame.minY
-                )
+                    bottomEdge: bottomEdge - cell.frame.minY,
+                    bottomFade: Self.fadeHeight,
+                    holeTop: dragged.map { $0.minY - shownFrame.minY },
+                    holeBottom: dragged.map { $0.maxY - shownFrame.minY }
+                ))
             }
-
-            CATransaction.commit()
-        }
-
-        /// Recorte superior (seco o difuminado) y fade inferior, en coordenadas de la celda.
-        private func applyMask(to view: UIView, clipTop: CGFloat?, topFade: CGFloat, bottomEdge: CGFloat?) {
-            let fade = Self.fadeHeight
-            let height = view.bounds.height
-            let needsBottom = bottomEdge.map { $0 - fade < height } ?? false
-            guard clipTop != nil || needsBottom else {
-                view.layer.mask = nil
-                return
-            }
-
-            let startY = clipTop ?? -40
-            let endY = max(startY + 1, height + 40)
-
-            var points: [CGFloat] = [startY, endY]
-            if let clipTop, topFade > 0 { points.append(clipTop + topFade) }
-            if needsBottom, let bottomEdge { points += [bottomEdge - fade, bottomEdge] }
-            points = points.filter { $0 >= startY && $0 <= endY }.sorted()
-
-            let colors: [CGColor] = points.map { y in
-                var alpha: CGFloat = 1
-                if let clipTop, topFade > 0 {
-                    alpha *= max(0, min(1, (y - clipTop) / topFade))
-                }
-                if needsBottom, let bottomEdge {
-                    alpha *= max(0, min(1, (bottomEdge - y) / fade))
-                }
-                return UIColor.black.withAlphaComponent(alpha).cgColor
-            }
-
-            let mask = (view.layer.mask as? CAGradientLayer) ?? {
-                let m = CAGradientLayer()
-                view.layer.mask = m
-                return m
-            }()
-            // Margen lateral amplio para no cortar la fila mientras se desliza para eliminar
-            mask.frame = CGRect(x: -view.bounds.width, y: startY, width: view.bounds.width * 3, height: endY - startY)
-            mask.colors = colors
-            mask.locations = points.map { NSNumber(value: Double(($0 - startY) / (endY - startY))) }
         }
 
         // MARK: Selection
@@ -1070,7 +1295,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 guard let entry = upcomingLookup[uuid] else { return }
                 lightGenerator.impactOccurred()
                 parent.onTapUpcoming(entry.queueIndex)
-            case .current:
+            case .current, .autoplayHeader:
                 break
             }
         }
@@ -1085,6 +1310,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             let pt = gestureRecognizer.location(in: cv)
             guard let ip = cv.indexPathForItem(at: pt),
                   ip.section == Section.upcoming.rawValue,
+                  dataSource?.itemIdentifier(for: ip) != .autoplayHeader,
                   let cell = cv.cellForItem(at: ip) else {
                 return false
             }
@@ -1121,7 +1347,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
                 cv.beginInteractiveMovementForItem(at: ip)
                 if let cell = draggingCell {
-                    cell.layer.mask = nil
+                    cell.fade.update(QueueRowFadeState())
                     cell.layer.zPosition = 200
                     cell.setDragHighlighted(true, animated: true)
                 }
@@ -1131,8 +1357,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 guard isReordering else { return }
                 lastDragTouchInCV = location
                 // Eje X fijo: movimiento vertical 1:1
-                let fixedPoint = CGPoint(x: dragStartX, y: location.y)
-                cv.updateInteractiveMovementTargetPosition(fixedPoint)
+                cv.updateInteractiveMovementTargetPosition(dragTarget(forY: location.y))
 
             case .ended:
                 guard isReordering else { return }
@@ -1149,6 +1374,16 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             default:
                 break
             }
+        }
+
+        private func dragTarget(forY y: CGFloat) -> CGPoint {
+            guard let cv = collectionView,
+                  let header = cv.supplementaryView(
+                    forElementKind: UICollectionView.elementKindSectionHeader,
+                    at: IndexPath(item: 0, section: Section.upcoming.rawValue)
+                  ) else { return CGPoint(x: dragStartX, y: y) }
+            let halfRow = (draggingCell?.bounds.height ?? 56) / 2
+            return CGPoint(x: dragStartX, y: max(y, header.frame.maxY + halfRow))
         }
 
         func cancelActiveReorder() {
@@ -1217,9 +1452,13 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             guard let sectionTx = transaction.sectionTransactions.first(where: { $0.sectionIdentifier == .upcoming }) else {
                 return
             }
-            let initial = sectionTx.initialSnapshot.items
-            let final = sectionTx.finalSnapshot.items
-            guard initial.count == final.count, initial != final else { return }
+            let initial = sectionTx.initialSnapshot.items.filter { $0 != .autoplayHeader }
+            let final = sectionTx.finalSnapshot.items.filter { $0 != .autoplayHeader }
+            guard initial.count == final.count, initial != final else {
+                // Solo cruzó el encabezado: hay que devolverlo a su lugar
+                hasPendingSnapshot = true
+                return
+            }
 
             // Detectar el elemento movido comparando la posición del item arrastrado o el cambio de índice
             var movedItem: Item? = draggingItem
@@ -1292,7 +1531,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             let actualDelta = nextY - cv.contentOffset.y
             cv.contentOffset.y = nextY
             lastDragTouchInCV.y += actualDelta
-            cv.updateInteractiveMovementTargetPosition(CGPoint(x: dragStartX, y: lastDragTouchInCV.y))
+            cv.updateInteractiveMovementTargetPosition(dragTarget(forY: lastDragTouchInCV.y))
         }
 
         // MARK: Context Menu (excluye las 3 rayitas)

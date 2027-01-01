@@ -1074,7 +1074,9 @@ struct YouTubeArtistView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            let activeHeroVideoURL: URL? = heroVideoStore.customHeroURL(for: resolvedName) ?? (userStore.animatedArtworkMode != .off ? animatedHeroURL : nil)
+            // La foto elegida manda sobre el video automático de Apple Music
+            let hasCustomPhoto = heroVideoStore.customHeroImageURL(for: resolvedName) != nil
+            let activeHeroVideoURL: URL? = hasCustomPhoto ? nil : heroVideoStore.customHeroURL(for: resolvedName) ?? (userStore.animatedArtworkMode != .off ? animatedHeroURL : nil)
 
             let heroBannerURL = heroVideoStore.customHeroImageURL(for: resolvedName) ?? appleBannerURL ?? AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL ?? page?.bannerURL ?? fallbackAvatarURL
             ArtistSolidBottomBackground(
@@ -1368,7 +1370,6 @@ struct YouTubeArtistView: View {
             ArtistHeroPhotoUploadSheet(artistName: resolvedName) { newPhotoURL in
                 withAnimation(.easeInOut(duration: 0.3)) {
                     if let newPhotoURL {
-                        animatedHeroURL = nil
                         appleBannerURL = newPhotoURL
                     } else {
                         appleBannerURL = AnimatedArtworkService.cachedArtistAssetsSync(for: resolvedName)?.bannerURL

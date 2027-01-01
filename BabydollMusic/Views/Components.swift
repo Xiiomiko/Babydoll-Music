@@ -2033,6 +2033,7 @@ struct ExplicitBadge: View {
         Image(systemName: "e.square.fill")
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(useVibrancy ? Color.white.opacity(0.62) : Color.secondary)
+            .queueFade()
             .vibrantSecondary(useVibrancy ? .plusLighter : .normal)
             .accessibilityLabel("Explícito")
     }
@@ -2745,6 +2746,7 @@ struct MarqueeText: View {
                                     .fixedSize(horizontal: true, vertical: false)
                                 if showExplicitBadge {
                                     ExplicitBadge(useVibrancy: blendMode == .plusLighter)
+                                    .environment(\.queueRowFade, nil)
                                 }
                             }
                             HStack(spacing: 5) {
@@ -2754,6 +2756,7 @@ struct MarqueeText: View {
                                     .fixedSize(horizontal: true, vertical: false)
                                 if showExplicitBadge {
                                     ExplicitBadge(useVibrancy: blendMode == .plusLighter)
+                                    .environment(\.queueRowFade, nil)
                                 }
                             }
                         }
@@ -2777,6 +2780,7 @@ struct MarqueeText: View {
                             }
                         }
                     }
+                    .queueFade()
                     // Apply blendMode OUTSIDE .mask so vibrancy blends against the real background instead of isolated transparent black
                     .marqueeBlend(blendMode, vibrant: vibrant)
                 } else {
@@ -2787,8 +2791,10 @@ struct MarqueeText: View {
                             .lineLimit(1)
                         if showExplicitBadge {
                             ExplicitBadge(useVibrancy: blendMode == .plusLighter)
+                            .environment(\.queueRowFade, nil)
                         }
                     }
+                    .queueFade()
                     .marqueeBlend(blendMode, vibrant: vibrant)
                 }
             }
@@ -2982,6 +2988,7 @@ struct FavoriteStarButton: View {
     let trackID: String
     let opacity: Double
     let blend: BlendMode
+    var haloOpacity: Double = 0.55
 
     @State private var popCount = 0
     @State private var unpopCount = 0
@@ -2997,7 +3004,7 @@ struct FavoriteStarButton: View {
                 .font(.system(size: 17.5, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(opacity))
                 // Halo suave solo cuando es favorita
-                .shadow(color: .white.opacity(isFavorite ? 0.55 : 0), radius: 6)
+                .shadow(color: .white.opacity(isFavorite ? haloOpacity : 0), radius: 6)
                 // Al marcar: crece, rebota hacia adentro y se asienta (~0.65 s)
                 .keyframeAnimator(initialValue: CGFloat(1), trigger: popCount) { view, scale in
                     view.scaleEffect(scale)
@@ -3013,6 +3020,7 @@ struct FavoriteStarButton: View {
                     CubicKeyframe(0.84, duration: 0.14)
                     CubicKeyframe(1.0, duration: 0.22)
                 }
+                .queueFade()
                 .blendMode(blend)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())
