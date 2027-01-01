@@ -327,7 +327,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         private var lastDragTouchInCV: CGPoint = .zero
         private var lastProposedMoveIndexPath: IndexPath?
 
-        private var displayLink: CADisplayLink?
+        nonisolated(unsafe) private var displayLink: CADisplayLink?
         private var historyLookup: [String: PlayableTrack] = [:]
         private var upcomingLookup: [UUID: QueueUpcomingItem] = [:]
         private var lastVisualSignature: String = ""

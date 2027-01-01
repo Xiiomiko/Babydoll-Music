@@ -235,9 +235,13 @@ final class AudioPlayerManager: ObservableObject {
         let repeatModeRawValue: String
     }
 
+    private final class SaveGenerationBox: @unchecked Sendable {
+        var lastWritten: Int = 0
+    }
+
     private let playbackStateSaveQueue = DispatchQueue(label: "com.babydollmusic.playback-state-save", qos: .utility)
     private var playbackSaveGeneration: Int = 0
-    private var lastWrittenSaveGeneration: Int = 0
+    private let saveGenerationBox = SaveGenerationBox()
 
     private static var playbackStateFileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -276,12 +280,13 @@ final class AudioPlayerManager: ObservableObject {
             repeatModeRawValue: repeatMode.rawValue
         )
         let fileURL = Self.playbackStateFileURL
+        let genBox = saveGenerationBox
         playbackStateSaveQueue.async {
-            // Al correr en una cola serial, `lastWrittenSaveGeneration` solo se lee/escribe aquí
-            // sin bloquear nunca el hilo principal.
-            guard generation >= self.lastWrittenSaveGeneration else { return }
+            // Al correr en una cola serial, `genBox.lastWritten` solo se lee/escribe aquí
+            // sin acceder a estado @MainActor ni bloquear el hilo principal.
+            guard generation >= genBox.lastWritten else { return }
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            self.lastWrittenSaveGeneration = generation
+            genBox.lastWritten = generation
             try? data.write(to: fileURL, options: .atomic)
         }
     }
