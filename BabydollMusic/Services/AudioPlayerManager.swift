@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import CryptoKit
 import MediaPlayer
 import SwiftUI
@@ -54,7 +55,10 @@ final class AudioPlayerManager: ObservableObject {
     /// Últimas canciones que sonaron (la actual primero): se quedan en caché para volver sin esperar.
     private var recentTrackIDs: [String] = []
     @Published private(set) var isPlaying = false {
-        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+        didSet {
+            if oldValue && !isPlaying { savePlaybackPosition() }
+            Task { @MainActor [weak self] in self?.publishWidget() }
+        }
     }
     @Published var isVideoModeActive: Bool = true {
         didSet {
@@ -209,6 +213,14 @@ final class AudioPlayerManager: ObservableObject {
     private var originalQueue: [PlayableTrack] = []
     private(set) var isArtistRadioQueue: Bool = false
     private var artistRadioArtistName: String? = nil
+    /// Desde dónde se empezó a reproducir (artista, álbum, playlist…). No cambia con cada canción.
+    @Published private(set) var queueSourceName: String?
+    /// Canciones agregadas por el autoplay (no son parte del álbum o playlist original).
+    @Published private(set) var autoplayTrackIDs: Set<String> = []
+    /// Punto donde retomar la canción cuando termine de cargar.
+    private var pendingResume: (trackID: String, seconds: Double)?
+    private let lastPositionDefaultsKey = "bm_last_position"
+    var currentArtistOnly: String? { isArtistRadioQueue ? artistRadioArtistName : nil }
     private var isFetchingRadioRecommendations: Bool = false
     private var artistRadioTask: Task<Void, Never>? = nil
     private weak var userStore: UserStore?
@@ -233,6 +245,9 @@ final class AudioPlayerManager: ObservableObject {
         let isVideoModeActive: Bool
         let isShuffleEnabled: Bool
         let repeatModeRawValue: String
+        var queueSourceName: String? = nil
+        var artistRadioArtistName: String? = nil
+        var autoplayTrackIDs: [String]? = nil
     }
 
     private final class SaveGenerationBox: @unchecked Sendable {
@@ -262,6 +277,11 @@ final class AudioPlayerManager: ObservableObject {
         restoreLastPlaybackState()
     }
 
+    private func savePlaybackPosition() {
+        guard let id = currentTrack?.id, currentTime.isFinite else { return }
+        UserDefaults.standard.set(["id": id, "t": currentTime] as [String: Any], forKey: lastPositionDefaultsKey)
+    }
+
     private func saveLastPlaybackState() {
         guard let track = currentTrack else { return }
         UserDefaults.standard.set(isVideoModeActive, forKey: lastVideoModeDefaultsKey)
@@ -277,7 +297,10 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex: currentIndex,
             isVideoModeActive: isVideoModeActive,
             isShuffleEnabled: isShuffleEnabled,
-            repeatModeRawValue: repeatMode.rawValue
+            repeatModeRawValue: repeatMode.rawValue,
+            queueSourceName: queueSourceName,
+            artistRadioArtistName: isArtistRadioQueue ? artistRadioArtistName : nil,
+            autoplayTrackIDs: Array(autoplayTrackIDs)
         )
         let fileURL = Self.playbackStateFileURL
         let genBox = saveGenerationBox
@@ -311,6 +334,17 @@ final class AudioPlayerManager: ObservableObject {
             duration = state.track.duration
             artworkTrackID = state.track.id
             isShuffleEnabled = state.isShuffleEnabled
+            queueSourceName = state.queueSourceName
+            artistRadioArtistName = state.artistRadioArtistName
+            isArtistRadioQueue = state.artistRadioArtistName != nil
+            autoplayTrackIDs = Set(state.autoplayTrackIDs ?? [])
+            // Retoma donde se quedó (salvo que estuviera prácticamente terminada)
+            if let saved = UserDefaults.standard.dictionary(forKey: lastPositionDefaultsKey),
+               saved["id"] as? String == state.track.id,
+               let seconds = saved["t"] as? Double,
+               seconds > 1, state.track.duration <= 0 || seconds < state.track.duration - 3 {
+                currentTime = seconds
+            }
             if let mode = RepeatMode(rawValue: state.repeatModeRawValue) {
                 repeatMode = mode
             }
@@ -401,6 +435,17 @@ final class AudioPlayerManager: ObservableObject {
 
     func configure(userStore: UserStore, catalogService: CatalogService? = nil) {
         self.userStore = userStore
+        // Al cambiar "Portadas animadas" se republica la pantalla de bloqueo al momento
+        artworkModeObserver = userStore.$animatedArtworkMode
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.lastAnimatedPreloadTrackID = nil
+                    self?.updateNowPlayingInfo()
+                }
+            }
         if let catalogService {
             self.catalogService = catalogService
         }
@@ -564,6 +609,7 @@ final class AudioPlayerManager: ObservableObject {
                 let now = Date().timeIntervalSinceReferenceDate
                 if self.isPlaying && (now - self.lastNowPlayingSync) >= 5.0 {
                     self.updateNowPlayingElapsedOnly()
+                    self.savePlaybackPosition()
                 }
                 if secs.isFinite && secs >= 0 {
                     self.updatePlayStats(currentSeconds: secs, nowUptime: ProcessInfo.processInfo.systemUptime)
@@ -1090,11 +1136,15 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    func play(track: PlayableTrack, in list: [PlayableTrack]? = nil, startShuffled: Bool = false) {
+    /// `source`: nombre que muestra la cola. `artistOnly`: el autoplay solo agrega canciones de ese artista.
+    func play(track: PlayableTrack, in list: [PlayableTrack]? = nil, startShuffled: Bool = false,
+              source: String? = nil, artistOnly: String? = nil) {
         artistRadioTask?.cancel()
         artistRadioTask = nil
-        isArtistRadioQueue = false
-        artistRadioArtistName = nil
+        isArtistRadioQueue = artistOnly != nil
+        artistRadioArtistName = artistOnly
+        queueSourceName = artistOnly ?? source
+        autoplayTrackIDs = []
         isFetchingRadioRecommendations = false
 
         let baseList = (list?.isEmpty == false ? list! : [track])
@@ -1126,12 +1176,15 @@ final class AudioPlayerManager: ObservableObject {
         loadAndPlayCurrent()
     }
 
-    func playShuffled(list: [PlayableTrack], applyShuffleFilter: Bool = true) {
+    func playShuffled(list: [PlayableTrack], applyShuffleFilter: Bool = true,
+                      source: String? = nil, artistOnly: String? = nil) {
         guard !list.isEmpty else { return }
         artistRadioTask?.cancel()
         artistRadioTask = nil
-        isArtistRadioQueue = false
-        artistRadioArtistName = nil
+        isArtistRadioQueue = artistOnly != nil
+        artistRadioArtistName = artistOnly
+        queueSourceName = artistOnly ?? source
+        autoplayTrackIDs = []
         isFetchingRadioRecommendations = false
 
         originalQueue = list
@@ -1173,6 +1226,8 @@ final class AudioPlayerManager: ObservableObject {
         artistRadioTask = nil
         isArtistRadioQueue = true
         artistRadioArtistName = artistName
+        queueSourceName = artistName
+        autoplayTrackIDs = []
         isFetchingRadioRecommendations = false
 
         originalQueue = shuffled
@@ -1248,10 +1303,14 @@ final class AudioPlayerManager: ObservableObject {
         if seed.code != "yt" {
             var excluded = Set(queue.map(\.id))
             excluded.formUnion(recentTrackIDs)
-            let localNext = pickLocalAutoplayTracks(seed: seed, excluding: excluded, count: 10)
+            var localNext = pickLocalAutoplayTracks(seed: seed, excluding: excluded, count: isArtistRadioQueue ? 200 : 10)
+            if isArtistRadioQueue, let name = artistRadioArtistName?.lowercased() {
+                localNext = Array(localNext.filter { $0.artist.lowercased().contains(name) }.prefix(10))
+            }
             guard !localNext.isEmpty else { return }
             queueItemIDs.append(contentsOf: localNext.map { _ in UUID() })
             queue.append(contentsOf: localNext)
+            if !isArtistRadioQueue { autoplayTrackIDs.formUnion(localNext.map(\.id)) }
             if !isShuffleEnabled {
                 originalQueue.append(contentsOf: localNext)
             }
@@ -1295,6 +1354,7 @@ final class AudioPlayerManager: ObservableObject {
             if !newTracks.isEmpty {
                 self.queueItemIDs.append(contentsOf: newTracks.map { _ in UUID() })
                 self.queue.append(contentsOf: newTracks)
+                if !expectedArtistRadio { self.autoplayTrackIDs.formUnion(newTracks.map(\.id)) }
                 if !self.isShuffleEnabled {
                     self.originalQueue.append(contentsOf: newTracks)
                 }
@@ -1341,6 +1401,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func playNextInQueue(_ track: PlayableTrack) {
+        autoplayTrackIDs.remove(track.id)
         if queue.isEmpty {
             play(track: track, in: [track])
             return
@@ -1361,6 +1422,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func appendToQueue(_ track: PlayableTrack) {
+        autoplayTrackIDs.remove(track.id)
         if queue.isEmpty {
             play(track: track, in: [track])
             return
@@ -1500,8 +1562,12 @@ final class AudioPlayerManager: ObservableObject {
                 syncCurrentIndex()
                 // Un reintento tras un error no cuenta como otra reproducción
                 let isRetry = needsReload || player.currentItem?.status == .failed
+                if resumeAt > 0.5, let id = currentTrack?.id {
+                    pendingResume = (id, resumeAt)
+                }
                 loadAndPlayCurrent(recordPlay: !isRetry)
-                if resumeAt > 0.5 { seek(to: resumeAt) }
+                // Si todavía está resolviendo el audio, la barra se mantiene en su sitio
+                if pendingResume != nil { currentTime = resumeAt }
                 return
             }
             configureAudioSession()
@@ -1569,6 +1635,8 @@ final class AudioPlayerManager: ObservableObject {
 
     func seek(to seconds: Double) {
         guard seconds.isFinite else { return }
+        pendingResume = nil
+        defer { savePlaybackPosition() }
         cancelCrossfade()
         crossfadeTriggeredForTrackID = nil
         let itemDur = player.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
@@ -1711,6 +1779,10 @@ final class AudioPlayerManager: ObservableObject {
         lastVideoDiagnosticNote = nil
         currentTrack = track
         currentTime = 0
+        if pendingResume?.trackID != track.id {
+            pendingResume = nil
+            savePlaybackPosition()
+        }
         duration = track.duration
         isBuffering = true
         artworkImage = nil
@@ -1968,6 +2040,11 @@ final class AudioPlayerManager: ObservableObject {
         }
         updateNowPlayingInfo()
         loadArtwork(for: track)
+
+        if let resume = pendingResume {
+            pendingResume = nil
+            if resume.trackID == track.id { seek(to: resume.seconds) }
+        }
     }
 
 
@@ -2143,7 +2220,8 @@ final class AudioPlayerManager: ObservableObject {
         if currentIndex + 1 < queue.count {
             currentIndex += 1
             loadAndPlayCurrent()
-        } else if repeatMode == .all && queue.count > 1 {
+        } else if repeatMode == .all && !queue.isEmpty {
+            // También repite cuando la cola tiene una sola canción
             currentIndex = 0
             loadAndPlayCurrent()
         } else if shouldFetchContinuousRecommendations && currentTrack?.code == "yt" {
@@ -2190,6 +2268,7 @@ final class AudioPlayerManager: ObservableObject {
                     self.resumeAfterInterruption = self.isPlaying
                     if self.isPlaying {
                         self.player.pause()
+                        self.separateVideoPlayer?.pause()
                         if self.isCrossfading { self.standbyPlayer.pause() }
                         self.isPlaying = false
                         self.updateNowPlayingInfo()
@@ -2199,6 +2278,8 @@ final class AudioPlayerManager: ObservableObject {
                         self.resumeAfterInterruption = false
                         self.configureAudioSession()
                         self.player.play()
+                        self.player.rate = self.playbackRate
+                        if self.isVideoModeActive { self.separateVideoPlayer?.rate = self.playbackRate }
                         if self.isCrossfading { self.standbyPlayer.play() }
                         self.isPlaying = true
                         self.updateNowPlayingInfo()
@@ -2222,6 +2303,7 @@ final class AudioPlayerManager: ObservableObject {
                 self.updateAudioOutputRoute()
                 if reason == .oldDeviceUnavailable && self.isPlaying {
                     self.player.pause()
+                    self.separateVideoPlayer?.pause()
                     if self.isCrossfading { self.standbyPlayer.pause() }
                     self.isPlaying = false
                     self.updateNowPlayingInfo()
@@ -2344,6 +2426,19 @@ final class AudioPlayerManager: ObservableObject {
     private var cachedAnimatedArtwork1x1URL: String?
     private var cachedAnimatedArtwork3x4URL: String?
     private var lastAnimatedPreloadTrackID: String?
+    private var artworkModeObserver: AnyCancellable?
+    /// Canciones cuyo video ya está descargado y validado para la pantalla de bloqueo.
+    private var lockScreenSquareReady: Set<String> = []
+    private var lockScreenTallReady: Set<String> = []
+
+    private func markLockScreenVideoReady(trackID: String, tall: Bool) {
+        let inserted = tall
+            ? lockScreenTallReady.insert(trackID).inserted
+            : lockScreenSquareReady.insert(trackID).inserted
+        if inserted && currentTrack?.id == trackID {
+            updateNowPlayingInfo()
+        }
+    }
 
     private func preloadLockScreenAnimatedArtworksIfNeeded(for track: PlayableTrack) {
         guard #available(iOS 26.0, *),
@@ -2359,13 +2454,15 @@ final class AudioPlayerManager: ObservableObject {
         let availableKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
         LockScreenArtworkDiagnostics.shared.recordSupportedKeys(availableKeys.map { String(describing: $0) }, track: "\(trackTitle) — \(artistName)")
 
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
                 if let sqURL = await AnimatedArtworkService.shared.resolveSquareURL(
                     artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
                 ) {
                     LockScreenArtworkDiagnostics.shared.recordResolvedURL(key: "1x1", url: sqURL.absoluteString)
-                    _ = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: sqURL, expectedAspect: .square, keyLabel: "1x1")
+                    if await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: sqURL, expectedAspect: .square, keyLabel: "1x1") != nil {
+                        await self?.markLockScreenVideoReady(trackID: trackID, tall: false)
+                    }
                 } else {
                     LockScreenArtworkDiagnostics.shared.recordError(key: "1x1", message: "resolveSquareURL devolvió nil")
                 }
@@ -2375,7 +2472,9 @@ final class AudioPlayerManager: ObservableObject {
                     artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
                 ) {
                     LockScreenArtworkDiagnostics.shared.recordResolvedURL(key: "3x4", url: tallURL.absoluteString)
-                    _ = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: tallURL, expectedAspect: .tall3x4, keyLabel: "3x4")
+                    if await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: tallURL, expectedAspect: .tall3x4, keyLabel: "3x4") != nil {
+                        await self?.markLockScreenVideoReady(trackID: trackID, tall: true)
+                    }
                 } else {
                     LockScreenArtworkDiagnostics.shared.recordError(key: "3x4", message: "resolveTallURL devolvió nil")
                 }
@@ -2449,10 +2548,15 @@ final class AudioPlayerManager: ObservableObject {
                 cachedAnimatedArtwork3x4URL = nil
             }
 
+            // iOS expande cualquier carátula "animada", aunque solo tenga imagen fija.
+            // En "Solo disponibles" se entrega únicamente cuando el video existe.
+            let forceExpanded = userStore?.animatedArtworkMode == .forceExpanded
+
             let squareFallback = cropImage(previewSnapshot, toAspect: 1.0)
             let tallFallback = cropImage(previewSnapshot, toAspect: 3.0 / 4.0)
 
-            if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+            if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork),
+               forceExpanded || lockScreenSquareReady.contains(trackID) {
                 if cachedAnimatedArtwork1x1Box == nil {
                     let artID = "sq|\(artistName.lowercased())|\(albumKey)"
                     cachedAnimatedArtwork1x1Box = MPMediaItemAnimatedArtwork(
@@ -2485,7 +2589,8 @@ final class AudioPlayerManager: ObservableObject {
                 }
             }
 
-            if availableKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+            if availableKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork),
+               forceExpanded || lockScreenTallReady.contains(trackID) {
                 if cachedAnimatedArtwork3x4Box == nil {
                     let artID = "tall|\(artistName.lowercased())|\(albumKey)"
                     cachedAnimatedArtwork3x4Box = MPMediaItemAnimatedArtwork(

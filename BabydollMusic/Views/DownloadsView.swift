@@ -284,7 +284,7 @@ struct DownloadedSongsView: View {
                 HStack(spacing: 12) {
                     Button {
                         if let first = tracks.first {
-                            player.play(track: first, in: tracks)
+                            player.play(track: first, in: tracks, source: userStore.t("Descargas", "Downloads", "Downloads"))
                         }
                     } label: {
                         Label(userStore.t("Reproducir", "Play", "Tocar"), systemImage: "play.fill")
@@ -296,7 +296,7 @@ struct DownloadedSongsView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        player.playShuffled(list: tracks, applyShuffleFilter: false)
+                        player.playShuffled(list: tracks, applyShuffleFilter: false, source: userStore.t("Descargas", "Downloads", "Downloads"))
                     } label: {
                         Label(userStore.t("Aleatorio", "Shuffle", "Aleatório"), systemImage: "shuffle")
                             .font(.subheadline.weight(.semibold))
@@ -319,7 +319,7 @@ struct DownloadedSongsView: View {
 
             ForEach(records) { rec in
                 Button {
-                    player.play(track: rec.track, in: tracks)
+                    player.play(track: rec.track, in: tracks, source: userStore.t("Descargas", "Downloads", "Downloads"))
                 } label: {
                     HStack(spacing: 12) {
                         OfflineTrackArtwork(record: rec, size: 48, cornerRadius: 8)
@@ -422,7 +422,7 @@ struct DownloadedVideosView: View {
             } else {
                 ForEach(records) { rec in
                     Button {
-                        player.play(track: rec.track, in: tracks)
+                        player.play(track: rec.track, in: tracks, source: userStore.t("Descargas", "Downloads", "Downloads"))
                     } label: {
                         HStack(spacing: 12) {
                             OfflineTrackArtwork(record: rec, width: 86, height: 48, cornerRadius: 6)

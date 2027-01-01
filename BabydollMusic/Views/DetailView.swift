@@ -172,7 +172,7 @@ struct DetailView: View {
                                 accessibilityLabel: userStore.t("Aleatorio", "Shuffle", "Aleatório")
                             ) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                player.playShuffled(list: allPlayableTracks)
+                                player.playShuffled(list: allPlayableTracks, source: node.displayTitle)
                             }
 
                             VibrantPlayPillButton(
@@ -180,7 +180,7 @@ struct DetailView: View {
                             ) {
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 userStore.recordRecentAlbum(node.id)
-                                player.play(track: allPlayableTracks[0], in: allPlayableTracks)
+                                player.play(track: allPlayableTracks[0], in: allPlayableTracks, source: node.displayTitle)
                             }
                         }
 
@@ -229,7 +229,7 @@ struct DetailView: View {
                                             )
                                         }
                                     )
-                                    .blendMode(.plusLighter)
+                                    .vibrantSecondary(.plusLighter)
 
                                 Text(userStore.t("MÁS", "MORE", "MAIS"))
                                     .font(.system(size: 13, weight: .bold))
@@ -287,14 +287,14 @@ struct DetailView: View {
                                                 Text("\(sec.totalTrackCount) " + userStore.t("pistas", "tracks", "faixas"))
                                                     .font(.system(size: 13))
                                                     .foregroundStyle(.white.opacity(0.55))
-                                                    .blendMode(.plusLighter)
+                                                    .vibrantSecondary(.plusLighter)
                                             }
                                         }
                                         Spacer()
                                         Image(systemName: "chevron.right")
                                             .font(.caption.weight(.bold))
                                             .foregroundStyle(.white.opacity(0.45))
-                                            .blendMode(.plusLighter)
+                                            .vibrantSecondary(.plusLighter)
                                     }
                                     .padding(.horizontal, 20)
                                     .padding(.vertical, 10)
@@ -327,7 +327,7 @@ struct DetailView: View {
                                     onAddToPlaylist: { trackForPlaylist = track },
                                     onTap: {
                                         userStore.recordRecentAlbum(node.id)
-                                        player.play(track: track, in: directTracks)
+                                        player.play(track: track, in: directTracks, source: node.displayTitle)
                                     }
                                 )
                                 .padding(.horizontal, 20)
@@ -354,7 +354,7 @@ struct DetailView: View {
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(.white.opacity(0.50))
-                .blendMode(.plusLighter)
+                .vibrantSecondary(.plusLighter)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 24)
                 .padding(.top, 8)
@@ -418,7 +418,7 @@ struct DetailView: View {
 
                     if !allPlayableTracks.isEmpty {
                         Button {
-                            player.playShuffled(list: allPlayableTracks)
+                            player.playShuffled(list: allPlayableTracks, source: node.displayTitle)
                         } label: {
                             Label(userStore.t("Reproducir en aleatorio", "Shuffle Play", "Reproduzir aleatoriamente"), systemImage: "shuffle")
                         }

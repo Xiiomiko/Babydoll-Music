@@ -350,11 +350,11 @@ private struct NowPlayingProgressBar: View {
                 }
                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white.opacity(timeOpacity))
-                .blendMode(textBlend)
+                .vibrantSecondary(textBlend)
 
                 if isCrossfading {
                     CrossfadePulseBadge()
-                        .blendMode(textBlend)
+                        .vibrantSecondary(textBlend)
                         .transition(
                             .asymmetric(
                                 insertion: .opacity.combined(with: .offset(y: 4)),
@@ -439,45 +439,29 @@ private struct NowPlayingArtistMenu: View, Equatable {
                 text: artist,
                 font: .system(size: artistFontSize, weight: artistFontWeight),
                 color: Color.white.opacity(artistOpacity),
-                blendMode: textBlend
+                blendMode: textBlend,
+                vibrant: true
             )
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: ceil(artistFontSize * 1.28))
             .overlay(alignment: .leading) {
-                Menu {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onGoToAlbum()
-                    } label: {
-                        Label {
-                            Text(goToAlbumLabel)
-                            if !collectionTitle.isEmpty {
-                                Text(collectionTitle)
-                            }
-                        } icon: {
-                            Image(systemName: "square.stack")
-                        }
+                Text(artist)
+                    .font(.system(size: artistFontSize, weight: artistFontWeight))
+                    .lineLimit(1)
+                    .hidden()
+                    .frame(height: ceil(artistFontSize * 1.28))
+                    .overlay {
+                        ArtistAnchorMenu(
+                            albumTitle: goToAlbumLabel,
+                            albumName: collectionTitle,
+                            artistTitle: goToArtistLabel,
+                            artistName: artist,
+                            nameHeight: ceil(artistFontSize * 1.28),
+                            opensAbove: true,
+                            onAlbum: onGoToAlbum,
+                            onArtist: onGoToArtist
+                        )
                     }
-
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onGoToArtist()
-                    } label: {
-                        Label {
-                            Text(goToArtistLabel)
-                            Text(artist)
-                        } icon: {
-                            Image(systemName: "music.mic")
-                        }
-                    }
-                } label: {
-                    Text(artist)
-                        .font(.system(size: artistFontSize, weight: artistFontWeight))
-                        .lineLimit(1)
-                        .hidden()
-                        .frame(height: ceil(artistFontSize * 1.28))
-                        .contentShape(Rectangle())
-                }
             }
             .inspectableLayout(id: "np.meta_artist", label: "NowPlaying · Artista", screen: "NowPlaying")
         }
@@ -518,14 +502,8 @@ private struct NowPlayingMoreMenu: View, Equatable {
     }
 
     var body: some View {
-        // El icono visible va fuera del Menu para conservar el mismo vibrancy que la estrella
-        Image(systemName: "ellipsis")
-            .font(.system(size: 18, weight: .bold))
-            .foregroundStyle(Color.white.opacity(iconOpacity))
-            .blendMode(iconsBlend)
-            .frame(width: 34, height: 34)
-            .overlay {
-                Menu {
+        // El icono es la etiqueta del Menu (sin blendMode) para que iOS lo anime al abrir y cerrar
+        Menu {
                     TrackMenuContent(
                         track: track,
                         player: player,
@@ -611,12 +589,13 @@ private struct NowPlayingMoreMenu: View, Equatable {
                     }
 
                 } label: {
-                    Color.clear
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(iconOpacity))
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
                 }
                 .menuOrder(.fixed)
-            }
     }
 }
 
@@ -726,14 +705,13 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
         if velocity.y < -10 {
             return false
         }
-        // En modo Cola, cualquier toque dentro de la lista (cola o historial) nunca cierra el reproductor:
-        // permite deslizar hacia abajo desde arriba para revelar el Historial sin bajar toda la pantalla.
+        // En modo Cola, la lista solo cierra el reproductor si ya está en su tope superior
+        // y se jala hacia abajo; en cualquier otra posición el gesto es scroll.
         if isQueueMode {
-            let windowY = pan.location(in: pan.view?.window).y
-            if windowY > 140 {
-                return false
+            if let sv = enclosingScrollView(for: pan.view, in: pan.view, point: location) {
+                return velocity.y > 0 && sv.contentOffset.y <= -sv.adjustedContentInset.top + 2.0
             }
-            if enclosingScrollView(for: pan.view, in: pan.view, point: location) != nil {
+            if pan.location(in: pan.view?.window).y > 140 {
                 return false
             }
         } else if isScrollMode, let sv = enclosingScrollView(for: pan.view, in: pan.view, point: location) {
@@ -753,7 +731,6 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
             return false
         }
         if let sv = otherGestureRecognizer.view as? UIScrollView {
-            if isQueueMode { return true }
             let atTop = sv.contentOffset.y <= -sv.adjustedContentInset.top + 2.0
             return !atTop
         }
@@ -892,6 +869,47 @@ private struct PopupInteractionGestureBridge: UIViewRepresentable {
         if isPresented {
             uiView.scheduleAttachRetries()
         }
+    }
+}
+
+/// Círculo sólido con el símbolo recortado de verdad en la imagen (alfa 0).
+/// Así no depende de `destinationOut`, que el Liquid Glass anulaba y dejaba el icono blanco.
+private struct CutoutCircleIcon: View {
+    let systemName: String
+    let pointSize: CGFloat
+    let diameter: CGFloat
+
+    var body: some View {
+        Image(uiImage: Self.render(systemName: systemName, pointSize: pointSize, diameter: diameter))
+            .renderingMode(.template)
+            .frame(width: diameter, height: diameter)
+    }
+
+    private static func render(systemName: String, pointSize: CGFloat, diameter: CGFloat) -> UIImage {
+        let size = CGSize(width: diameter, height: diameter)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.white.setFill()
+            context.cgContext.fillEllipse(in: CGRect(origin: .zero, size: size))
+            let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+            guard let symbol = UIImage(systemName: systemName, withConfiguration: config)?
+                .withTintColor(.black, renderingMode: .alwaysOriginal) else { return }
+            let origin = CGPoint(x: (diameter - symbol.size.width) / 2,
+                                 y: (diameter - symbol.size.height) / 2)
+            symbol.draw(at: origin, blendMode: .destinationOut, alpha: 1)
+        }
+        .withRenderingMode(.alwaysTemplate)
+    }
+}
+
+private struct KeepScreenAwakeModifier: ViewModifier {
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isActive, initial: true) { _, active in
+                UIApplication.shared.isIdleTimerDisabled = active
+            }
+            .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
     }
 }
 
@@ -1415,7 +1433,7 @@ struct NowPlayingView: View {
                                     if showLyrics && !lyricsDisabledForVideo {
                                         ZStack {
                                             Circle()
-                                                .fill(Color.white.opacity(0.88))
+                                                .fill(Color.white.opacity(cal.queueBtnOpacity))
                                             Image(systemName: "quote.bubble.fill")
                                                 .font(.system(size: 20, weight: .semibold))
                                                 .blendMode(.destinationOut)
@@ -1450,7 +1468,7 @@ struct NowPlayingView: View {
                                                 .lineLimit(1)
                                                 .truncationMode(.tail)
                                                 .frame(width: 200)
-                                                .offset(y: 22)
+                                                .offset(y: 15)
                                         }
                                     }
                             }
@@ -1465,7 +1483,7 @@ struct NowPlayingView: View {
                                     if showQueue {
                                         ZStack {
                                             Circle()
-                                                .fill(Color.white.opacity(0.88))
+                                                .fill(Color.white.opacity(cal.queueBtnOpacity))
                                             Image(systemName: "list.bullet")
                                                 .font(.system(size: 21, weight: .semibold))
                                                 .blendMode(.destinationOut)
@@ -1513,37 +1531,24 @@ struct NowPlayingView: View {
                     .overlay(alignment: .bottomLeading) {
                         if showLyrics && lyricsHasLoadedLines {
                             let hideBtn = showLyrics && lyricsControlsHidden
+                            let translatePointSize: CGFloat = { if #available(iOS 26.0, *) { return 15.5 } else { return 14.5 } }()
+                            let translateDiameter: CGFloat = { if #available(iOS 26.0, *) { return 37 } else { return 34 } }()
                             let btnBottomPad = progressBarTop > 0
-                                ? max(0, outerGeo.frame(in: .global).maxY - progressBarTop) + 22
-                                : (bottomControlsHeight + 22)
+                                ? max(0, outerGeo.frame(in: .global).maxY - progressBarTop) + 14
+                                : (bottomControlsHeight + 14)
                             Button {
                                 lyricsTranslationToggleTick += 1
                             } label: {
                                 Group {
                                     if lyricsShowTranslation && !lyricsIsTranslating {
-                                        if #available(iOS 26.0, *) {
-                                            ZStack {
-                                                Circle()
-                                                    .fill(Color.white.opacity(0.86))
-                                                Image(systemName: "translate")
-                                                    .font(.system(size: 17, weight: .semibold))
-                                                    .blendMode(.destinationOut)
-                                            }
-                                            .compositingGroup()
-                                            .frame(width: 42, height: 42)
-                                            .glassEffect(.clear.interactive(), in: Circle())
-                                        } else {
-                                            ZStack {
-                                                Circle()
-                                                    .fill(Color.white.opacity(0.88))
-                                                Image(systemName: "translate")
-                                                    .font(.system(size: 16, weight: .semibold))
-                                                    .blendMode(.destinationOut)
-                                            }
-                                            .compositingGroup()
-                                            .frame(width: 38, height: 38)
-                                            .blendMode(cal.iconsBlend.blendMode)
-                                        }
+                                        // Círculo con el icono perforado: por el hueco se ve el fondo
+                                        CutoutCircleIcon(
+                                            systemName: "translate",
+                                            pointSize: translatePointSize,
+                                            diameter: translateDiameter
+                                        )
+                                        .foregroundStyle(Color.white.opacity(cal.queueBtnOpacity))
+                                        .blendMode(cal.iconsBlend.blendMode)
                                     } else {
                                         if #available(iOS 26.0, *) {
                                             Group {
@@ -1554,11 +1559,11 @@ struct NowPlayingView: View {
                                                         .scaleEffect(0.78)
                                                 } else {
                                                     Image(systemName: "translate")
-                                                        .font(.system(size: 17, weight: .semibold))
+                                                        .font(.system(size: translatePointSize, weight: .semibold))
                                                         .foregroundStyle(.white.opacity(0.96))
                                                 }
                                             }
-                                            .frame(width: 42, height: 42)
+                                            .frame(width: translateDiameter, height: translateDiameter)
                                             .glassEffect(.clear.interactive(), in: Circle())
                                         } else {
                                             ZStack {
@@ -1571,11 +1576,11 @@ struct NowPlayingView: View {
                                                         .scaleEffect(0.75)
                                                 } else {
                                                     Image(systemName: "translate")
-                                                        .font(.system(size: 16, weight: .semibold))
+                                                        .font(.system(size: translatePointSize, weight: .semibold))
                                                         .foregroundStyle(Color.white.opacity(0.92))
                                                 }
                                             }
-                                            .frame(width: 38, height: 38)
+                                            .frame(width: translateDiameter, height: translateDiameter)
                                             .blendMode(cal.iconsBlend.blendMode)
                                         }
                                     }
@@ -1628,6 +1633,8 @@ struct NowPlayingView: View {
                         }
                     }
 
+                    // Como Apple Music: la pantalla no se apaga mientras sigues la letra
+                    .modifier(KeepScreenAwakeModifier(isActive: isPresented && showLyrics && player.isPlaying))
                     .background(
                         PopupInteractionGestureBridge(
                             isPresented: isPresented,
@@ -1959,18 +1966,12 @@ struct NowPlayingView: View {
             )
             .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.42), value: track.id)
 
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                userStore.toggleFavorite(track.id)
-            } label: {
-                Image(systemName: userStore.isFavorite(track.id) ? "star.fill" : "star")
-                    .font(.system(size: 17.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(cal.starOpacity))
-                    .blendMode(cal.iconsBlend.blendMode)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            FavoriteStarButton(
+                userStore: userStore,
+                trackID: track.id,
+                opacity: cal.starOpacity,
+                blend: cal.iconsBlend.blendMode
+            )
 
             NowPlayingMoreMenu(
                 track: track,
@@ -2234,9 +2235,10 @@ struct NowPlayingView: View {
                 }
             }
 
+            let miniTitleSize: CGFloat = 16
+            let miniArtistSize: CGFloat = miniTitleSize * CGFloat(cal.artistFontSize / max(1.0, cal.titleFontSize))
+
             VStack(alignment: .leading, spacing: 0) {
-                let miniTitleSize: CGFloat = 16
-                let miniArtistSize: CGFloat = miniTitleSize * CGFloat(cal.artistFontSize / max(1.0, cal.titleFontSize))
                 MarqueeText(
                     text: track.title,
                     font: .system(size: miniTitleSize, weight: cal.titleFontWeight.fontWeight),
@@ -2249,59 +2251,32 @@ struct NowPlayingView: View {
                     text: track.artist,
                     font: .system(size: miniArtistSize, weight: cal.artistFontWeight.fontWeight),
                     color: Color.white.opacity(cal.artistOpacity),
-                    blendMode: cal.textBlend.blendMode
+                    blendMode: cal.textBlend.blendMode,
+                    vibrant: true
                 )
                 .frame(height: ceil(miniArtistSize * 1.28))
             }
             .id("\(track.id)-\(showQueue)-\(showLyrics)")
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) {
-                Menu {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onGoToArtist?()
-                    } label: {
-                        Label {
-                            Text(userStore.t("Ir al artista", "Go to Artist", "Ir para o artista"))
-                            Text(track.artist)
-                        } icon: {
-                            Image(systemName: "music.mic")
-                        }
-                    }
-
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onGoToAlbum?(track)
-                    } label: {
-                        Label {
-                            Text(userStore.t("Ir al álbum", "Go to Album", "Ir para o álbum"))
-                            if !track.collectionTitle.isEmpty {
-                                Text(track.collectionTitle)
-                            }
-                        } icon: {
-                            Image(systemName: "square.stack")
-                        }
-                    }
-                } label: {
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                ArtistAnchorMenu(
+                    albumTitle: userStore.t("Ir al álbum", "Go to Album", "Ir para o álbum"),
+                    albumName: track.collectionTitle,
+                    artistTitle: userStore.t("Ir al artista", "Go to Artist", "Ir para o artista"),
+                    artistName: track.artist,
+                    nameHeight: ceil(miniArtistSize * 1.28),
+                    opensAbove: false,
+                    onAlbum: { onGoToAlbum?(track) },
+                    onArtist: { onGoToArtist?() }
+                )
             }
 
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                userStore.toggleFavorite(track.id)
-            } label: {
-                Image(systemName: userStore.isFavorite(track.id) ? "star.fill" : "star")
-                    .font(.system(size: 17.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(cal.starOpacity))
-                    .blendMode(cal.iconsBlend.blendMode)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            FavoriteStarButton(
+                userStore: userStore,
+                trackID: track.id,
+                opacity: cal.starOpacity,
+                blend: cal.iconsBlend.blendMode
+            )
 
             NowPlayingMoreMenu(
                 track: track,
@@ -2386,29 +2361,23 @@ struct NowPlayingView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(Color.white.opacity(cal.titleOpacity))
                     .blendMode(cal.textBlend.blendMode)
-                if !track.artist.isEmpty {
-                    Text(userStore.t("De \(track.artist)", "From \(track.artist)", "De \(track.artist)"))
+                // Cuando ya suena algo que agregó el autoplay, deja de decir el álbum o playlist
+                let isAutoplay = player.autoplayTrackIDs.contains(track.id)
+                if isAutoplay {
+                    Text(userStore.t("Reproducción automática", "Autoplay", "Reprodução automática"))
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(cal.artistOpacity))
-                        .blendMode(cal.textBlend.blendMode)
+                        .vibrantSecondary(cal.textBlend.blendMode)
+                        .lineLimit(1)
+                } else if let source = player.queueSourceName, !source.isEmpty {
+                    Text(userStore.t("De \(source)", "From \(source)", "De \(source)"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(cal.artistOpacity))
+                        .vibrantSecondary(cal.textBlend.blendMode)
                         .lineLimit(1)
                 }
             }
             Spacer()
-            if player.currentIndex + 1 < player.queue.count {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                        player.clearUpcomingQueue()
-                    }
-                } label: {
-                    Text(userStore.t("Limpiar", "Clear", "Limpar"))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(cal.artistOpacity))
-                        .blendMode(cal.textBlend.blendMode)
-                }
-                .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
-            }
         }
         .padding(.horizontal, 26)
         .padding(.top, 2)
@@ -2494,7 +2463,8 @@ struct NowPlayingView: View {
                         }
                     }
                 )
-                .padding(.bottom, 12)
+                // Al reordenar, la lista ocupa el hueco de los controles ocultos
+                .padding(.bottom, isReorderingQueue ? -bottomControlsHeight : 12)
             } else {
                 // Shared mini-header used by Lyrics (stays pinned at top while lyrics scroll)
                 VStack(spacing: 14) {
@@ -2937,7 +2907,7 @@ private struct NowPlayingLyricsView: View {
                         Text(userStore.t("Buscando letra...", "Finding lyrics...", "Buscando letra..."))
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white.opacity(0.62))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.bottom, hiddenBottom)
@@ -2947,11 +2917,11 @@ private struct NowPlayingLyricsView: View {
                         Image(systemName: "music.note")
                             .font(.system(size: 32, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.45))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                         Text(userStore.t("Canción instrumental", "Instrumental track", "Faixa instrumental"))
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.75))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(.bottom, hiddenBottom)
@@ -2961,11 +2931,11 @@ private struct NowPlayingLyricsView: View {
                         Image(systemName: "quote.bubble")
                             .font(.system(size: 32, weight: .medium))
                             .foregroundStyle(.white.opacity(0.38))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                         Text(userStore.t("Letras deshabilitadas", "Lyrics disabled", "Letras desativadas"))
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.78))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                         Text(userStore.t(
                             "Las letras están deshabilitadas para álbumes de demos o sessions.",
                             "Lyrics are disabled for demo or session albums.",
@@ -2973,7 +2943,7 @@ private struct NowPlayingLyricsView: View {
                         ))
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.52))
-                        .blendMode(textBlend)
+                        .vibrantSecondary(textBlend)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 36)
                     }
@@ -2985,11 +2955,11 @@ private struct NowPlayingLyricsView: View {
                         Image(systemName: "quote.bubble")
                             .font(.system(size: 32, weight: .medium))
                             .foregroundStyle(.white.opacity(0.38))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                         Text(userStore.t("Sin letra disponible", "No lyrics available", "Sem letra disponível"))
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.78))
-                            .blendMode(textBlend)
+                            .vibrantSecondary(textBlend)
                         Text(userStore.t(
                             "No se encontró coincidencia exacta para esta canción. Demos o sesiones inéditas pueden no tener letra disponible.",
                             "No exact match found for this song. Unreleased demos or sessions may not have lyrics available.",
@@ -2997,7 +2967,7 @@ private struct NowPlayingLyricsView: View {
                         ))
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.52))
-                        .blendMode(textBlend)
+                        .vibrantSecondary(textBlend)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 36)
                     }
@@ -3154,6 +3124,12 @@ private struct NowPlayingLyricsView: View {
                                 }
                             }
 
+                            // Tocar el fondo (cualquier parte que no sea una palabra) trae de vuelta
+                            // los controles. Las palabras conservan su toque para saltar en la canción.
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if chromeIsHidden || controlsHidden { setChromeHidden(false) }
+                            }
                             .modifier(LyricsScrollDirectionModifier(onUserTouch: { touching in
                                 userScrollChanged(touching)
                             }) { newOffset in
@@ -3161,7 +3137,8 @@ private struct NowPlayingLyricsView: View {
                                 lastScrollOffset = newOffset
                                 // Ignore tiny jitter, bounce above top, and programmatic auto-scrolls
                                 guard abs(delta) > 0.5 && abs(delta) < 120 else { return }
-                                guard Date().timeIntervalSince(lastAutoScrollDate) > 0.95 else {
+                                // Si es el dedo el que mueve la letra, se responde aunque acabe de haber un auto-scroll
+                                guard isBrowsing || Date().timeIntervalSince(lastAutoScrollDate) > 0.95 else {
                                     scrollAccumulator = 0
                                     return
                                 }

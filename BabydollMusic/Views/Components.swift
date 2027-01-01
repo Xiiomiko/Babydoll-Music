@@ -1823,7 +1823,7 @@ struct CollectionCardView: View {
                     Text(year)
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.58))
-                        .blendMode(.plusLighter)
+                        .vibrantSecondary(.plusLighter)
                         .lineLimit(1)
                 }
             } else {
@@ -1939,13 +1939,15 @@ struct TrackMenuContent: View {
             }
 
             Button {
-                player.playShuffled(list: [track] + player.queue.filter { $0.id != track.id })
+                player.playShuffled(list: [track] + player.queue.filter { $0.id != track.id },
+                                    source: player.queueSourceName, artistOnly: player.currentArtistOnly)
             } label: {
                 Label(userStore.t("Aleatorio", "Shuffle", "Aleatório"), systemImage: "shuffle")
             }
 
             Button {
                 player.playNextInQueue(track)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
             } label: {
                 Label(
                     userStore.t("Reproducir siguiente", "Play Next", "Tocar a seguir"),
@@ -1955,6 +1957,7 @@ struct TrackMenuContent: View {
 
             Button {
                 player.appendToQueue(track)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
             } label: {
                 Label(
                     userStore.t("Añadir a la cola", "Add to Queue", "Adicionar à fila"),
@@ -2030,7 +2033,7 @@ struct ExplicitBadge: View {
         Image(systemName: "e.square.fill")
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(useVibrancy ? Color.white.opacity(0.62) : Color.secondary)
-            .blendMode(useVibrancy ? .plusLighter : .normal)
+            .vibrantSecondary(useVibrancy ? .plusLighter : .normal)
             .accessibilityLabel("Explícito")
     }
 }
@@ -2084,7 +2087,7 @@ struct TrackRowView: View {
                     Text("\(indexNumber)")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.55))
-                        .blendMode(.plusLighter)
+                        .vibrantSecondary(.plusLighter)
                         .frame(width: 22, alignment: .center)
                 }
             }
@@ -2096,7 +2099,7 @@ struct TrackRowView: View {
                             Image(systemName: "music.note.tv")
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.62))
-                                .blendMode(.plusLighter)
+                                .vibrantSecondary(.plusLighter)
                         }
                         Text(track.title)
                             .font(.system(size: 16, weight: .regular))
@@ -2111,7 +2114,7 @@ struct TrackRowView: View {
                     Text(track.artist)
                         .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.58))
-                        .blendMode(.plusLighter)
+                        .vibrantSecondary(.plusLighter)
                         .lineLimit(1)
                 } else {
                     HStack(spacing: 6) {
@@ -2151,7 +2154,7 @@ struct TrackRowView: View {
                     Text(track.formattedDuration)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.58))
-                        .blendMode(.plusLighter)
+                        .vibrantSecondary(.plusLighter)
                 } else {
                     Text(track.formattedDuration)
                         .font(.caption.monospacedDigit())
@@ -2162,7 +2165,7 @@ struct TrackRowView: View {
             Image(systemName: "ellipsis")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(useVibrancy ? Color.white.opacity(0.62) : Color.secondary)
-                .blendMode(useVibrancy ? .plusLighter : .normal)
+                .vibrantSecondary(useVibrancy ? .plusLighter : .normal)
                 .frame(width: 36, height: 36)
                 .overlay {
                     Menu {
@@ -2673,12 +2676,35 @@ struct MiniPlayerBar: View {
 
 /// Apple Music-style seamless horizontal marquee for overflowing titles/artists.
 /// Only animates when the measured text exceeds the container width.
+extension View {
+    /// Vibrancy de subtítulos con más color (como Apple Music).
+    /// Solo `plusLighter` suma el mismo blanco a R, G y B y deja el texto grisáceo.
+    /// Aquí va primero una capa `overlay`, que intensifica el color del fondo,
+    /// y encima un `plusLighter` más suave que mantiene la legibilidad.
+    @ViewBuilder
+    func vibrantSecondary(_ mode: BlendMode = .plusLighter) -> some View {
+        if mode == .plusLighter {
+            self.opacity(0.66)
+                .blendMode(.plusLighter)
+                .background { self.blendMode(.overlay).accessibilityHidden(true) }
+        } else {
+            self.blendMode(mode)
+        }
+    }
+
+    @ViewBuilder
+    fileprivate func marqueeBlend(_ mode: BlendMode, vibrant: Bool) -> some View {
+        if vibrant { vibrantSecondary(mode) } else { blendMode(mode) }
+    }
+}
+
 struct MarqueeText: View {
     let text: String
     let font: Font
     let color: Color
     var blendMode: BlendMode = .normal
     var showExplicitBadge: Bool = false
+    var vibrant: Bool = false
     var spacing: CGFloat = 44
     var speed: Double = 36.0       // pts / second
     var pauseDuration: Double = 2.4
@@ -2752,7 +2778,7 @@ struct MarqueeText: View {
                         }
                     }
                     // Apply blendMode OUTSIDE .mask so vibrancy blends against the real background instead of isolated transparent black
-                    .blendMode(blendMode)
+                    .marqueeBlend(blendMode, vibrant: vibrant)
                 } else {
                     HStack(spacing: 5) {
                         Text(text)
@@ -2763,7 +2789,7 @@ struct MarqueeText: View {
                             ExplicitBadge(useVibrancy: blendMode == .plusLighter)
                         }
                     }
-                    .blendMode(blendMode)
+                    .marqueeBlend(blendMode, vibrant: vibrant)
                 }
             }
             .frame(width: availW, height: geo.size.height, alignment: .leading)
@@ -2872,5 +2898,125 @@ struct AppleMusicDownloadProgressIcon: View {
             }
         }
         .frame(width: size, height: size)
+    }
+}
+
+// MARK: - Menú de artista/álbum (no tapa el nombre)
+
+/// El menú de iOS 26 se despliega desde su botón y lo cubre. Por eso el botón (invisible)
+/// queda justo encima (o debajo) del nombre, y el toque sobre el nombre se le reenvía.
+struct ArtistAnchorMenu: UIViewRepresentable {
+    let albumTitle: String
+    let albumName: String
+    let artistTitle: String
+    let artistName: String
+    /// Alto de la línea del artista, medido desde abajo.
+    let nameHeight: CGFloat
+    /// `true`: el menú abre sobre el nombre. `false`: debajo (encabezado de la cola).
+    let opensAbove: Bool
+    let onAlbum: () -> Void
+    let onArtist: () -> Void
+
+    func makeUIView(context: Context) -> Container { Container() }
+
+    func updateUIView(_ view: Container, context: Context) {
+        view.nameHeight = nameHeight
+        view.opensAbove = opensAbove
+        let album = UIAction(title: albumTitle,
+                             subtitle: albumName.isEmpty ? nil : albumName,
+                             image: UIImage(systemName: "square.stack")) { _ in
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onAlbum()
+        }
+        let artist = UIAction(title: artistTitle,
+                              subtitle: artistName,
+                              image: UIImage(systemName: "music.mic")) { _ in
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onArtist()
+        }
+        // El primer elemento queda pegado al botón: el álbum siempre se ve arriba.
+        view.button.menu = UIMenu(children: opensAbove ? [artist, album] : [album, artist])
+        view.button.accessibilityLabel = artistName
+        view.setNeedsLayout()
+    }
+
+    final class Container: UIView {
+        let button = AnchorButton(type: .custom)
+        var nameHeight: CGFloat = 0
+        var opensAbove = true
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            button.showsMenuAsPrimaryAction = true
+            addSubview(button)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) no se usa") }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let height: CGFloat = 20
+            let y = opensAbove ? bounds.height - nameHeight - height - 4 : bounds.height + 4
+            button.frame = CGRect(x: 0, y: y, width: bounds.width, height: height)
+        }
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            guard isUserInteractionEnabled, !isHidden, bounds.contains(point) else { return nil }
+            return button
+        }
+    }
+
+    final class AnchorButton: UIButton {
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            if super.point(inside: point, with: event) { return true }
+            guard let container = superview else { return false }
+            return container.bounds.contains(convert(point, to: container))
+        }
+    }
+}
+
+// MARK: - Estrella de favorito con saltito
+
+struct FavoriteStarButton: View {
+    @ObservedObject var userStore: UserStore
+    let trackID: String
+    let opacity: Double
+    let blend: BlendMode
+
+    @State private var popCount = 0
+    @State private var unpopCount = 0
+
+    var body: some View {
+        let isFavorite = userStore.isFavorite(trackID)
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            userStore.toggleFavorite(trackID)
+            if userStore.isFavorite(trackID) { popCount += 1 } else { unpopCount += 1 }
+        } label: {
+            Image(systemName: isFavorite ? "star.fill" : "star")
+                .font(.system(size: 17.5, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(opacity))
+                // Halo suave solo cuando es favorita
+                .shadow(color: .white.opacity(isFavorite ? 0.55 : 0), radius: 6)
+                // Al marcar: crece, rebota hacia adentro y se asienta (~0.65 s)
+                .keyframeAnimator(initialValue: CGFloat(1), trigger: popCount) { view, scale in
+                    view.scaleEffect(scale)
+                } keyframes: { _ in
+                    CubicKeyframe(1.26, duration: 0.23)
+                    CubicKeyframe(0.88, duration: 0.21)
+                    CubicKeyframe(1.0, duration: 0.22)
+                }
+                // Al quitar: apenas un toque
+                .keyframeAnimator(initialValue: CGFloat(1), trigger: unpopCount) { view, scale in
+                    view.scaleEffect(scale)
+                } keyframes: { _ in
+                    CubicKeyframe(0.84, duration: 0.14)
+                    CubicKeyframe(1.0, duration: 0.22)
+                }
+                .blendMode(blend)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

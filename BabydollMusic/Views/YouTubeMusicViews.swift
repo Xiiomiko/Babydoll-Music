@@ -640,7 +640,7 @@ private struct YouTubeShelfListView: View {
                     ) {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         yt.recordRecentTrack(track)
-                        player.play(track: track, in: items)
+                        player.play(track: track, in: items, source: title)
                     }
                     Divider()
                         .overlay(Color.white.opacity(0.14))
@@ -1135,7 +1135,8 @@ struct YouTubeArtistView: View {
                             NavigationLink {
                                 YouTubeArtistAllTracksView(
                                     title: userStore.t("Top Canciones", "Top Songs", "Principais músicas"),
-                                    tracks: visibleTopSongs
+                                    tracks: visibleTopSongs,
+                                    artistName: resolvedName
                                 )
                             } label: {
                                 artistSectionHeader(userStore.t("Top Canciones", "Top Songs", "Principais músicas"))
@@ -1152,7 +1153,7 @@ struct YouTubeArtistView: View {
                                     ) {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         yt.recordRecentTrack(track)
-                                        player.play(track: track, in: page.topSongs)
+                                        player.play(track: track, in: page.topSongs, artistOnly: resolvedName)
                                     }
                                     if index < displayedTopSongs.count - 1 {
                                         Rectangle()
@@ -1516,7 +1517,7 @@ struct YouTubeArtistView: View {
                     Text(userStore.t("Último lanzamiento", "Latest Release", "Último lançamento").uppercased())
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(.white.opacity(0.58))
-                        .blendMode(.plusLighter)
+                        .vibrantSecondary(.plusLighter)
                     Text(release.title)
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
@@ -1526,7 +1527,7 @@ struct YouTubeArtistView: View {
                         Text(release.subtitle)
                             .font(.system(size: 13))
                             .foregroundStyle(.white.opacity(0.58))
-                            .blendMode(.plusLighter)
+                            .vibrantSecondary(.plusLighter)
                             .lineLimit(1)
                     }
                 }
@@ -1534,7 +1535,7 @@ struct YouTubeArtistView: View {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white.opacity(0.45))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
             }
             .padding(14)
             .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -1554,7 +1555,7 @@ struct YouTubeArtistView: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white.opacity(0.52))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
             }
             Spacer()
         }
@@ -1592,7 +1593,7 @@ struct YouTubeArtistView: View {
                                     Text(item.subtitle)
                                         .font(.system(size: 12))
                                         .foregroundStyle(.white.opacity(0.58))
-                                        .blendMode(.plusLighter)
+                                        .vibrantSecondary(.plusLighter)
                                         .lineLimit(1)
                                 }
                             }
@@ -1643,7 +1644,7 @@ struct YouTubeArtistView: View {
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         yt.recordRecentTrack(video)
-                        player.play(track: video, in: sortedVideos)
+                        player.play(track: video, in: sortedVideos, artistOnly: resolvedName)
                     } label: {
                         VStack(alignment: .leading, spacing: 7) {
                             CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 8)
@@ -1663,7 +1664,7 @@ struct YouTubeArtistView: View {
                                 Text(yt.formattedVideoDate(for: video) ?? video.artist)
                                     .font(.system(size: 12))
                                     .foregroundStyle(.white.opacity(0.58))
-                                    .blendMode(.plusLighter)
+                                    .vibrantSecondary(.plusLighter)
                                     .lineLimit(1)
                             }
                         }
@@ -2150,7 +2151,7 @@ struct YouTubeCollectionView: View {
                             ) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 yt.recordRecentAlbum(albumItem)
-                                player.playShuffled(list: tracks, applyShuffleFilter: false)
+                                player.playShuffled(list: tracks, applyShuffleFilter: false, source: title)
                             }
 
                             VibrantPlayPillButton(
@@ -2160,7 +2161,7 @@ struct YouTubeCollectionView: View {
                                 yt.recordRecentAlbum(albumItem)
                                 if let first = tracks.first {
                                     yt.recordRecentTrack(first)
-                                    player.play(track: first, in: tracks)
+                                    player.play(track: first, in: tracks, source: title)
                                 }
                             }
 
@@ -2238,7 +2239,7 @@ struct YouTubeCollectionView: View {
                                 onTap: {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     yt.recordRecentTrack(track)
-                                    player.play(track: track, in: tracks)
+                                    player.play(track: track, in: tracks, source: title)
                                 }
                             )
                             .padding(.horizontal, 18)
@@ -2270,7 +2271,7 @@ struct YouTubeCollectionView: View {
                     }
                     .font(.system(size: 12.5))
                     .foregroundStyle(.white.opacity(0.50))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 24)
                     .padding(.top, 14)
@@ -2290,7 +2291,7 @@ struct YouTubeCollectionView: View {
                                     Button {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         yt.recordRecentTrack(video)
-                                        player.play(track: video, in: albumVideos)
+                                        player.play(track: video, in: albumVideos, source: title)
                                     } label: {
                                         VStack(alignment: .leading, spacing: 7) {
                                             CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 8)
@@ -2310,7 +2311,7 @@ struct YouTubeCollectionView: View {
                                                 Text(video.artist)
                                                     .font(.system(size: 12))
                                                     .foregroundStyle(.white.opacity(0.58))
-                                                    .blendMode(.plusLighter)
+                                                    .vibrantSecondary(.plusLighter)
                                                     .lineLimit(1)
                                             }
                                         }
@@ -2422,7 +2423,7 @@ struct YouTubeCollectionView: View {
 
                     if let first = tracks.first {
                         Button {
-                            player.playShuffled(list: tracks, applyShuffleFilter: false)
+                            player.playShuffled(list: tracks, applyShuffleFilter: false, source: title)
                         } label: {
                             Label(userStore.t("Reproducir en aleatorio", "Shuffle Play", "Reproduzir aleatoriamente"), systemImage: "shuffle")
                         }
@@ -2616,7 +2617,7 @@ struct YouTubeArtistVideosGridView: View {
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         yt.recordRecentTrack(video)
-                        player.play(track: video, in: displayedVideos)
+                        player.play(track: video, in: displayedVideos, artistOnly: artistName)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             CachedCoverImage(url: video.coverURL ?? video.thumbURL, cornerRadius: 6)
@@ -2775,7 +2776,7 @@ private struct AlbumDescriptionPreviewView: View {
                             }
                         }
                     )
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
 
                 if isTruncated {
                     Text(moreLabel)
@@ -2833,7 +2834,7 @@ struct AlbumMetadataLineView: View {
         }
         .font(.system(size: 12.5, weight: .semibold))
         .foregroundStyle(.white.opacity(0.56))
-        .blendMode(.plusLighter)
+        .vibrantSecondary(.plusLighter)
         .lineLimit(1)
         .minimumScaleFactor(0.82)
         .padding(.horizontal, 18)
@@ -2906,7 +2907,7 @@ struct AlbumDescriptionSheet: View {
                             Text(artist)
                                 .font(.system(size: 16, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.55))
-                                .blendMode(.plusLighter)
+                                .vibrantSecondary(.plusLighter)
                         }
                     }
                     .padding(.top, 56)
@@ -2917,7 +2918,7 @@ struct AlbumDescriptionSheet: View {
                                 .font(.system(size: 16))
                                 .lineSpacing(4)
                                 .foregroundStyle(.white.opacity(0.68))
-                                .blendMode(.plusLighter)
+                                .vibrantSecondary(.plusLighter)
                         }
                     }
                     .padding(.top, 4)
@@ -3064,7 +3065,7 @@ private struct YouTubeTrackRow: View {
                 Text(track.artist)
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.55))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
                     .lineLimit(1)
             }
 
@@ -3081,13 +3082,13 @@ private struct YouTubeTrackRow: View {
                 Text(track.formattedDuration)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.55))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
             }
 
             Image(systemName: "ellipsis")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.62))
-                .blendMode(.plusLighter)
+                .vibrantSecondary(.plusLighter)
                 .frame(width: 34, height: 34)
                 .overlay {
                     Menu {
@@ -3580,7 +3581,7 @@ struct BabydollArtistDetailView: View {
                                     onAddToPlaylist: { trackForPlaylist = track },
                                     onTap: {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        player.play(track: track, in: topSongs)
+                                        player.play(track: track, in: topSongs, artistOnly: entry.name)
                                     }
                                 )
                                 .padding(.leading, 4)
@@ -3788,7 +3789,7 @@ struct BabydollArtistDetailView: View {
                     Text(userStore.t("Destacado por Ariana Grande", "Pinned by Ariana Grande", "Destacado por Ariana Grande"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.60))
-                        .blendMode(.plusLighter)
+                        .vibrantSecondary(.plusLighter)
                         .lineLimit(1)
                     Text(node.displayTitle)
                         .font(.system(size: 16, weight: .semibold))
@@ -3799,7 +3800,7 @@ struct BabydollArtistDetailView: View {
                         Text(year)
                             .font(.system(size: 13))
                             .foregroundStyle(.white.opacity(0.58))
-                            .blendMode(.plusLighter)
+                            .vibrantSecondary(.plusLighter)
                             .lineLimit(1)
                     }
                 }
@@ -3807,7 +3808,7 @@ struct BabydollArtistDetailView: View {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white.opacity(0.45))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
             }
             .padding(14)
             .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -3837,7 +3838,7 @@ struct BabydollArtistDetailView: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white.opacity(0.52))
-                    .blendMode(.plusLighter)
+                    .vibrantSecondary(.plusLighter)
             }
             Spacer()
         }
@@ -3940,6 +3941,7 @@ private struct YouTubeArtistAllTracksView: View {
 
     let title: String
     let tracks: [PlayableTrack]
+    var artistName: String? = nil
 
     @State private var selectedArtist: YouTubeArtistRef?
 
@@ -3956,7 +3958,7 @@ private struct YouTubeArtistAllTracksView: View {
                     ) {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         yt.recordRecentTrack(track)
-                        player.play(track: track, in: tracks)
+                        player.play(track: track, in: tracks, source: title, artistOnly: artistName)
                     }
                     Divider()
                         .overlay(Color.white.opacity(0.14))
@@ -4222,7 +4224,7 @@ private struct ArtistInfoSheet: View {
                             Text(subtitle)
                                 .font(.system(size: 14.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.56))
-                                .blendMode(.plusLighter)
+                                .vibrantSecondary(.plusLighter)
                         }
 
                         VStack(alignment: .leading, spacing: 10) {
@@ -4235,7 +4237,7 @@ private struct ArtistInfoSheet: View {
                                     Text(paragraph)
                                         .font(.system(size: 16.5, weight: .regular))
                                         .foregroundStyle(.white.opacity(0.62))
-                                        .blendMode(.plusLighter)
+                                        .vibrantSecondary(.plusLighter)
                                         .lineSpacing(4.5)
                                 }
                             }
@@ -4322,7 +4324,7 @@ private struct ArtistInfoSheet: View {
             Text(label)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.46))
-                .blendMode(.plusLighter)
+                .vibrantSecondary(.plusLighter)
             Text(value)
                 .font(.system(size: 15.5, weight: .semibold))
                 .foregroundStyle(.white)

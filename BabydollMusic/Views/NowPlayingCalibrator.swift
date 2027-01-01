@@ -253,8 +253,8 @@ final class NowPlayingCalibrator: ObservableObject {
     let volumeBarOffsetY: Double = -2.0
 
     @Published var speakerRestOpacity: Double = 0.48
-    @Published var starOpacity: Double = 0.75
-    @Published var moreBtnOpacity: Double = 0.75
+    @Published var starOpacity: Double = 1.00
+    @Published var moreBtnOpacity: Double = 1.00
     @Published var transportOpacity: Double = 0.91
     @Published var downloadOpacity: Double = 0.65
     @Published var airplayOpacity: Double = 0.65
@@ -264,7 +264,7 @@ final class NowPlayingCalibrator: ObservableObject {
 
     let queueRowActiveBg: Double = 0.00
     let queuePillInactiveOpacity: Double = 0.14
-    let queuePillActiveOpacity: Double = 1.00
+    let queuePillActiveOpacity: Double = 0.48
     let queueSubtitleOpacity: Double = 0.45
     let queueEdgeBlur: Double = 7.0
     let queueEdgeFade: Double = 1.00
@@ -308,8 +308,8 @@ final class NowPlayingCalibrator: ObservableObject {
             artistOpacity = 0.47
             timeOpacity = 0.38
             speakerRestOpacity = 0.48
-            starOpacity = 0.75
-            moreBtnOpacity = 0.75
+            starOpacity = 1.00
+            moreBtnOpacity = 1.00
             transportOpacity = 0.91
             downloadOpacity = 0.65
             airplayOpacity = 0.65

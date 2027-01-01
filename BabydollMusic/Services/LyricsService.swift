@@ -678,7 +678,7 @@ final class LyricsService: ObservableObject {
                         album: allowDurationConstraint ? cleanAlbum : "",
                         duration: allowDurationConstraint ? duration : 0
                     ) {
-                        let state = Self.buildState(from: exact, isKaraokeForInstrumental: isInstrumentalTrack)
+                        let state = await Self.buildState(from: exact, isKaraokeForInstrumental: isInstrumentalTrack)
                         if case .loaded = state {
                             return (.lrclib, state)
                         }

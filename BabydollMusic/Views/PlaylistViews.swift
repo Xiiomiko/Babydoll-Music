@@ -407,11 +407,11 @@ struct PlaylistsListView: View {
             Button {
                 guard let first = tracks.first else { return }
                 userStore.updatePlaylist(playlist.id) { $0.lastPlayedAt = Date() }
-                player.play(track: first, in: tracks)
+                player.play(track: first, in: tracks, source: playlist.name)
             } label: { Label(userStore.t("Reproducir", "Play", "Tocar"), systemImage: "play") }
             Button {
                 userStore.updatePlaylist(playlist.id) { $0.lastPlayedAt = Date() }
-                player.playShuffled(list: tracks, applyShuffleFilter: false)
+                player.playShuffled(list: tracks, applyShuffleFilter: false, source: playlist.name)
             } label: { Label(userStore.t("Aleatorio", "Shuffle", "Aleatório"), systemImage: "shuffle") }
         }
         .disabled(tracks.isEmpty)
@@ -855,7 +855,7 @@ struct PlaylistDetailView: View {
                     play: { if let first = tracks.first { play(from: first) } },
                     shuffle: {
                         userStore.updatePlaylist(playlistID) { $0.lastPlayedAt = Date() }
-                        player.playShuffled(list: tracks, applyShuffleFilter: false)
+                        player.playShuffled(list: tracks, applyShuffleFilter: false, source: playlist?.name)
                     }
                 )
                 .padding(.top, 12)
@@ -872,7 +872,7 @@ struct PlaylistDetailView: View {
 
     private func play(from track: PlayableTrack) {
         userStore.updatePlaylist(playlistID) { $0.lastPlayedAt = Date() }
-        player.play(track: track, in: tracks)
+        player.play(track: track, in: tracks, source: playlist?.name)
     }
 
     private func loadTint() async {

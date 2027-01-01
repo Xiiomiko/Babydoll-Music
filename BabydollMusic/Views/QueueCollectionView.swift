@@ -81,6 +81,10 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             coordinator?.handleCollectionLayout()
         }
 
+        collectionView.onDetach = { [weak coordinator = context.coordinator] in
+            coordinator?.resetInitialOffset()
+        }
+
         container.embed(collectionView)
         context.coordinator.attach(collectionView: collectionView)
         context.coordinator.applySnapshot(animated: false, forceInitialOffset: true)
@@ -118,22 +122,16 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
     // MARK: - Container & Managed Collection View
 
+    /// Sin máscara a propósito: una máscara aquí aísla todo el contenido, así que
+    /// plusLighter (vibrancy) y el blur dejan de mezclarse con el fondo.
+    /// El fade inferior lo hace cada fila en `applyHeaderClipMasks`.
     final class QueueFadeContainerView: UIView {
-        private let maskLayer = CAGradientLayer()
         private(set) var collectionView: UICollectionView?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
             clipsToBounds = true
-            maskLayer.colors = [
-                UIColor.black.cgColor,
-                UIColor.black.cgColor,
-                UIColor.clear.cgColor
-            ]
-            maskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
-            maskLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
-            layer.mask = maskLayer
         }
 
         required init?(coder: NSCoder) {
@@ -151,22 +149,32 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 cv.bottomAnchor.constraint(equalTo: bottomAnchor)
             ])
         }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            maskLayer.frame = bounds
-            let h = max(1, bounds.height)
-            let fadeHeight: CGFloat = 50
-            let stop = max(0, min(1, (h - fadeHeight) / h))
-            maskLayer.locations = [0.0, NSNumber(value: Double(stop)), 1.0]
-            CATransaction.commit()
-        }
     }
 
     private final class QueueManagedCollectionView: UICollectionView {
         var onLayout: (() -> Void)?
+        var onDetach: (() -> Void)?
+
+        // En el tope, jalar hacia abajo no rebota la lista: el gesto pasa al reproductor para cerrarlo
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === panGestureRecognizer,
+               contentOffset.y <= -adjustedContentInset.top + 2.0 {
+                let v = panGestureRecognizer.velocity(in: self)
+                if v.y > 0 && abs(v.x) <= v.y * 1.25 {
+                    return false
+                }
+            }
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil {
+                onDetach?()
+            } else {
+                setNeedsLayout()
+            }
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -178,29 +186,38 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
     private final class QueueItemCell: UICollectionViewListCell {
         let dragHandleMarker = QueueDragHandleView()
-        private let highlightView = UIView()
+        // Barra de arrastre: blur real + tinte, de borde a borde y sin esquinas redondeadas
+        private let highlightView = UIVisualEffectView(effect: nil)
+        private let tintOverlay = UIView()
         private let topHairline = UIView()
         private let bottomHairline = UIView()
         private var configuredAsUpcoming = false
+        private var isDragHighlighted = false
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
-            contentView.backgroundColor = .clear
+            clipsToBounds = false
 
-            // Fondo de resaltado a todo el ancho durante el arrastre
-            highlightView.backgroundColor = UIColor.white.withAlphaComponent(0.14)
             highlightView.isHidden = true
             highlightView.isUserInteractionEnabled = false
 
+            tintOverlay.backgroundColor = UIColor.white.withAlphaComponent(0.08)
             topHairline.backgroundColor = UIColor.white.withAlphaComponent(0.14)
             bottomHairline.backgroundColor = UIColor.white.withAlphaComponent(0.14)
-            highlightView.addSubview(topHairline)
-            highlightView.addSubview(bottomHairline)
+            highlightView.contentView.addSubview(tintOverlay)
+            highlightView.contentView.addSubview(topHairline)
+            highlightView.contentView.addSubview(bottomHairline)
 
-            contentView.addSubview(highlightView)
-            contentView.addSubview(dragHandleMarker)
-            contentView.bringSubviewToFront(dragHandleMarker)
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: 4)
+            layer.shadowRadius = 12
+            layer.shadowOpacity = 0
+
+            // Van en la celda y no en contentView: UIKit reemplaza contentView
+            // al asignar contentConfiguration.
+            addSubview(highlightView)
+            addSubview(dragHandleMarker)
         }
 
         required init?(coder: NSCoder) {
@@ -214,17 +231,27 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         }
 
         func setDragHighlighted(_ highlighted: Bool, animated: Bool = true) {
+            isDragHighlighted = highlighted
+            if highlighted {
+                highlightView.isHidden = false
+                setNeedsLayout()
+            }
             let apply = {
-                self.highlightView.isHidden = !highlighted
-                self.highlightView.alpha = highlighted ? 1.0 : 0.0
-                if highlighted {
-                    self.contentView.sendSubviewToBack(self.highlightView)
+                // Se anima `effect` y no `alpha`, porque alpha < 1 rompe el blur
+                self.highlightView.effect = highlighted ? UIBlurEffect(style: .systemUltraThinMaterialDark) : nil
+                self.highlightView.contentView.alpha = highlighted ? 1.0 : 0.0
+                self.layer.shadowOpacity = highlighted ? 0.32 : 0
+            }
+            let finish: (Bool) -> Void = { _ in
+                if !self.isDragHighlighted {
+                    self.highlightView.isHidden = true
                 }
             }
             if animated {
-                UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: apply)
+                UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: apply, completion: finish)
             } else {
                 apply()
+                finish(true)
             }
         }
 
@@ -239,6 +266,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         override func layoutSubviews() {
             super.layoutSubviews()
             highlightView.frame = bounds
+            tintOverlay.frame = bounds
+            layer.shadowPath = UIBezierPath(rect: bounds).cgPath
+            sendSubviewToBack(highlightView)
             topHairline.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 0.5)
             bottomHairline.frame = CGRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5)
             if configuredAsUpcoming {
@@ -251,7 +281,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                     width: handleWidth + trailingInset,
                     height: bounds.height
                 )
-                contentView.bringSubviewToFront(dragHandleMarker)
+                bringSubviewToFront(dragHandleMarker)
             }
         }
     }
@@ -318,6 +348,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         private var reorderGesture: UILongPressGestureRecognizer?
 
         private var hasInitializedOffset = false
+        private var isInitializingOffset = false
+        private var dragStartOffsetY: CGFloat = 0
+        private weak var draggingCell: QueueItemCell?
         private(set) var isReordering = false
         var hasPendingSnapshot = false
 
@@ -339,6 +372,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         private var isInHistoryZone = false
         private var arePillsPinned = false
         private let hapticHysteresis: CGFloat = 8
+        private static var fadeHeight: CGFloat { 50 }
 
         init(parent: QueueCollectionView) {
             self.parent = parent
@@ -356,7 +390,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         // MARK: Layout
 
         func makeLayout() -> UICollectionViewCompositionalLayout {
-            let layout = UICollectionViewCompositionalLayout { [weak self] sectionIndex, _ in
+            let layout = UICollectionViewCompositionalLayout { [weak self] sectionIndex, environment in
                 guard let section = Section(rawValue: sectionIndex) else { return nil }
                 let hasHistory = !(self?.parent.historyItems.isEmpty ?? true)
 
@@ -406,17 +440,15 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                     return layoutSection
 
                 case .upcoming:
-                    let itemSize = NSCollectionLayoutSize(
-                        widthDimension: .fractionalWidth(1.0),
-                        heightDimension: .absolute(56)
-                    )
-                    let item = NSCollectionLayoutItem(layoutSize: itemSize)
-                    let groupSize = NSCollectionLayoutSize(
-                        widthDimension: .fractionalWidth(1.0),
-                        heightDimension: .absolute(56)
-                    )
-                    let group = NSCollectionLayoutGroup.vertical(layoutSize: groupSize, subitems: [item])
-                    let layoutSection = NSCollectionLayoutSection(group: group)
+                    // Lista nativa: UIKit pone el gesto de deslizar para eliminar
+                    var list = UICollectionLayoutListConfiguration(appearance: .plain)
+                    list.backgroundColor = .clear
+                    list.showsSeparators = false
+                    list.headerMode = .none // el header fijo se añade abajo
+                    list.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
+                        self?.removeSwipeActions(at: indexPath)
+                    }
+                    let layoutSection = NSCollectionLayoutSection.list(using: list, layoutEnvironment: environment)
                     let headerSize = NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1.0),
                         heightDimension: .estimated(98)
@@ -434,6 +466,31 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 }
             }
             return layout
+        }
+
+        // MARK: Swipe to delete
+
+        private func removeSwipeActions(at indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+            guard !isReordering,
+                  let item = dataSource?.itemIdentifier(for: indexPath),
+                  case .upcoming(let uuid) = item else { return nil }
+
+            let remove = UIContextualAction(style: .destructive, title: nil) { [weak self] _, _, completion in
+                // El índice se lee al confirmar, por si la cola cambió con el gesto abierto
+                guard let self, let entry = self.upcomingLookup[uuid] else {
+                    completion(false)
+                    return
+                }
+                self.lightGenerator.impactOccurred()
+                self.parent.onRemoveUpcoming(entry.queueIndex)
+                completion(true)
+            }
+            remove.image = UIImage(systemName: "minus.circle.fill")
+            remove.accessibilityLabel = parent.localize("Eliminar de la cola", "Remove from Queue", "Remover da fila")
+
+            let configuration = UISwipeActionsConfiguration(actions: [remove])
+            configuration.performsFirstActionWithFullSwipe = true
+            return configuration
         }
 
         // MARK: Attach & DataSource
@@ -517,7 +574,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                             Text(track.artist)
                                 .font(.system(size: 13))
                                 .foregroundStyle(Color.white.opacity(artistOpacity))
-                                .blendMode(textBlend)
+                                .vibrantSecondary(textBlend)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -566,7 +623,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                                 Text(track.artist)
                                     .font(.system(size: 13))
                                     .foregroundStyle(Color.white.opacity(artistOpacity))
-                                    .blendMode(textBlend)
+                                    .vibrantSecondary(textBlend)
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -574,7 +631,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                         Image(systemName: "line.3.horizontal")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(Color.white.opacity(isDragged ? 0.94 : artistOpacity))
-                            .blendMode(iconsBlend)
+                            .vibrantSecondary(iconsBlend)
                             .frame(width: 44, height: 56)
                     }
                     .padding(.leading, 26)
@@ -610,7 +667,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                             Text(clearText)
                                 .font(.system(size: 15.5, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(artistOpacity))
-                                .blendMode(textBlend)
+                                .vibrantSecondary(textBlend)
                         }
                         .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
                     }
@@ -699,29 +756,55 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 snapshot.reconfigureItems(toReconfigure)
             }
 
+            // Si el historial cambia estando en el ancla, hay que volver a anclar
+            var shouldReanchor = false
+            if hasInitializedOffset, let cv = collectionView, oldHistory.count != newHistory.count {
+                shouldReanchor = abs(cv.contentOffset.y - currentAnchorY()) < 2
+            }
+
             dataSource.apply(snapshot, animatingDifferences: animated && structureChanged) { [weak self] in
                 guard let self else { return }
                 self.updateBottomInset()
                 self.applyHeaderClipMasks()
-                if forceInitialOffset && !self.hasInitializedOffset {
-                    self.hasInitializedOffset = true
+                if !self.hasInitializedOffset {
+                    self.initializeOffsetIfNeeded()
+                } else if shouldReanchor {
                     self.scrollToCurrentAnchor(animated: false)
                 }
             }
         }
 
-        // MARK: Offsets & Snap (2 topes: currentY y currentY - 44)
+        // MARK: Offsets & Snap (historial abierto / portada / pills fijadas)
 
         func handleCollectionLayout() {
             updateBottomInset()
+            initializeOffsetIfNeeded()
             applyHeaderClipMasks()
-            if !hasInitializedOffset, let cv = collectionView, cv.bounds.height > 10 {
-                let y = currentAnchorY()
-                if y >= 0 {
-                    hasInitializedOffset = true
-                    scrollToCurrentAnchor(animated: false)
-                }
-            }
+        }
+
+        func resetInitialOffset() {
+            hasInitializedOffset = false
+        }
+
+        private func initializeOffsetIfNeeded() {
+            guard !hasInitializedOffset, !isInitializingOffset,
+                  let cv = collectionView,
+                  cv.bounds.width > 10, cv.bounds.height > 10,
+                  (dataSource?.snapshot().numberOfItems ?? 0) > 0 else { return }
+            isInitializingOffset = true
+            defer { isInitializingOffset = false }
+
+            cv.layoutIfNeeded()
+            updateBottomInset()
+
+            let ip = IndexPath(item: 0, section: Section.current.rawValue)
+            guard cv.layoutAttributesForItem(at: ip) != nil else { return }
+            let y = currentAnchorY()
+            // Con historial, y == 0 significa que su altura todavía no está calculada
+            guard parent.historyItems.isEmpty || y > 0 else { return }
+
+            cv.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            hasInitializedOffset = true
         }
 
         private func currentAnchorY() -> CGFloat {
@@ -740,27 +823,24 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             return max(-cv.adjustedContentInset.top, currentAnchorY() - 44)
         }
 
+        /// Offset donde las pills quedan fijadas arriba. Se calcula desde la celda actual
+        /// porque los atributos de un header fijado cambian con el scroll.
         private func pillsPinOffsetY() -> CGFloat {
             guard let cv = collectionView else { return currentAnchorY() }
-            let ip = IndexPath(item: 0, section: Section.upcoming.rawValue)
-            let headerIP = IndexPath(item: 0, section: Section.upcoming.rawValue)
-            if let attrs = cv.collectionViewLayout.layoutAttributesForSupplementaryView(
-                ofKind: UICollectionView.elementKindSectionHeader,
-                at: headerIP
-            ) {
-                return max(currentAnchorY(), attrs.frame.minY - cv.adjustedContentInset.top)
+            let ip = IndexPath(item: 0, section: Section.current.rawValue)
+            guard let attrs = cv.layoutAttributesForItem(at: ip) else {
+                return currentAnchorY() + 70
             }
-            if let attrs = cv.layoutAttributesForItem(at: ip) {
-                return max(currentAnchorY(), attrs.frame.minY - cv.adjustedContentInset.top - 96)
-            }
-            return currentAnchorY() + 62
+            // 12 = contentInsets.bottom de la sección actual
+            return max(currentAnchorY(), attrs.frame.maxY + 12 - cv.adjustedContentInset.top)
         }
 
         private func updateBottomInset() {
             guard let cv = collectionView, cv.bounds.height > 10 else { return }
-            let cY = currentAnchorY()
+            // Siempre debe poder llegarse a las pills fijadas, aunque la cola sea corta
+            let pinY = pillsPinOffsetY()
             let contentH = cv.collectionViewLayout.collectionViewContentSize.height
-            let minNeeded = max(0, (cY + cv.bounds.height) - contentH)
+            let minNeeded = max(0, (pinY + cv.bounds.height) - contentH)
             if abs(cv.contentInset.bottom - minNeeded) > 1.0 {
                 cv.contentInset.bottom = minNeeded
             }
@@ -806,23 +886,56 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             }
         }
 
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            dragStartOffsetY = scrollView.contentOffset.y
+        }
+
         func scrollViewWillEndDragging(
             _ scrollView: UIScrollView,
             withVelocity velocity: CGPoint,
             targetContentOffset: UnsafeMutablePointer<CGPoint>
         ) {
-            // Sin historial no hay tope superior.
-            guard !parent.historyItems.isEmpty else { return }
+            guard !isReordering else { return }
             let cY = currentAnchorY()
-            let hY = historyStopY()
-            guard hY < cY else { return }
-
+            let pinY = pillsPinOffsetY()
             let targetY = targetContentOffset.pointee.y
-            // Acople ÚNICAMENTE entre currentY - 44 y currentY; el resto es scroll libre.
-            if targetY >= hY && targetY <= cY {
-                let distHistory = abs(targetY - hY)
-                let distCurrent = abs(targetY - cY)
-                targetContentOffset.pointee.y = distHistory < distCurrent ? hY : cY
+            var snapY: CGFloat?
+
+            if targetY < cY - 0.5, !parent.historyItems.isEmpty {
+                if dragStartOffsetY > cY + 1 {
+                    // Un impulso desde la cola se detiene en la portada
+                    snapY = cY
+                } else {
+                    let openY = max(-scrollView.adjustedContentInset.top, cY - scrollView.bounds.height)
+                    // Más arriba de openY ya se está navegando el historial: scroll libre
+                    if targetY > openY {
+                        // 44 = header, 8 = inset inferior, 56 = fila (cuenta desde media fila)
+                        let visibleRows = Int(((cY - targetY - 52) / 56).rounded())
+                        let rowsToOpen = min(3, parent.historyItems.count)
+                        snapY = visibleRows >= rowsToOpen ? openY : cY
+                    }
+                }
+            } else if targetY > cY + 0.5 && targetY < pinY - 0.5 {
+                // La portada nunca queda a medias
+                if velocity.y > 0.2 {
+                    snapY = pinY
+                } else if velocity.y < -0.2 {
+                    snapY = cY
+                } else {
+                    snapY = (targetY - cY) < (pinY - targetY) ? cY : pinY
+                }
+            }
+
+            guard let snapY else { return }
+            let currentY = scrollView.contentOffset.y
+            if abs(velocity.y) > 0.2 && (snapY - currentY) * velocity.y > 0 {
+                targetContentOffset.pointee.y = snapY
+            } else {
+                // Sin impulso (o en sentido contrario) se anima a mano para evitar saltos
+                targetContentOffset.pointee = scrollView.contentOffset
+                DispatchQueue.main.async { [weak scrollView] in
+                    scrollView?.setContentOffset(CGPoint(x: 0, y: snapY), animated: true)
+                }
             }
         }
 
@@ -856,48 +969,92 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
 
-            for cell in cv.visibleCells {
-                guard let ip = cv.indexPath(for: cell),
-                      let item = dataSource?.itemIdentifier(for: ip) else {
-                    cell.layer.mask = nil
-                    cell.layer.zPosition = 0
-                    continue
-                }
+            let currentIP = IndexPath(item: 0, section: Section.current.rawValue)
+            let currentMaxY = cv.layoutAttributesForItem(at: currentIP)?.frame.maxY ?? 0
+            // El fade del historial crece con lo que ya pasó bajo el header (0 en reposo arriba)
+            let historyFade = min(Self.fadeHeight, max(0, cv.contentOffset.y))
+            // Fade inferior por vista (solo las que tocan el borde llevan máscara)
+            let bottomEdge = cv.contentOffset.y + cv.bounds.height
 
+            for ip in headerIndexPaths {
+                guard let header = cv.supplementaryView(forElementKind: kind, at: ip) else { continue }
+                applyMask(to: header, clipTop: nil, topFade: 0, bottomEdge: bottomEdge - header.frame.minY)
+            }
+
+            for cell in cv.visibleCells {
                 // La celda arrastrada flota por encima de todos los headers, sin recorte.
-                if item == draggingItem {
+                // Se compara la celda: durante el movimiento los indexPath ya no
+                // coinciden con el snapshot.
+                if cell === draggingCell {
                     cell.layer.mask = nil
                     cell.layer.zPosition = 200
                     continue
                 }
 
                 cell.layer.zPosition = 0
-                guard ip.section == Section.history.rawValue || ip.section == Section.upcoming.rawValue,
-                      let headerMaxY = headerMaxYBySection[ip.section] else {
-                    cell.layer.mask = nil
-                    continue
+                let section = cv.indexPath(for: cell)?.section
+                    ?? (cell.frame.minY >= currentMaxY ? Section.upcoming.rawValue : Section.current.rawValue)
+
+                var clipTop: CGFloat?
+                var topFade: CGFloat = 0
+                if section == Section.history.rawValue || section == Section.upcoming.rawValue,
+                   let headerMaxY = headerMaxYBySection[section] {
+                    topFade = section == Section.history.rawValue ? historyFade : 0
+                    let top = headerMaxY - cell.frame.minY
+                    if top + topFade > 0.5 {
+                        clipTop = top
+                    }
                 }
 
-                let clipTop = headerMaxY - cell.frame.minY
-                if clipTop > 0.5 {
-                    let mask = cell.layer.mask ?? {
-                        let m = CALayer()
-                        m.backgroundColor = UIColor.black.cgColor
-                        cell.layer.mask = m
-                        return m
-                    }()
-                    mask.frame = CGRect(
-                        x: -60,
-                        y: clipTop,
-                        width: cell.bounds.width + 120,
-                        height: max(0, cell.bounds.height - clipTop + 40)
-                    )
-                } else {
-                    cell.layer.mask = nil
-                }
+                applyMask(
+                    to: cell,
+                    clipTop: clipTop,
+                    topFade: topFade,
+                    bottomEdge: bottomEdge - cell.frame.minY
+                )
             }
 
             CATransaction.commit()
+        }
+
+        /// Recorte superior (seco o difuminado) y fade inferior, en coordenadas de la celda.
+        private func applyMask(to view: UIView, clipTop: CGFloat?, topFade: CGFloat, bottomEdge: CGFloat?) {
+            let fade = Self.fadeHeight
+            let height = view.bounds.height
+            let needsBottom = bottomEdge.map { $0 - fade < height } ?? false
+            guard clipTop != nil || needsBottom else {
+                view.layer.mask = nil
+                return
+            }
+
+            let startY = clipTop ?? -40
+            let endY = max(startY + 1, height + 40)
+
+            var points: [CGFloat] = [startY, endY]
+            if let clipTop, topFade > 0 { points.append(clipTop + topFade) }
+            if needsBottom, let bottomEdge { points += [bottomEdge - fade, bottomEdge] }
+            points = points.filter { $0 >= startY && $0 <= endY }.sorted()
+
+            let colors: [CGColor] = points.map { y in
+                var alpha: CGFloat = 1
+                if let clipTop, topFade > 0 {
+                    alpha *= max(0, min(1, (y - clipTop) / topFade))
+                }
+                if needsBottom, let bottomEdge {
+                    alpha *= max(0, min(1, (bottomEdge - y) / fade))
+                }
+                return UIColor.black.withAlphaComponent(alpha).cgColor
+            }
+
+            let mask = (view.layer.mask as? CAGradientLayer) ?? {
+                let m = CAGradientLayer()
+                view.layer.mask = m
+                return m
+            }()
+            // Margen lateral amplio para no cortar la fila mientras se desliza para eliminar
+            mask.frame = CGRect(x: -view.bounds.width, y: startY, width: view.bounds.width * 3, height: endY - startY)
+            mask.colors = colors
+            mask.locations = points.map { NSNumber(value: Double(($0 - startY) / (endY - startY))) }
         }
 
         // MARK: Selection
@@ -955,13 +1112,15 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 draggingItem = item
                 draggingIndexPath = ip
                 lastProposedMoveIndexPath = ip
-                dragStartX = location.x
+                // X fija en el centro: la fila no se desplaza de lado
+                dragStartX = cv.bounds.midX
                 lastDragTouchInCV = location
 
+                draggingCell = cv.cellForItem(at: ip) as? QueueItemCell
                 parent.onReorderingChanged(true)
 
                 cv.beginInteractiveMovementForItem(at: ip)
-                if let cell = cv.cellForItem(at: ip) as? QueueItemCell {
+                if let cell = draggingCell {
                     cell.layer.mask = nil
                     cell.layer.zPosition = 200
                     cell.setDragHighlighted(true, animated: true)
@@ -1014,6 +1173,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             }
             isReordering = false
             draggingItem = nil
+            draggingCell = nil
             draggingIndexPath = nil
             lastProposedMoveIndexPath = nil
             parent.onReorderingChanged(false)
@@ -1103,6 +1263,12 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
         @objc private func autoScrollTick() {
             guard isReordering, let cv = collectionView else { return }
+
+            // Recorta en cada tick, haya o no auto-scroll
+            defer {
+                cv.layoutIfNeeded()
+                applyHeaderClipMasks()
+            }
 
             let visibleTop = cv.contentOffset.y + 100
             let visibleBottom = cv.contentOffset.y + cv.bounds.height - 56
