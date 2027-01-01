@@ -855,7 +855,7 @@ struct PlaylistDetailView: View {
                     play: { if let first = tracks.first { play(from: first) } },
                     shuffle: {
                         userStore.updatePlaylist(playlistID) { $0.lastPlayedAt = Date() }
-                        player.playShuffled(list: tracks, applyShuffleFilter: false, source: playlist?.name)
+                        player.playShuffled(list: tracks, applyShuffleFilter: false, source: playlist.name)
                     }
                 )
                 .padding(.top, 12)
