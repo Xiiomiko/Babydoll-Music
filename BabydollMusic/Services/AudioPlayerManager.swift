@@ -16,7 +16,26 @@ final class AudioPlayerManager: ObservableObject {
         didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
     }
     @Published private(set) var queue: [PlayableTrack] = [] {
-        didSet { Task { @MainActor [weak self] in self?.publishWidget() } }
+        didSet {
+            if queueItemIDs.count != queue.count {
+                reconcileQueueItemIDs()
+            }
+            Task { @MainActor [weak self] in self?.publishWidget() }
+        }
+    }
+    /// Identidad estable por ocurrencia de cada elemento en `queue` (evita colisiones con duplicados).
+    @Published private(set) var queueItemIDs: [UUID] = []
+
+    private func resetQueueItemIDs() {
+        queueItemIDs = queue.map { _ in UUID() }
+    }
+
+    private func reconcileQueueItemIDs() {
+        if queueItemIDs.count < queue.count {
+            queueItemIDs.append(contentsOf: (0..<(queue.count - queueItemIDs.count)).map { _ in UUID() })
+        } else if queueItemIDs.count > queue.count {
+            queueItemIDs.removeLast(queueItemIDs.count - queue.count)
+        }
     }
     var isReorderingQueue: Bool = false
     @Published private(set) var currentIndex: Int = 0 {
@@ -261,21 +280,25 @@ final class AudioPlayerManager: ObservableObject {
             let savedIndex = UserDefaults.standard.integer(forKey: lastIndexDefaultsKey)
             if savedQueue.indices.contains(savedIndex), savedQueue[savedIndex].id == savedTrack.id {
                 queue = savedQueue
+                resetQueueItemIDs()
                 originalQueue = savedQueue
                 currentIndex = savedIndex
             } else if let matchedIndex = savedQueue.firstIndex(where: { $0.id == savedTrack.id }) {
                 queue = savedQueue
+                resetQueueItemIDs()
                 originalQueue = savedQueue
                 currentIndex = matchedIndex
             } else {
                 var repaired = savedQueue
                 repaired.insert(savedTrack, at: 0)
                 queue = repaired
+                resetQueueItemIDs()
                 originalQueue = repaired
                 currentIndex = 0
             }
         } else {
             queue = [savedTrack]
+            resetQueueItemIDs()
             originalQueue = [savedTrack]
             currentIndex = 0
         }
@@ -979,16 +1002,19 @@ final class AudioPlayerManager: ObservableObject {
             var shuffled = filtered.filter { $0.id != track.id }.shuffled()
             shuffled.insert(track, at: 0)
             queue = shuffled
+            resetQueueItemIDs()
             currentIndex = 0
         } else {
             isShuffleEnabled = false
             if let found = baseList.firstIndex(where: { $0.id == track.id }) {
                 queue = baseList
+                resetQueueItemIDs()
                 currentIndex = found
             } else {
                 var next = baseList
                 next.insert(track, at: 0)
                 queue = next
+                resetQueueItemIDs()
                 currentIndex = 0
             }
         }
@@ -1008,6 +1034,7 @@ final class AudioPlayerManager: ObservableObject {
         isShuffleEnabled = true
         let filtered = applyShuffleFilter ? (userStore?.filterForShuffle(list) ?? list) : list
         queue = filtered.shuffled()
+        resetQueueItemIDs()
         currentIndex = 0
         loadAndPlayCurrent()
     }
@@ -1020,6 +1047,7 @@ final class AudioPlayerManager: ObservableObject {
         if let found = queue.firstIndex(where: { $0.id == curID }) {
             currentIndex = found
         } else if let cur = currentTrack {
+            queueItemIDs.insert(UUID(), at: 0)
             queue.insert(cur, at: 0)
             currentIndex = 0
         }
@@ -1046,6 +1074,7 @@ final class AudioPlayerManager: ObservableObject {
         originalQueue = shuffled
         isShuffleEnabled = false
         queue = shuffled
+        resetQueueItemIDs()
         currentIndex = 0
         loadAndPlayCurrent()
         fetchAndAppendArtistRadioIfNeeded(seedTrack: first, playNextImmediately: false)
@@ -1084,6 +1113,7 @@ final class AudioPlayerManager: ObservableObject {
                 return true
             }
             if !newTracks.isEmpty {
+                self.queueItemIDs.append(contentsOf: newTracks.map { _ in UUID() })
                 self.queue.append(contentsOf: newTracks)
                 if !self.isShuffleEnabled {
                     self.originalQueue.append(contentsOf: newTracks)
@@ -1113,6 +1143,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         syncCurrentIndex()
         let insertIndex = min(currentIndex + 1, queue.count)
+        queueItemIDs.insert(UUID(), at: min(insertIndex, queueItemIDs.count))
         queue.insert(track, at: insertIndex)
         if !isShuffleEnabled {
             originalQueue = queue
@@ -1129,6 +1160,7 @@ final class AudioPlayerManager: ObservableObject {
             play(track: track, in: [track])
             return
         }
+        queueItemIDs.append(UUID())
         queue.append(track)
         if !isShuffleEnabled {
             originalQueue = queue
@@ -1143,6 +1175,9 @@ final class AudioPlayerManager: ObservableObject {
         for index in offsets.sorted(by: >) {
             guard queue.indices.contains(index) else { continue }
             if index == currentIndex { continue }
+            if queueItemIDs.indices.contains(index) {
+                queueItemIDs.remove(at: index)
+            }
             let removed = queue.remove(at: index)
             if index < currentIndex { currentIndex -= 1 }
             if !isShuffleEnabled {
@@ -1158,6 +1193,9 @@ final class AudioPlayerManager: ObservableObject {
     func removeQueueItem(at index: Int) {
         syncCurrentIndex()
         guard queue.indices.contains(index), index != currentIndex else { return }
+        if queueItemIDs.indices.contains(index) {
+            queueItemIDs.remove(at: index)
+        }
         let removed = queue.remove(at: index)
         if index < currentIndex {
             currentIndex -= 1
@@ -1179,6 +1217,10 @@ final class AudioPlayerManager: ObservableObject {
         guard queue.indices.contains(source),
               queue.indices.contains(destination),
               source != destination else { return }
+        if queueItemIDs.indices.contains(source), destination <= queueItemIDs.count {
+            let movedID = queueItemIDs.remove(at: source)
+            queueItemIDs.insert(movedID, at: min(destination, queueItemIDs.count))
+        }
         let item = queue.remove(at: source)
         queue.insert(item, at: destination)
         if source == currentIndex {
@@ -1201,12 +1243,36 @@ final class AudioPlayerManager: ObservableObject {
     func clearUpcomingQueue() {
         syncCurrentIndex()
         guard currentIndex + 1 < queue.count else { return }
-        queue.removeSubrange((currentIndex + 1)..<queue.count)
+        let removeRange = (currentIndex + 1)..<queue.count
+        if queueItemIDs.count >= queue.count {
+            queueItemIDs.removeSubrange(removeRange)
+        }
+        queue.removeSubrange(removeRange)
         if !isShuffleEnabled {
             originalQueue = queue
         }
         preloadedNextTrackID = nil
         preloadedNextItem = nil
+        saveLastPlaybackState()
+    }
+
+    /// Elimina las canciones ya reproducidas de `queue` (0..<currentIndex) sin reiniciar la reproducción actual.
+    func clearHistory() {
+        syncCurrentIndex()
+        guard currentIndex > 0, currentIndex < queue.count else { return }
+        let dropCount = currentIndex
+        if queueItemIDs.count >= dropCount {
+            queueItemIDs.removeSubrange(0..<dropCount)
+        }
+        queue.removeSubrange(0..<dropCount)
+        currentIndex = 0
+        if !isShuffleEnabled {
+            originalQueue = queue
+        } else if let curID = currentTrack?.id,
+                  let origIdx = originalQueue.firstIndex(where: { $0.id == curID }),
+                  origIdx > 0 {
+            originalQueue.removeSubrange(0..<origIdx)
+        }
         saveLastPlaybackState()
     }
 
@@ -1355,16 +1421,19 @@ final class AudioPlayerManager: ObservableObject {
             var rest = filtered.filter { $0.id != current.id }.shuffled()
             rest.insert(current, at: 0)
             queue = rest
+            resetQueueItemIDs()
             currentIndex = 0
         } else {
             let base = originalQueue.isEmpty ? queue : originalQueue
             if let found = base.firstIndex(where: { $0.id == current.id }) {
                 queue = base
+                resetQueueItemIDs()
                 currentIndex = found
             } else {
                 var next = base
                 next.insert(current, at: 0)
                 queue = next
+                resetQueueItemIDs()
                 currentIndex = 0
             }
         }
