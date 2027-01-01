@@ -678,6 +678,8 @@ private struct LegacyDismissDragModifier<G: Gesture>: ViewModifier {
 private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecognizerDelegate {
     weak var attachedRecognizer: UIGestureRecognizer?
     var isScrollMode: Bool = false
+    var isQueueMode: Bool = false
+    var isReorderingQueue: Bool = false
     var isSliderDragging: Bool = false
 
     private func isInsideScrubber(_ view: UIView?) -> Bool {
@@ -704,7 +706,7 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if isSliderDragging { return false }
+        if isSliderDragging || isReorderingQueue { return false }
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         let location = pan.location(in: pan.view)
         if let hit = pan.view?.hitTest(location, with: nil), isInsideScrubber(hit) {
@@ -717,7 +719,16 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
         if velocity.y < -10 {
             return false
         }
-        if isScrollMode, let sv = enclosingScrollView(for: pan.view, in: pan.view, point: location) {
+        // En modo Cola, cualquier toque dentro de la lista (cola o historial) nunca cierra el reproductor:
+        // permite deslizar hacia abajo desde arriba para revelar el Historial sin bajar toda la pantalla.
+        if isQueueMode {
+            if enclosingScrollView(for: pan.view, in: pan.view, point: location) != nil {
+                return false
+            }
+            if location.y > 140 {
+                return false
+            }
+        } else if isScrollMode, let sv = enclosingScrollView(for: pan.view, in: pan.view, point: location) {
             let atTop = sv.contentOffset.y <= -sv.adjustedContentInset.top + 2.0
             if !atTop {
                 return false
@@ -734,6 +745,7 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
             return false
         }
         if let sv = otherGestureRecognizer.view as? UIScrollView {
+            if isQueueMode { return true }
             let atTop = sv.contentOffset.y <= -sv.adjustedContentInset.top + 2.0
             return !atTop
         }
@@ -743,13 +755,15 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if isReorderingQueue { return false }
         if otherGestureRecognizer is ImmediateScrubberGestureRecognizer || isInsideScrubber(otherGestureRecognizer.view) {
             return false
         }
         if let sv = otherGestureRecognizer.view as? UIScrollView {
+            if isQueueMode { return false }
             return sv.contentOffset.y <= -sv.adjustedContentInset.top + 2.0
         }
-        return true
+        return !isQueueMode
     }
 }
 
@@ -843,6 +857,8 @@ private final class PopupInteractionAnchorView: UIView {
 private struct PopupInteractionGestureBridge: UIViewRepresentable {
     var isPresented: Bool
     var isScrollMode: Bool
+    var isQueueMode: Bool
+    var isReorderingQueue: Bool
     var isSliderDragging: Bool
 
     func makeCoordinator() -> PopupInteractionGestureCoordinator {
@@ -852,12 +868,16 @@ private struct PopupInteractionGestureBridge: UIViewRepresentable {
     func makeUIView(context: Context) -> PopupInteractionAnchorView {
         let v = PopupInteractionAnchorView(coordinator: context.coordinator)
         context.coordinator.isScrollMode = isScrollMode
+        context.coordinator.isQueueMode = isQueueMode
+        context.coordinator.isReorderingQueue = isReorderingQueue
         context.coordinator.isSliderDragging = isSliderDragging
         return v
     }
 
     func updateUIView(_ uiView: PopupInteractionAnchorView, context: Context) {
         context.coordinator.isScrollMode = isScrollMode
+        context.coordinator.isQueueMode = isQueueMode
+        context.coordinator.isReorderingQueue = isReorderingQueue
         context.coordinator.isSliderDragging = isSliderDragging
         uiView.attachIfNeeded()
         if isPresented {
@@ -1608,6 +1628,8 @@ struct NowPlayingView: View {
                         PopupInteractionGestureBridge(
                             isPresented: isPresented,
                             isScrollMode: showQueue || showLyrics,
+                            isQueueMode: showQueue,
+                            isReorderingQueue: draggingEntryID != nil,
                             isSliderDragging: isDragging || isDraggingVol
                         )
                     )
@@ -2194,7 +2216,7 @@ struct NowPlayingView: View {
     }
 
     private func handleQueueScrollOffset(_ offset: CGFloat) {
-        guard showQueue, !isDismissDragging else { return }
+        guard showQueue, !isDismissDragging, draggingEntryID == nil else { return }
         if offset < -20 && !queueHeaderCollapsed {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
                 queueHeaderCollapsed = true
@@ -2258,7 +2280,8 @@ struct NowPlayingView: View {
                                         .foregroundStyle(.white)
                                     Image(systemName: "chevron.down")
                                         .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.65))
+                                        .foregroundStyle(Color.white.opacity(cal.artistOpacity))
+                                        .blendMode(cal.textBlend.blendMode)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -2275,7 +2298,7 @@ struct NowPlayingView: View {
                                 } label: {
                                     Text(userStore.t("Borrar", "Clear", "Limpar"))
                                         .font(.system(size: 15.5, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.72))
+                                        .foregroundStyle(Color.white.opacity(cal.artistOpacity))
                                         .blendMode(cal.textBlend.blendMode)
                                 }
                                 .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
@@ -2287,7 +2310,7 @@ struct NowPlayingView: View {
                     if historyItems.isEmpty {
                         Text(userStore.t("Sin historial reciente", "No recent history", "Sem histórico recente"))
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(Color.white.opacity(cal.artistOpacity))
                             .blendMode(cal.textBlend.blendMode)
                             .padding(.horizontal, 26)
                             .padding(.vertical, 10)
@@ -2305,7 +2328,7 @@ struct NowPlayingView: View {
                                             HStack(spacing: 4) {
                                                 Text(hTrack.title)
                                                     .font(.system(size: 15, weight: .medium))
-                                                    .foregroundStyle(.white.opacity(0.92))
+                                                    .foregroundStyle(Color.white.opacity(cal.titleOpacity))
                                                     .blendMode(cal.textBlend.blendMode)
                                                     .lineLimit(1)
                                                 if hTrack.isExplicit == true {
@@ -2314,7 +2337,7 @@ struct NowPlayingView: View {
                                             }
                                             Text(hTrack.artist)
                                                 .font(.system(size: 13))
-                                                .foregroundStyle(.white.opacity(cal.queueSubtitleOpacity))
+                                                .foregroundStyle(Color.white.opacity(cal.artistOpacity))
                                                 .blendMode(cal.textBlend.blendMode)
                                                 .lineLimit(1)
                                         }
@@ -2346,23 +2369,6 @@ struct NowPlayingView: View {
                                 histProxy.scrollTo(lastID, anchor: .bottom)
                             }
                         }
-                        }
-                        .mask {
-                            VStack(spacing: 0) {
-                                LinearGradient(
-                                    colors: [.clear, .white],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: 14)
-                                Rectangle().fill(Color.white)
-                                LinearGradient(
-                                    colors: [.white, .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: 14)
-                            }
                         }
                     }
                 }
@@ -2497,17 +2503,6 @@ struct NowPlayingView: View {
             .frame(height: queueHeaderCollapsed ? 0 : nil)
             .opacity(queueHeaderCollapsed ? 0 : 1)
             .clipped()
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [.clear, .white],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: queueHeaderCollapsed ? 18 : 6)
-                    Rectangle().fill(Color.white)
-                }
-            }
             .allowsHitTesting(!queueHeaderCollapsed)
             .modifier(GlobalFrameReader { frame in miniHeaderBottom = frame.maxY })
 
@@ -2573,8 +2568,8 @@ struct NowPlayingView: View {
                     if !track.artist.isEmpty {
                         Text(userStore.t("De \(track.artist)", "From \(track.artist)", "De \(track.artist)"))
                             .font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.56))
-                            .blendMode(.plusLighter)
+                            .foregroundStyle(Color.white.opacity(cal.artistOpacity))
+                            .blendMode(cal.textBlend.blendMode)
                             .lineLimit(1)
                     }
                 }
@@ -2588,7 +2583,7 @@ struct NowPlayingView: View {
                     } label: {
                         Text(userStore.t("Limpiar", "Clear", "Limpar"))
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.82))
+                            .foregroundStyle(Color.white.opacity(cal.artistOpacity))
                             .blendMode(cal.textBlend.blendMode)
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
@@ -2619,40 +2614,140 @@ struct NowPlayingView: View {
                             let idx = entry.index
                             let qTrack = entry.track
                             let isCurrent = idx == player.currentIndex && qTrack.id == track.id
-                            HStack(spacing: 12) {
-                                CachedCoverImage(url: qTrack.thumbURL ?? qTrack.coverURL, cornerRadius: 6)
-                                    .frame(width: qTrack.isMusicVideo ? 82 : 46, height: 46)
-                                    .clipped()
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            HStack(spacing: 4) {
+                                // Zona izquierda: toque para reproducir y menú contextual (separada del handle de arrastre)
+                                HStack(spacing: 12) {
+                                    CachedCoverImage(url: qTrack.thumbURL ?? qTrack.coverURL, cornerRadius: 6)
+                                        .frame(width: qTrack.isMusicVideo ? 82 : 46, height: 46)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 4) {
-                                        Text(qTrack.title)
-                                            .font(.system(size: 15, weight: isCurrent ? .bold : .medium))
-                                            .foregroundStyle(isCurrent ? Color.white : .white.opacity(0.92))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 4) {
+                                            Text(qTrack.title)
+                                                .font(.system(size: 15, weight: isCurrent ? .bold : .medium))
+                                                .foregroundStyle(Color.white.opacity(cal.titleOpacity))
+                                                .blendMode(cal.textBlend.blendMode)
+                                                .lineLimit(1)
+                                            if qTrack.isExplicit == true {
+                                                ExplicitBadge(useVibrancy: cal.textBlend.blendMode == .plusLighter)
+                                            }
+                                        }
+                                        Text(qTrack.artist)
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(Color.white.opacity(cal.artistOpacity))
                                             .blendMode(cal.textBlend.blendMode)
                                             .lineLimit(1)
-                                        if qTrack.isExplicit == true {
-                                            ExplicitBadge(useVibrancy: cal.textBlend.blendMode == .plusLighter)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    guard draggingEntryID == nil else { return }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                        player.jumpToQueueIndex(idx)
+                                    }
+                                }
+                                .contextMenu {
+                                    Button {
+                                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                            player.jumpToQueueIndex(idx)
+                                        }
+                                    } label: {
+                                        Label(userStore.t("Reproducir ahora", "Play Now", "Tocar agora"), systemImage: "play.fill")
+                                    }
+
+                                    if idx > 0 {
+                                        Button {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                                player.moveQueueItem(from: idx, to: idx - 1)
+                                            }
+                                        } label: {
+                                            Label(userStore.t("Subir en cola", "Move Up", "Subir na fila"), systemImage: "arrow.up")
                                         }
                                     }
-                                    Text(qTrack.artist)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.56))
-                                        .blendMode(.plusLighter)
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                                // Handle fijo dentro de la fila: sin desfase ni iconos flotantes
+                                    if idx + 1 < player.queue.count {
+                                        Button {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                                player.moveQueueItem(from: idx, to: idx + 1)
+                                            }
+                                        } label: {
+                                            Label(userStore.t("Bajar en cola", "Move Down", "Descer na fila"), systemImage: "arrow.down")
+                                        }
+                                    }
+
+                                    Button {
+                                        userStore.toggleFavorite(qTrack.id)
+                                    } label: {
+                                        Label(
+                                            userStore.isFavorite(qTrack.id)
+                                                ? userStore.t("Quitar de favoritas", "Remove Favorite", "Remover favorita")
+                                                : userStore.t("Agregar a favoritas", "Add to Favorites", "Adicionar às favoritas"),
+                                            systemImage: userStore.isFavorite(qTrack.id) ? "star.fill" : "star"
+                                        )
+                                    }
+
+                                    if qTrack.code == "yt" {
+                                        Button {
+                                            YouTubeDirectDownloader.shared.downloadAndShare(track: qTrack)
+                                        } label: {
+                                            Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
+                                        }
+                                    } else if (qTrack.downloadURL ?? qTrack.streamURL) != nil {
+                                        Button {
+                                            YouTubeDirectDownloader.shared.downloadBabydollTrack(qTrack)
+                                        } label: {
+                                            Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
+                                        }
+                                    }
+
+                                    let isHidden = userStore.isTrackIDNotRecommended(qTrack.id)
+                                    Button {
+                                        userStore.toggleNotRecommendedTrack(qTrack)
+                                    } label: {
+                                        Label(
+                                            isHidden
+                                                ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                                                : userStore.t("Sugerir menos", "Suggest Less", "Sugerir menos"),
+                                            systemImage: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
+                                        )
+                                    }
+
+                                    if !isCurrent {
+                                        Divider()
+
+                                        Button(role: .destructive) {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                                                player.removeQueueItem(at: idx)
+                                            }
+                                        } label: {
+                                            Label {
+                                                Text(userStore.t("Eliminar de la cola", "Remove from Queue", "Remover da fila"))
+                                            } icon: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 14, weight: .medium))
+                                            }
+                                            .foregroundStyle(.red)
+                                        }
+                                        .tint(.red)
+                                    }
+                                }
+                                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                                // Handle fijo fuera de contextMenu: arrastra inmediato sin abrir menú ni vibrar
                                 Image(systemName: "line.3.horizontal")
                                     .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(.white.opacity(draggingEntryID == entry.id ? 0.85 : 0.45))
-                                    .blendMode(.plusLighter)
-                                    .frame(width: 38, height: 42)
+                                    .foregroundStyle(Color.white.opacity(draggingEntryID == entry.id ? 0.92 : cal.artistOpacity))
+                                    .blendMode(cal.iconsBlend.blendMode)
+                                    .frame(width: 44, height: 50)
                                     .contentShape(Rectangle())
                                     .highPriorityGesture(
-                                        DragGesture(minimumDistance: 2, coordinateSpace: .named("bmQueueScroll"))
+                                        DragGesture(minimumDistance: 0, coordinateSpace: .named("bmQueueScroll"))
                                             .onChanged { value in
                                                 if draggingEntryID != entry.id {
                                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2668,7 +2763,7 @@ struct NowPlayingView: View {
 
                                                 if targetSteps != dragAccumulatedSteps {
                                                     let delta = targetSteps > dragAccumulatedSteps ? 1 : -1
-                                                    let curIdx = player.queue.firstIndex(where: { $0.id == qTrack.id }) ?? idx
+                                                    let curIdx = queueEntries.first(where: { $0.id == entry.id })?.index ?? idx
                                                     let destIdx = curIdx + delta
                                                     let minDest = player.currentIndex + 1
                                                     let maxDest = player.queue.count - 1
@@ -2704,103 +2799,6 @@ struct NowPlayingView: View {
                             }
                             .offset(y: draggingEntryID == entry.id ? dragRowOffsetY : 0)
                             .zIndex(draggingEntryID == entry.id ? 10 : 0)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                    player.jumpToQueueIndex(idx)
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                        player.jumpToQueueIndex(idx)
-                                    }
-                                } label: {
-                                    Label(userStore.t("Reproducir ahora", "Play Now", "Tocar agora"), systemImage: "play.fill")
-                                }
-
-                                if idx > 0 {
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                            player.moveQueueItem(from: idx, to: idx - 1)
-                                        }
-                                    } label: {
-                                        Label(userStore.t("Subir en cola", "Move Up", "Subir na fila"), systemImage: "arrow.up")
-                                    }
-                                }
-
-                                if idx + 1 < player.queue.count {
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                            player.moveQueueItem(from: idx, to: idx + 1)
-                                        }
-                                    } label: {
-                                        Label(userStore.t("Bajar en cola", "Move Down", "Descer na fila"), systemImage: "arrow.down")
-                                    }
-                                }
-
-                                Button {
-                                    userStore.toggleFavorite(qTrack.id)
-                                } label: {
-                                    Label(
-                                        userStore.isFavorite(qTrack.id)
-                                            ? userStore.t("Quitar de favoritas", "Remove Favorite", "Remover favorita")
-                                            : userStore.t("Agregar a favoritas", "Add to Favorites", "Adicionar às favoritas"),
-                                        systemImage: userStore.isFavorite(qTrack.id) ? "star.fill" : "star"
-                                    )
-                                }
-
-                                if qTrack.code == "yt" {
-                                    Button {
-                                        YouTubeDirectDownloader.shared.downloadAndShare(track: qTrack)
-                                    } label: {
-                                        Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
-                                    }
-                                } else if (qTrack.downloadURL ?? qTrack.streamURL) != nil {
-                                    Button {
-                                        YouTubeDirectDownloader.shared.downloadBabydollTrack(qTrack)
-                                    } label: {
-                                        Label(userStore.t("Descargar", "Download", "Baixar"), systemImage: "arrow.down.circle")
-                                    }
-                                }
-
-                                let isHidden = userStore.isTrackIDNotRecommended(qTrack.id)
-                                Button {
-                                    userStore.toggleNotRecommendedTrack(qTrack)
-                                } label: {
-                                    Label(
-                                        isHidden
-                                            ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
-                                            : userStore.t("Sugerir menos", "Suggest Less", "Sugerir menos"),
-                                        systemImage: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown"
-                                    )
-                                }
-
-                                if !isCurrent {
-                                    Divider()
-
-                                    Button(role: .destructive) {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
-                                            player.removeQueueItem(at: idx)
-                                        }
-                                    } label: {
-                                        Label {
-                                            Text(userStore.t("Eliminar de la cola", "Remove from Queue", "Remover da fila"))
-                                        } icon: {
-                                            Image(systemName: "trash")
-                                                .font(.system(size: 14, weight: .medium))
-                                        }
-                                        .foregroundStyle(.red)
-                                    }
-                                    .tint(.red)
-                                }
-                            }
-                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .contentShape(.dragPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                             .scrollTransition(.interactive, axis: .vertical) { content, phase in
                                 let amount = min(abs(phase.value), 1.0)
@@ -2826,29 +2824,8 @@ struct NowPlayingView: View {
                         handleQueueScrollOffset(offset)
                     }
                 }
-                .scrollDisabled(!showQueue)
+                .scrollDisabled(!showQueue || draggingEntryID != nil)
                 .clipped()
-                .mask {
-                    VStack(spacing: 0) {
-                        LinearGradient(
-                            colors: [.clear, .white],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: max(0, cal.queueEdgeFeatherHeight))
-                        Rectangle()
-                            .fill(Color.white)
-                        LinearGradient(
-                            colors: [.white, .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: max(0, cal.queueEdgeFeatherHeight))
-                    }
-                }
-                .overlayPreferenceValue(QueueIconKey.self) { icons in
-                    queueIconLayer(icons)
-                }
                 .onChange(of: showQueue) { _, showing in
                     if showing, let targetID = queueEntries.first(where: { $0.index == player.currentIndex })?.id {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
