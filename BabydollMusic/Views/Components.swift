@@ -2066,7 +2066,9 @@ struct TrackRowView: View {
                         .frame(width: 12, alignment: .center)
 
                     CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
-                        .frame(width: 48, height: 48)
+                        .frame(width: track.isMusicVideo ? 86 : 48, height: 48)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
             } else if let indexNumber {
                 HStack(spacing: 4) {

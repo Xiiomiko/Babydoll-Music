@@ -925,6 +925,7 @@ struct NowPlayingView: View {
     @State private var lyricsTranslationToggleTick = 0
     @State private var bottomControlsHeight: CGFloat = 290
     @State private var draggingEntryID: String?
+    @State private var lastQueueSwapTime: Date = .distantPast
     @State private var isDismissDragging = false
     @State private var trackForPlaylist: PlayableTrack?
     @State private var volLowPopCount = 0
@@ -1495,12 +1496,16 @@ struct NowPlayingView: View {
                                 Group {
                                     if lyricsShowTranslation && !lyricsIsTranslating {
                                         if #available(iOS 26.0, *) {
-                                            Image(systemName: "translate")
-                                                .font(.system(size: 17, weight: .semibold))
-                                                .foregroundStyle(Color.black.opacity(0.85))
-                                                .frame(width: 42, height: 42)
-                                                .background(Circle().fill(Color.white.opacity(0.90)))
-                                                .glassEffect(.clear.interactive(), in: Circle())
+                                            ZStack {
+                                                Circle()
+                                                    .fill(Color.white.opacity(0.86))
+                                                Image(systemName: "translate")
+                                                    .font(.system(size: 17, weight: .semibold))
+                                                    .blendMode(.destinationOut)
+                                            }
+                                            .compositingGroup()
+                                            .frame(width: 42, height: 42)
+                                            .glassEffect(.clear.interactive(), in: Circle())
                                         } else {
                                             ZStack {
                                                 Circle()
@@ -1880,7 +1885,7 @@ struct NowPlayingView: View {
             .onChanged { value in
                 guard !isDragging, !isDraggingVol else { return }
                 // En cola solo desde la barra superior (grabber/mini cabecera) para permitir deslizar y revelar el Historial
-                let topLimit: CGFloat = showQueue ? 95 : 200
+                let topLimit: CGFloat = showQueue ? 38 : 200
                 guard (!showQueue && !showLyrics) || value.startLocation.y < topLimit else { return }
                 if !isDismissDragging {
                     guard value.translation.height > 8,
@@ -2228,7 +2233,7 @@ struct NowPlayingView: View {
                 result.append(t)
             }
         }
-        return Array(result.prefix(24))
+        return Array(result.prefix(24).reversed())
     }
 
     private func queueSection(track: PlayableTrack) -> some View {
@@ -2239,9 +2244,22 @@ struct NowPlayingView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(spacing: 8) {
                         HStack {
-                            Text(userStore.t("Historial", "History", "Histórico"))
-                                .font(.system(size: 17, weight: .bold))
-                                .foregroundStyle(.white)
+                            Button {
+                                UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    showQueueHistory = false
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(userStore.t("Historial", "History", "Histórico"))
+                                        .font(.system(size: 17, weight: .bold))
+                                        .foregroundStyle(.white)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                            }
+                            .buttonStyle(.plain)
                             Spacer()
                             if !historyItems.isEmpty {
                                 Button {
@@ -2272,12 +2290,15 @@ struct NowPlayingView: View {
                             .padding(.horizontal, 26)
                             .padding(.vertical, 10)
                     } else {
+                        ScrollViewReader { histProxy in
                         ScrollView(showsIndicators: false) {
                             LazyVStack(spacing: 4) {
                                 ForEach(historyItems) { hTrack in
                                     HStack(spacing: 12) {
-                                        CachedCoverImage(url: hTrack.thumbURL ?? hTrack.coverURL, cornerRadius: 7)
-                                            .frame(width: 46, height: 46)
+                                        CachedCoverImage(url: hTrack.thumbURL ?? hTrack.coverURL, cornerRadius: 6)
+                                            .frame(width: hTrack.isMusicVideo ? 82 : 46, height: 46)
+                                            .clipped()
+                                            .clipShape(RoundedRectangle(cornerRadius: hTrack.isMusicVideo ? 6 : 7, style: .continuous))
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 4) {
                                                 Text(hTrack.title)
@@ -2316,7 +2337,14 @@ struct NowPlayingView: View {
                             .padding(.top, 4)
                             .padding(.bottom, 6)
                         }
-                        .frame(maxHeight: 210)
+                        .frame(maxHeight: .infinity)
+                        .clipped()
+                        .onAppear {
+                            if let lastID = historyItems.last?.id {
+                                histProxy.scrollTo(lastID, anchor: .bottom)
+                            }
+                        }
+                        }
                         .mask {
                             VStack(spacing: 0) {
                                 LinearGradient(
@@ -2337,15 +2365,19 @@ struct NowPlayingView: View {
                     }
                 }
                 .padding(.top, 2)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
+            if !showQueueHistory {
             // Compact mini header (collapses smoothly when scrolling down into Up Next)
             HStack(spacing: 12) {
                 Group {
                     if showQueueHistory {
                         CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
-                            .frame(width: 56, height: 56)
+                            .frame(width: track.isMusicVideo ? 86 : 56, height: track.isMusicVideo ? 48 : 56)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     } else {
                         Color.clear
                             .frame(width: 56, height: 56)
@@ -2539,8 +2571,8 @@ struct NowPlayingView: View {
                     if !track.artist.isEmpty {
                         Text(userStore.t("De \(track.artist)", "From \(track.artist)", "De \(track.artist)"))
                             .font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.62))
-                            .blendMode(cal.textBlend.blendMode)
+                            .foregroundStyle(.white.opacity(0.56))
+                            .blendMode(.plusLighter)
                             .lineLimit(1)
                     }
                 }
@@ -2559,7 +2591,7 @@ struct NowPlayingView: View {
                     }
                     .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.90))
                 }
-                Text("\(player.queue.count)")
+                Text("\(max(0, player.queue.count - player.currentIndex - 1))")
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.6))
                     .blendMode(cal.textBlend.blendMode)
@@ -2585,13 +2617,15 @@ struct NowPlayingView: View {
                     }
                     .frame(height: 0)
                     LazyVStack(spacing: 4) {
-                        ForEach(queueEntries) { entry in
+                        ForEach(queueEntries.filter { $0.index > player.currentIndex }) { entry in
                             let idx = entry.index
                             let qTrack = entry.track
                             let isCurrent = idx == player.currentIndex && qTrack.id == track.id
                             HStack(spacing: 12) {
                                 CachedCoverImage(url: qTrack.thumbURL ?? qTrack.coverURL, cornerRadius: 6)
-                                    .frame(width: 46, height: 46)
+                                    .frame(width: qTrack.isMusicVideo ? 82 : 46, height: 46)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 4) {
@@ -2641,13 +2675,10 @@ struct NowPlayingView: View {
                             .background {
                                 let isDragging = draggingEntryID == entry.id
                                 if isDragging {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Color.white.opacity(0.15))
+                                    Rectangle()
+                                        .fill(Color.white.opacity(0.14))
                                         .blendMode(.plusLighter)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                        )
+                                        .padding(.horizontal, -18)
                                 } else if isCurrent {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .fill(Color.white.opacity(cal.queueRowActiveBg))
@@ -2843,6 +2874,7 @@ struct NowPlayingView: View {
             .scaleEffect(queueStaggerIn ? 1 : 0.985)
             .offset(y: queueStaggerIn ? 0 : 20)
             .animation(.timingCurve(0.24, 1.02, 0.36, 1.0, duration: 0.36).delay(queueStaggerIn ? 0.09 : 0), value: queueStaggerIn)
+            } // end if !showQueueHistory
         }
         .padding(.bottom, 12)
     }
@@ -2854,8 +2886,10 @@ struct NowPlayingView: View {
               let from = entries.first(where: { $0.id == dragID }),
               let to = entries.first(where: { $0.id == targetID }),
               from.track.id != to.track.id else { return }
-        UISelectionFeedbackGenerator().selectionChanged()
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+        let now = Date()
+        guard now.timeIntervalSince(lastQueueSwapTime) >= 0.14 else { return }
+        lastQueueSwapTime = now
+        withAnimation(.easeOut(duration: 0.18)) {
             player.moveQueueItem(from: from.index, to: to.index)
         }
     }

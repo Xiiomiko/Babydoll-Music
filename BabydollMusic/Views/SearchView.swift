@@ -773,9 +773,44 @@ struct SearchView: View {
             // Unified Apple Music-style flat list with identical row geometry & typography across
             // artists, albums, and songs. Filter pills only appear after pressing Enter/Search.
             List {
+                // Filter pills inside the List so there is no permanent .bar fog and the blue pill stays crisp;
+                // nativeTopEdge() blur only appears once the user starts scrolling (matches Biblioteca).
+                if ytHasSubmittedSearch {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(SearchFilterTab.allCases) { tab in
+                                let isSelected = ytFilterTab == tab
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        ytFilterTab = tab
+                                    }
+                                } label: {
+                                    Text(filterTabTitle(tab))
+                                        .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            Capsule(style: .continuous)
+                                                .fill(isSelected ? Color.blue : Color.clear)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 8)
+                    }
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+
                 // Live magnifying-glass suggestions while typing (matches Apple Music)
                 if !ytHasSubmittedSearch && !ytSuggestions.isEmpty {
-                    ForEach(ytSuggestions, id: \.self) { suggestion in
+                    ForEach(Array(ytSuggestions.enumerated()), id: \.element) { index, suggestion in
                         Button {
                             suppressNextSubmitReset = true
                             ytHasSubmittedSearch = true
@@ -800,6 +835,7 @@ struct SearchView: View {
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(Color.clear)
+                        .listRowSeparator(index == 0 ? .hidden : .visible, edges: .top)
                         .alignmentGuide(.listRowSeparatorLeading) { _ in 36 }
                     }
                 }
@@ -895,37 +931,6 @@ struct SearchView: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
             .nativeTopEdge()
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if ytHasSubmittedSearch {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(SearchFilterTab.allCases) { tab in
-                                let isSelected = ytFilterTab == tab
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        ytFilterTab = tab
-                                    }
-                                } label: {
-                                    Text(filterTabTitle(tab))
-                                        .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                                        .foregroundStyle(isSelected ? Color.white : Color.primary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            Capsule(style: .continuous)
-                                                .fill(isSelected ? Color.blue : Color.clear)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                    }
-                    .background(.bar)
-                }
-            }
             .trackDockScroll()
         }
     }

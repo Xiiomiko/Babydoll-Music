@@ -209,7 +209,7 @@ struct DetailView: View {
                         VStack(spacing: 12) {
                             ZStack(alignment: .bottomTrailing) {
                                 Text(descriptionText)
-                                    .font(.system(size: 14, weight: .regular))
+                                    .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(.white.opacity(0.38))
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
