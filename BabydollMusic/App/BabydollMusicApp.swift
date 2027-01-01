@@ -60,6 +60,8 @@ struct BabydollMusicApp: App {
         }
     }
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
         WindowGroup {
             RootTabView()
@@ -69,12 +71,22 @@ struct BabydollMusicApp: App {
                 .preferredColorScheme(userStore.theme.colorScheme)
                 .tint(.primary)
                 .onAppear {
-                    player.configure(userStore: userStore)
+                    player.configure(userStore: userStore, catalogService: catalogService)
                     userStore.refreshShuffleTree(from: catalogService)
                     Task {
                         await catalogService.loadCatalog(forceRefresh: false)
-                        userStore.refreshShuffleTree(from: catalogService)
                     }
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active else { return }
+                    let isStale = catalogService.lastUpdated.map { Date().timeIntervalSince($0) > 15 * 60 } ?? true
+                    guard isStale else { return }
+                    Task {
+                        await catalogService.loadCatalog(forceRefresh: false)
+                    }
+                }
+                .onChange(of: catalogService.lastUpdated) { _, _ in
+                    userStore.refreshShuffleTree(from: catalogService)
                 }
                 .onOpenURL { url in
                     handleDeepLink(url)

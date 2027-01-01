@@ -222,6 +222,30 @@ final class AudioPlayerManager: ObservableObject {
     private let lastQueueDefaultsKey = "bm.lastQueue.v1"
     private let lastIndexDefaultsKey = "bm.lastIndex.v1"
     private let lastVideoModeDefaultsKey = "bm.lastVideoMode.v1"
+    private let lastShuffleDefaultsKey = "bm.lastShuffle.v1"
+    private let lastRepeatModeDefaultsKey = "bm.lastRepeatMode.v1"
+
+    private struct PersistedPlaybackState: Codable {
+        let track: PlayableTrack
+        let queue: [PlayableTrack]
+        let originalQueue: [PlayableTrack]?
+        let currentIndex: Int
+        let isVideoModeActive: Bool
+        let isShuffleEnabled: Bool
+        let repeatModeRawValue: String
+    }
+
+    private let playbackStateSaveQueue = DispatchQueue(label: "com.babydollmusic.playback-state-save", qos: .utility)
+    private var playbackSaveGeneration: Int = 0
+    private var lastWrittenSaveGeneration: Int = 0
+
+    private static var playbackStateFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("BabydollMusic", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("last_playback_state.json")
+    }
 
     init() {
         configureAudioSession()
@@ -236,28 +260,90 @@ final class AudioPlayerManager: ObservableObject {
 
     private func saveLastPlaybackState() {
         guard let track = currentTrack else { return }
-        let encoder = JSONEncoder()
-        if let trackData = try? encoder.encode(track) {
-            UserDefaults.standard.set(trackData, forKey: lastTrackDefaultsKey)
-        }
         UserDefaults.standard.set(isVideoModeActive, forKey: lastVideoModeDefaultsKey)
-        // Save a compact slice of the queue around currentIndex so Next/Prev work immediately after launch
-        let maxSaved = 60
-        let half = maxSaved / 2
-        let start = max(0, currentIndex - half)
-        let end = min(queue.count, start + maxSaved)
-        if start < end {
-            let slice = Array(queue[start..<end])
-            let adjustedIndex = currentIndex - start
-            if let queueData = try? encoder.encode(slice) {
-                UserDefaults.standard.set(queueData, forKey: lastQueueDefaultsKey)
-                UserDefaults.standard.set(adjustedIndex, forKey: lastIndexDefaultsKey)
-            }
+        UserDefaults.standard.set(isShuffleEnabled, forKey: lastShuffleDefaultsKey)
+        UserDefaults.standard.set(repeatMode.rawValue, forKey: lastRepeatModeDefaultsKey)
+
+        playbackSaveGeneration += 1
+        let generation = playbackSaveGeneration
+        let snapshot = PersistedPlaybackState(
+            track: track,
+            queue: queue,
+            originalQueue: isShuffleEnabled ? originalQueue : nil,
+            currentIndex: currentIndex,
+            isVideoModeActive: isVideoModeActive,
+            isShuffleEnabled: isShuffleEnabled,
+            repeatModeRawValue: repeatMode.rawValue
+        )
+        let fileURL = Self.playbackStateFileURL
+        playbackStateSaveQueue.async {
+            // Al correr en una cola serial, `lastWrittenSaveGeneration` solo se lee/escribe aquí
+            // sin bloquear nunca el hilo principal.
+            guard generation >= self.lastWrittenSaveGeneration else { return }
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            self.lastWrittenSaveGeneration = generation
+            try? data.write(to: fileURL, options: .atomic)
         }
     }
 
     private func restoreLastPlaybackState() {
         let decoder = JSONDecoder()
+
+        // Restaura shuffle y repetir guardados
+        if UserDefaults.standard.object(forKey: lastShuffleDefaultsKey) != nil {
+            isShuffleEnabled = UserDefaults.standard.bool(forKey: lastShuffleDefaultsKey)
+        }
+        if let rawRepeat = UserDefaults.standard.string(forKey: lastRepeatModeDefaultsKey),
+           let savedRepeat = RepeatMode(rawValue: rawRepeat) {
+            repeatMode = savedRepeat
+        }
+
+        // 1. Formato nuevo en Application Support (cola completa + originalQueue si shuffle)
+        let fileURL = Self.playbackStateFileURL
+        if let fileData = try? Data(contentsOf: fileURL),
+           let state = try? decoder.decode(PersistedPlaybackState.self, from: fileData) {
+            currentTrack = state.track
+            duration = state.track.duration
+            artworkTrackID = state.track.id
+            isShuffleEnabled = state.isShuffleEnabled
+            if let mode = RepeatMode(rawValue: state.repeatModeRawValue) {
+                repeatMode = mode
+            }
+            if state.track.isMusicVideo {
+                isVideoModeActive = state.isVideoModeActive
+                needsReload = true
+            }
+
+            let savedQueue = state.queue
+            if !savedQueue.isEmpty {
+                if savedQueue.indices.contains(state.currentIndex), savedQueue[state.currentIndex].id == state.track.id {
+                    queue = savedQueue
+                    currentIndex = state.currentIndex
+                } else if let matchedIndex = savedQueue.firstIndex(where: { $0.id == state.track.id }) {
+                    queue = savedQueue
+                    currentIndex = matchedIndex
+                } else {
+                    var repaired = savedQueue
+                    repaired.insert(state.track, at: 0)
+                    queue = repaired
+                    currentIndex = 0
+                }
+                resetQueueItemIDs()
+                if state.isShuffleEnabled, let savedOriginal = state.originalQueue, !savedOriginal.isEmpty {
+                    originalQueue = savedOriginal
+                } else {
+                    originalQueue = queue
+                }
+            } else {
+                queue = [state.track]
+                resetQueueItemIDs()
+                originalQueue = [state.track]
+                currentIndex = 0
+            }
+            return
+        }
+
+        // 2. Migración desde el formato anterior en UserDefaults
         guard let trackData = UserDefaults.standard.data(forKey: lastTrackDefaultsKey),
               let savedTrack = try? decoder.decode(PlayableTrack.self, from: trackData) else {
             return
@@ -302,10 +388,17 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue = [savedTrack]
             currentIndex = 0
         }
+        // Migra al archivo nuevo inmediatamente
+        saveLastPlaybackState()
     }
 
-    func configure(userStore: UserStore) {
+    private weak var catalogService: CatalogService?
+
+    func configure(userStore: UserStore, catalogService: CatalogService? = nil) {
         self.userStore = userStore
+        if let catalogService {
+            self.catalogService = catalogService
+        }
     }
 
     func setPlaybackRate(_ rate: Float) {
@@ -771,7 +864,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         // When repeat is off and continuous autoplay/radio is active on YT tracks,
         // wait for fetched recommendations rather than looping back to index 0.
-        if shouldFetchContinuousRecommendations, currentTrack?.code == "yt" {
+        if shouldFetchContinuousRecommendations, currentTrack != nil {
             return nil
         }
         return nil
@@ -879,6 +972,12 @@ final class AudioPlayerManager: ObservableObject {
         preloadedNextTrackID = nil
         preloadedNextItem = nil
         preloadedNextYTDuration = nil
+    }
+
+    private func refreshPreload() {
+        guard !isCrossfading else { return }
+        discardPreload()
+        preloadNextTrack()
     }
 
     private func cancelCrossfade() {
@@ -1080,10 +1179,85 @@ final class AudioPlayerManager: ObservableObject {
         fetchAndAppendArtistRadioIfNeeded(seedTrack: first, playNextImmediately: false)
     }
 
+    private func pickLocalAutoplayTracks(seed: PlayableTrack, excluding: Set<String>, count: Int = 10) -> [PlayableTrack] {
+        guard let catalog = catalogService else { return [] }
+        let seedAlbum = seed.collectionTitle.lowercased()
+        let seedYear = seed.year ?? ""
+        let seedArtist = seed.artist.lowercased()
+
+        let pool = catalog.allTracks.filter { cand in
+            cand.code != "yt" &&
+            !excluding.contains(cand.id) &&
+            !(userStore?.isTrackNotRecommended(cand) ?? false)
+        }
+        guard !pool.isEmpty else { return [] }
+
+        // Prioriza: mismo álbum o era, artista/colaboraciones, favoritas y poco escuchadas, con variedad
+        let scored: [(track: PlayableTrack, score: Double)] = pool.map { cand in
+            var s = Double.random(in: 0..<1.2)
+            let candAlbum = cand.collectionTitle.lowercased()
+            let candArtist = cand.artist.lowercased()
+            if !seedAlbum.isEmpty && candAlbum == seedAlbum {
+                s += 5.0
+            } else if !seedYear.isEmpty && cand.year == seedYear {
+                s += 3.0
+            }
+            if !seedArtist.isEmpty && (candArtist.contains(seedArtist) || seedArtist.contains(candArtist)) {
+                s += 2.5
+            }
+            if userStore?.isFavorite(cand.id) == true {
+                s += 1.6
+            }
+            let plays = userStore?.playCounts[cand.id] ?? 0
+            s += max(0, 1.5 - Double(plays) * 0.25)
+            return (cand, s)
+        }.sorted { $0.score > $1.score }
+
+        var chosen: [PlayableTrack] = []
+        var albumCounts: [String: Int] = [:]
+        for item in scored {
+            let alb = item.track.collectionTitle.lowercased()
+            if alb != seedAlbum, albumCounts[alb, default: 0] >= 2 {
+                continue
+            }
+            chosen.append(item.track)
+            albumCounts[alb, default: 0] += 1
+            if chosen.count >= count { break }
+        }
+        if chosen.count < count {
+            let picked = Set(chosen.map(\.id))
+            for item in scored where !picked.contains(item.track.id) {
+                chosen.append(item.track)
+                if chosen.count >= count { break }
+            }
+        }
+        return chosen
+    }
+
     private func fetchAndAppendArtistRadioIfNeeded(seedTrack: PlayableTrack? = nil, playNextImmediately: Bool = false) {
         guard shouldFetchContinuousRecommendations, !isFetchingRadioRecommendations else { return }
         let seed = seedTrack ?? currentTrack ?? queue.last
-        guard let seed, seed.code == "yt" else { return }
+        guard let seed else { return }
+
+        // Autoplay local para Babydoll
+        if seed.code != "yt" {
+            var excluded = Set(queue.map(\.id))
+            excluded.formUnion(recentTrackIDs)
+            let localNext = pickLocalAutoplayTracks(seed: seed, excluding: excluded, count: 10)
+            guard !localNext.isEmpty else { return }
+            queueItemIDs.append(contentsOf: localNext.map { _ in UUID() })
+            queue.append(contentsOf: localNext)
+            if !isShuffleEnabled {
+                originalQueue.append(contentsOf: localNext)
+            }
+            saveLastPlaybackState()
+            refreshPreload()
+            if playNextImmediately && currentIndex + 1 < queue.count {
+                currentIndex += 1
+                loadAndPlayCurrent()
+            }
+            return
+        }
         let artistName = isArtistRadioQueue ? artistRadioArtistName : seed.artist
         let excluded = Set(queue.map(\.id))
         let expectedArtistRadio = isArtistRadioQueue
@@ -1106,6 +1280,7 @@ final class AudioPlayerManager: ObservableObject {
             let normalizedTarget = (artistName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let newTracks = fetched.filter { candidate in
                 guard !currentIDs.contains(candidate.id) else { return false }
+                guard !(self.userStore?.isTrackNotRecommended(candidate) ?? false) else { return false }
                 if expectedArtistRadio && !normalizedTarget.isEmpty {
                     let candArtist = candidate.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     return candArtist.contains(normalizedTarget) || normalizedTarget.contains(candArtist)
@@ -1136,6 +1311,30 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    /// Inserta una canción del Historial justo después de la actual y salta a ella conservando el resto de la cola.
+    func playFromHistory(_ track: PlayableTrack) {
+        if queue.isEmpty {
+            play(track: track, in: [track])
+            return
+        }
+        syncCurrentIndex()
+        let insertIndex = min(currentIndex + 1, queue.count)
+        queueItemIDs.insert(UUID(), at: min(insertIndex, queueItemIDs.count))
+        var updatedQueue = queue
+        updatedQueue.insert(track, at: insertIndex)
+        queue = updatedQueue
+
+        if !isShuffleEnabled {
+            originalQueue = queue
+        } else if let curID = currentTrack?.id, let origIdx = originalQueue.firstIndex(where: { $0.id == curID }) {
+            originalQueue.insert(track, at: min(origIdx + 1, originalQueue.count))
+        } else {
+            originalQueue.append(track)
+        }
+        currentIndex = insertIndex
+        loadAndPlayCurrent()
+    }
+
     func playNextInQueue(_ track: PlayableTrack) {
         if queue.isEmpty {
             play(track: track, in: [track])
@@ -1153,6 +1352,7 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue.append(track)
         }
         saveLastPlaybackState()
+        refreshPreload()
     }
 
     func appendToQueue(_ track: PlayableTrack) {
@@ -1168,6 +1368,7 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue.append(track)
         }
         saveLastPlaybackState()
+        refreshPreload()
     }
 
     func removeFromQueue(at offsets: IndexSet) {
@@ -1206,10 +1407,8 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue.remove(at: origIdx)
         }
         syncCurrentIndex()
-        preloadedNextTrackID = nil
-        preloadedNextItem = nil
         saveLastPlaybackState()
-        preloadNextTrack()
+        refreshPreload()
     }
 
     func moveQueueItem(from source: Int, to destination: Int) {
@@ -1221,8 +1420,10 @@ final class AudioPlayerManager: ObservableObject {
             let movedID = queueItemIDs.remove(at: source)
             queueItemIDs.insert(movedID, at: min(destination, queueItemIDs.count))
         }
-        let item = queue.remove(at: source)
-        queue.insert(item, at: destination)
+        var updatedQueue = queue
+        let item = updatedQueue.remove(at: source)
+        updatedQueue.insert(item, at: destination)
+        queue = updatedQueue
         if source == currentIndex {
             currentIndex = destination
         } else if source < currentIndex && destination >= currentIndex {
@@ -1234,10 +1435,8 @@ final class AudioPlayerManager: ObservableObject {
             originalQueue = queue
         }
         syncCurrentIndex()
-        preloadedNextTrackID = nil
-        preloadedNextItem = nil
         saveLastPlaybackState()
-        preloadNextTrack()
+        refreshPreload()
     }
 
     func clearUpcomingQueue() {
@@ -1251,9 +1450,8 @@ final class AudioPlayerManager: ObservableObject {
         if !isShuffleEnabled {
             originalQueue = queue
         }
-        preloadedNextTrackID = nil
-        preloadedNextItem = nil
         saveLastPlaybackState()
+        refreshPreload()
     }
 
     /// Elimina las canciones ya reproducidas de `queue` (0..<currentIndex) sin reiniciar la reproducción actual.
@@ -1414,32 +1612,72 @@ final class AudioPlayerManager: ObservableObject {
         }
         isShuffleEnabled.toggle()
         guard let current = currentTrack else { return }
+        syncCurrentIndex()
 
         if isShuffleEnabled {
-            let pool = originalQueue.isEmpty ? queue : originalQueue
-            let filtered = userStore?.filterForShuffle(pool) ?? pool
-            var rest = filtered.filter { $0.id != current.id }.shuffled()
-            rest.insert(current, at: 0)
-            queue = rest
-            resetQueueItemIDs()
-            currentIndex = 0
+            // Conserva el historial y la canción actual (0...currentIndex) con sus mismos UUIDs
+            let prefixEnd = min(currentIndex + 1, queue.count)
+            let prefixTracks = Array(queue[0..<prefixEnd])
+            let prefixIDs = (0..<prefixEnd).map { idx in
+                queueItemIDs.indices.contains(idx) ? queueItemIDs[idx] : UUID()
+            }
+
+            // Mezcla únicamente lo que viene después, manteniendo el filtro y los UUIDs existentes
+            let upcomingPairs: [(track: PlayableTrack, id: UUID)] = (prefixEnd..<queue.count).map { idx in
+                let uid = queueItemIDs.indices.contains(idx) ? queueItemIDs[idx] : UUID()
+                return (queue[idx], uid)
+            }
+            var idPool: [String: [UUID]] = [:]
+            for pair in upcomingPairs {
+                idPool[pair.track.id, default: []].append(pair.id)
+            }
+            let upcomingTracks = upcomingPairs.map(\.track)
+            let filteredUpcoming = userStore?.filterForShuffle(upcomingTracks) ?? upcomingTracks
+            let shuffledTracks = filteredUpcoming.shuffled()
+            let shuffledIDs: [UUID] = shuffledTracks.map { t in
+                if var bucket = idPool[t.id], !bucket.isEmpty {
+                    let reused = bucket.removeFirst()
+                    idPool[t.id] = bucket
+                    return reused
+                }
+                return UUID()
+            }
+
+            queueItemIDs = prefixIDs + shuffledIDs
+            queue = prefixTracks + shuffledTracks
+            currentIndex = max(0, prefixEnd - 1)
         } else {
+            // Reutiliza los UUIDs de las canciones que ya estaban en `queue`
+            var existingIDPool: [String: [UUID]] = [:]
+            for idx in queue.indices {
+                let uid = queueItemIDs.indices.contains(idx) ? queueItemIDs[idx] : UUID()
+                existingIDPool[queue[idx].id, default: []].append(uid)
+            }
             let base = originalQueue.isEmpty ? queue : originalQueue
+            let targetQueue: [PlayableTrack]
+            let targetIndex: Int
             if let found = base.firstIndex(where: { $0.id == current.id }) {
-                queue = base
-                resetQueueItemIDs()
-                currentIndex = found
+                targetQueue = base
+                targetIndex = found
             } else {
                 var next = base
                 next.insert(current, at: 0)
-                queue = next
-                resetQueueItemIDs()
-                currentIndex = 0
+                targetQueue = next
+                targetIndex = 0
             }
+            queueItemIDs = targetQueue.map { t in
+                if var bucket = existingIDPool[t.id], !bucket.isEmpty {
+                    let reused = bucket.removeFirst()
+                    existingIDPool[t.id] = bucket
+                    return reused
+                }
+                return UUID()
+            }
+            queue = targetQueue
+            currentIndex = targetIndex
         }
-        preloadedNextTrackID = nil
-        preloadedNextItem = nil
         saveLastPlaybackState()
+        refreshPreload()
     }
 
     func cycleRepeatMode() {
@@ -1448,6 +1686,8 @@ final class AudioPlayerManager: ObservableObject {
         case .all: repeatMode = .one
         case .one: repeatMode = .off
         }
+        saveLastPlaybackState()
+        refreshPreload()
     }
 
     private func loadAndPlayCurrent(recordPlay: Bool = true) {
@@ -1914,7 +2154,7 @@ final class AudioPlayerManager: ObservableObject {
         if let artURL = track.coverURL ?? track.thumbURL {
             let expectedID = track.id
             Task {
-                if let img = await ImageCache.shared.load(url: artURL) {
+                if let img = await ImageCache.shared.load(url: artURL, maxPixelSize: nil) {
                     await MainActor.run {
                         guard self.artworkTrackID == expectedID else { return }
                         self.artworkImage = img
@@ -2093,6 +2333,70 @@ final class AudioPlayerManager: ObservableObject {
                                 queue: queue, index: currentIndex)
     }
 
+    private var cachedAnimatedArtworkTrackID: String?
+    private var cachedAnimatedArtwork1x1Box: Any?
+    private var cachedAnimatedArtwork3x4Box: Any?
+    private var cachedAnimatedArtwork1x1URL: String?
+    private var cachedAnimatedArtwork3x4URL: String?
+    private var lastAnimatedPreloadTrackID: String?
+
+    private func preloadLockScreenAnimatedArtworksIfNeeded(for track: PlayableTrack) {
+        guard #available(iOS 26.0, *),
+              (userStore?.animatedArtworkMode ?? .availableOnly) != .off else { return }
+        guard lastAnimatedPreloadTrackID != track.id else { return }
+        lastAnimatedPreloadTrackID = track.id
+
+        let artistName = track.artist
+        let albumName = track.collectionTitle
+        let trackTitle = track.title
+        let coverHint = (track.coverURL ?? track.thumbURL)?.absoluteString
+        let trackID = track.id
+        let availableKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        LockScreenArtworkDiagnostics.shared.recordSupportedKeys(availableKeys.map { String(describing: $0) }, track: "\(trackTitle) — \(artistName)")
+
+        Task.detached(priority: .utility) {
+            if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
+                if let sqURL = await AnimatedArtworkService.shared.resolveSquareURL(
+                    artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
+                ) {
+                    LockScreenArtworkDiagnostics.shared.recordResolvedURL(key: "1x1", url: sqURL.absoluteString)
+                    _ = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: sqURL, expectedAspect: .square, keyLabel: "1x1")
+                } else {
+                    LockScreenArtworkDiagnostics.shared.recordError(key: "1x1", message: "resolveSquareURL devolvió nil")
+                }
+            }
+            if availableKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
+                if let tallURL = await AnimatedArtworkService.shared.resolveTallURL(
+                    artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
+                ) {
+                    LockScreenArtworkDiagnostics.shared.recordResolvedURL(key: "3x4", url: tallURL.absoluteString)
+                    _ = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: tallURL, expectedAspect: .tall3x4, keyLabel: "3x4")
+                } else {
+                    LockScreenArtworkDiagnostics.shared.recordError(key: "3x4", message: "resolveTallURL devolvió nil")
+                }
+            }
+        }
+    }
+
+    private func cropImage(_ image: UIImage, toAspect targetAspect: CGFloat) -> UIImage {
+        guard let cg = image.cgImage, targetAspect > 0 else { return image }
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        guard w > 1, h > 1 else { return image }
+        let currentAspect = w / h
+        if abs(currentAspect - targetAspect) < 0.02 { return image }
+        let cropRect: CGRect
+        if currentAspect > targetAspect {
+            let newW = h * targetAspect
+            cropRect = CGRect(x: (w - newW) * 0.5, y: 0, width: newW, height: h)
+        } else {
+            let newH = w / targetAspect
+            cropRect = CGRect(x: 0, y: (h - newH) * 0.5, width: w, height: newH)
+        }
+        guard let cropped = cg.cropping(to: cropRect.integral) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+
     private func updateNowPlayingInfo() {
         guard let track = currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -2119,7 +2423,11 @@ final class AudioPlayerManager: ObservableObject {
         if #available(iOS 26.0, *),
            let previewSnapshot = artworkImage,
            (userStore?.animatedArtworkMode ?? .availableOnly) != .off {
+            preloadLockScreenAnimatedArtworksIfNeeded(for: track)
+
             let availableKeys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+            LockScreenArtworkDiagnostics.shared.recordSupportedKeys(availableKeys.map { String(describing: $0) }, track: "\(track.title) — \(track.artist)")
+
             let artistName = track.artist
             let albumName = track.collectionTitle
             let trackTitle = track.title
@@ -2127,48 +2435,82 @@ final class AudioPlayerManager: ObservableObject {
             let trackID = track.id
             let albumKey = albumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trackID : albumName.lowercased()
 
+            // Reutiliza los MPMediaItemAnimatedArtwork una vez por canción (evita rehacerlos en play/pausa/seek)
+            if cachedAnimatedArtworkTrackID != trackID {
+                cachedAnimatedArtworkTrackID = trackID
+                cachedAnimatedArtwork1x1Box = nil
+                cachedAnimatedArtwork3x4Box = nil
+                cachedAnimatedArtwork1x1URL = nil
+                cachedAnimatedArtwork3x4URL = nil
+            }
+
+            let squareFallback = cropImage(previewSnapshot, toAspect: 1.0)
+            let tallFallback = cropImage(previewSnapshot, toAspect: 3.0 / 4.0)
+
             if availableKeys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
-                let artID = "sq|\(artistName.lowercased())|\(albumKey)"
-                info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = MPMediaItemAnimatedArtwork(
-                    artworkID: artID,
-                    previewImageRequestHandler: { _ in
-                        previewSnapshot
-                    },
-                    videoAssetFileURLRequestHandler: { _ in
-                        guard let m3u8URL = await AnimatedArtworkService.shared.resolveSquareURL(
-                            artist: artistName,
-                            album: albumName,
-                            track: trackTitle,
-                            coverHint: coverHint,
-                            trackID: trackID
-                        ) else {
-                            return nil
+                if cachedAnimatedArtwork1x1Box == nil {
+                    let artID = "sq|\(artistName.lowercased())|\(albumKey)"
+                    cachedAnimatedArtwork1x1Box = MPMediaItemAnimatedArtwork(
+                        artworkID: artID,
+                        previewImageRequestHandler: { requestedSize in
+                            LockScreenArtworkDiagnostics.shared.recordHandlerCalled(key: "1x1 preview", size: requestedSize)
+                            if let sqURL = await AnimatedArtworkService.shared.resolveSquareURL(
+                                artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
+                            ), let mp4 = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: sqURL, expectedAspect: .square, keyLabel: "1x1"),
+                               let frame = await LockScreenAnimatedArtworkCache.shared.extractFirstFrame(from: mp4, targetAspect: 1.0) {
+                                return frame
+                            }
+                            return squareFallback
+                        },
+                        videoAssetFileURLRequestHandler: { requestedSize in
+                            LockScreenArtworkDiagnostics.shared.recordHandlerCalled(key: "1x1 video", size: requestedSize)
+                            guard let m3u8URL = await AnimatedArtworkService.shared.resolveSquareURL(
+                                artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
+                            ) else {
+                                LockScreenArtworkDiagnostics.shared.recordError(key: "1x1", message: "resolveSquareURL nil en handler")
+                                return nil
+                            }
+                            LockScreenArtworkDiagnostics.shared.recordResolvedURL(key: "1x1", url: m3u8URL.absoluteString)
+                            return await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: m3u8URL, expectedAspect: .square, keyLabel: "1x1")
                         }
-                        return await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: m3u8URL)
-                    }
-                )
+                    )
+                }
+                if let art = cachedAnimatedArtwork1x1Box as? MPMediaItemAnimatedArtwork {
+                    info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = art
+                }
             }
 
             if availableKeys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
-                let artID = "tall|\(artistName.lowercased())|\(albumKey)"
-                info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = MPMediaItemAnimatedArtwork(
-                    artworkID: artID,
-                    previewImageRequestHandler: { _ in
-                        previewSnapshot
-                    },
-                    videoAssetFileURLRequestHandler: { _ in
-                        guard let m3u8URL = await AnimatedArtworkService.shared.resolveTallURL(
-                            artist: artistName,
-                            album: albumName,
-                            track: trackTitle,
-                            coverHint: coverHint,
-                            trackID: trackID
-                        ) else {
-                            return nil
+                if cachedAnimatedArtwork3x4Box == nil {
+                    let artID = "tall|\(artistName.lowercased())|\(albumKey)"
+                    cachedAnimatedArtwork3x4Box = MPMediaItemAnimatedArtwork(
+                        artworkID: artID,
+                        previewImageRequestHandler: { requestedSize in
+                            LockScreenArtworkDiagnostics.shared.recordHandlerCalled(key: "3x4 preview", size: requestedSize)
+                            if let tallURL = await AnimatedArtworkService.shared.resolveTallURL(
+                                artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
+                            ), let mp4 = await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: tallURL, expectedAspect: .tall3x4, keyLabel: "3x4"),
+                               let frame = await LockScreenAnimatedArtworkCache.shared.extractFirstFrame(from: mp4, targetAspect: 3.0 / 4.0) {
+                                return frame
+                            }
+                            return tallFallback
+                        },
+                        videoAssetFileURLRequestHandler: { requestedSize in
+                            LockScreenArtworkDiagnostics.shared.recordHandlerCalled(key: "3x4 video", size: requestedSize)
+                            guard let m3u8URL = await AnimatedArtworkService.shared.resolveTallURL(
+                                artist: artistName, album: albumName, track: trackTitle, coverHint: coverHint, trackID: trackID
+                            ) else {
+                                LockScreenArtworkDiagnostics.shared.recordError(key: "3x4", message: "resolveTallURL nil en handler")
+                                return nil
+                            }
+                            LockScreenArtworkDiagnostics.shared.recordResolvedURL(key: "3x4", url: m3u8URL.absoluteString)
+                            return await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: m3u8URL, expectedAspect: .tall3x4, keyLabel: "3x4")
                         }
-                        return await LockScreenAnimatedArtworkCache.shared.localMP4URL(for: m3u8URL)
-                    }
-                )
+                    )
+                }
+                if let art = cachedAnimatedArtwork3x4Box as? MPMediaItemAnimatedArtwork {
+                    info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = art
+                }
             }
         }
         let center = MPNowPlayingInfoCenter.default()
@@ -2202,17 +2544,236 @@ final class AudioPlayerManager: ObservableObject {
 /// Exports and caches Apple Music HLS (`.m3u8`) animated covers as local `.mp4` files
 /// under `Caches/BMLockScreenVideos` so `MPMediaItemAnimatedArtwork` can display them
 /// natively on the iOS Lock Screen. Uses an `actor` for full Swift 6 / Xcode 27 safety.
+final class LockScreenArtworkDiagnostics: @unchecked Sendable {
+    static let shared = LockScreenArtworkDiagnostics()
+    private let lock = NSLock()
+    private var trackLabel = "Ninguna"
+    private var supportedKeys: [String] = []
+    private var handlersCalled: [String: String] = [:]
+    private var resolvedURLs: [String: String] = [:]
+    private var videoInfos: [String: String] = [:]
+    private var errors: [String: String] = [:]
+
+    func recordSupportedKeys(_ keys: [String], track: String) {
+        lock.lock(); defer { lock.unlock() }
+        if trackLabel != track {
+            trackLabel = track
+            handlersCalled.removeAll()
+            resolvedURLs.removeAll()
+            videoInfos.removeAll()
+            errors.removeAll()
+        }
+        supportedKeys = keys
+    }
+
+    func recordHandlerCalled(key: String, size: CGSize) {
+        lock.lock(); defer { lock.unlock() }
+        handlersCalled[key] = "Sí (\(Int(size.width))×\(Int(size.height)))"
+    }
+
+    func recordResolvedURL(key: String, url: String) {
+        lock.lock(); defer { lock.unlock() }
+        resolvedURLs[key] = url
+    }
+
+    func recordVideoInfo(key: String, ratio: String, bytes: Int64, playable: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        let mb = String(format: "%.2f MB", Double(bytes) / (1024 * 1024))
+        videoInfos[key] = "ratio=\(ratio), peso=\(mb), playable=\(playable)"
+    }
+
+    func recordError(key: String, message: String) {
+        lock.lock(); defer { lock.unlock() }
+        errors[key] = message
+    }
+
+    func report() -> String {
+        lock.lock(); defer { lock.unlock() }
+        var lines: [String] = [
+            "Babydoll · Diagnóstico de carátula animada",
+            "Canción: \(trackLabel)",
+            "Claves soportadas: \(supportedKeys.isEmpty ? "(ninguna)" : supportedKeys.joined(separator: ", "))",
+            "Handlers llamados:"
+        ]
+        if handlersCalled.isEmpty {
+            lines.append("  (ninguno)")
+        } else {
+            for k in handlersCalled.keys.sorted() {
+                lines.append("  - \(k): \(handlersCalled[k] ?? "")")
+            }
+        }
+        lines.append("URLs resueltas:")
+        if resolvedURLs.isEmpty {
+            lines.append("  (ninguna)")
+        } else {
+            for k in resolvedURLs.keys.sorted() {
+                lines.append("  - \(k): \(resolvedURLs[k] ?? "")")
+            }
+        }
+        lines.append("MP4 validados:")
+        if videoInfos.isEmpty {
+            lines.append("  (ninguno)")
+        } else {
+            for k in videoInfos.keys.sorted() {
+                lines.append("  - \(k): \(videoInfos[k] ?? "")")
+            }
+        }
+        if !errors.isEmpty {
+            lines.append("Errores:")
+            for k in errors.keys.sorted() {
+                lines.append("  - \(k): \(errors[k] ?? "")")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum LockScreenArtworkAspect {
+    case square
+    case tall3x4
+
+    var targetRatio: CGFloat {
+        switch self {
+        case .square: return 1.0
+        case .tall3x4: return 3.0 / 4.0
+        }
+    }
+
+    func matches(_ naturalRatio: CGFloat) -> Bool {
+        switch self {
+        case .square: return naturalRatio >= 0.85 && naturalRatio <= 1.20
+        case .tall3x4: return naturalRatio >= 0.60 && naturalRatio <= 0.88
+        }
+    }
+}
+
 actor LockScreenAnimatedArtworkCache {
     static let shared = LockScreenAnimatedArtworkCache()
 
     private let diskURL: URL
+    private let maxDiskBytes: Int64 = 150 * 1024 * 1024 // ~150 MB
     private var inFlight: [String: Task<URL?, Never>] = [:]
+    private var activeProtectedKeys: Set<String> = []
 
     private init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         diskURL = caches.appendingPathComponent("BMLockScreenVideos", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
+    }
+
+    nonisolated static func diskCacheBytesSync() -> Int64 {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = caches.appendingPathComponent("BMLockScreenVideos", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return 0 }
+        return items.reduce(0) { sum, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + Int64(size)
+        }
+    }
+
+    func clearCache() {
+        inFlight.values.forEach { $0.cancel() }
+        inFlight.removeAll()
+        activeProtectedKeys.removeAll()
+        try? FileManager.default.removeItem(at: diskURL)
+        try? FileManager.default.createDirectory(at: diskURL, withIntermediateDirectories: true)
+    }
+
+    private func pruneDiskIfNeeded() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: diskURL,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var entries: [(url: URL, key: String, size: Int64, modified: Date)] = []
+        var total: Int64 = 0
+        for url in items {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let modified = vals?.contentModificationDate ?? .distantPast
+            let key = url.deletingPathExtension().lastPathComponent
+            entries.append((url, key, size, modified))
+            total += size
+        }
+        guard total > maxDiskBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries where total > maxDiskBytes {
+            if activeProtectedKeys.contains(entry.key) { continue }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
+    }
+
+    func extractFirstFrame(from mp4URL: URL, targetAspect: CGFloat) async -> UIImage? {
+        let asset = AVURLAsset(url: mp4URL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 1280)
+        do {
+            let (cg, _) = try await generator.image(at: .zero)
+            let w = CGFloat(cg.width)
+            let h = CGFloat(cg.height)
+            guard w > 1, h > 1 else { return UIImage(cgImage: cg) }
+            let current = w / h
+            if abs(current - targetAspect) < 0.02 {
+                return UIImage(cgImage: cg)
+            }
+            let rect: CGRect
+            if current > targetAspect {
+                let newW = h * targetAspect
+                rect = CGRect(x: (w - newW) * 0.5, y: 0, width: newW, height: h)
+            } else {
+                let newH = w / targetAspect
+                rect = CGRect(x: 0, y: (h - newH) * 0.5, width: w, height: newH)
+            }
+            return (cg.cropping(to: rect.integral)).map { UIImage(cgImage: $0) } ?? UIImage(cgImage: cg)
+        } catch {
+            return nil
+        }
+    }
+
+    private func validateMP4(at url: URL, expectedAspect: LockScreenArtworkAspect?, keyLabel: String) async -> Bool {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int64, size > 10_000 else {
+            LockScreenArtworkDiagnostics.shared.recordError(key: keyLabel, message: "MP4 vacío o inexistente")
+            return false
+        }
+        let asset = AVURLAsset(url: url)
+        let isPlayable = (try? await asset.load(.isPlayable)) ?? false
+        let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        guard isPlayable, let track = videoTracks.first else {
+            LockScreenArtworkDiagnostics.shared.recordVideoInfo(key: keyLabel, ratio: "?", bytes: size, playable: isPlayable)
+            LockScreenArtworkDiagnostics.shared.recordError(key: keyLabel, message: "MP4 no reproducible o sin pista de video")
+            return false
+        }
+        let natural = (try? await track.load(.naturalSize)) ?? .zero
+        let transform = (try? await track.load(.preferredTransform)) ?? .identity
+        let transformed = natural.applying(transform)
+        let w = abs(transformed.width)
+        let h = abs(transformed.height)
+        let ratio = h > 0 ? (w / h) : 0
+        LockScreenArtworkDiagnostics.shared.recordVideoInfo(
+            key: keyLabel,
+            ratio: String(format: "%.2f (%dx%d)", ratio, Int(w), Int(h)),
+            bytes: size,
+            playable: isPlayable
+        )
+        if let expectedAspect, ratio > 0, !expectedAspect.matches(ratio) {
+            LockScreenArtworkDiagnostics.shared.recordError(
+                key: keyLabel,
+                message: String(format: "Proporción incompatible: %.2f para %@", ratio, keyLabel)
+            )
+            return false
+        }
+        return true
     }
 
     private func cacheKey(for url: URL) -> String {
@@ -2249,20 +2810,29 @@ actor LockScreenAnimatedArtworkCache {
         inFlight.removeValue(forKey: key)
     }
 
-    func localMP4URL(for remoteURL: URL) async -> URL? {
+    func localMP4URL(for remoteURL: URL, expectedAspect: LockScreenArtworkAspect? = nil, keyLabel: String = "mp4") async -> URL? {
         if remoteURL.isFileURL && FileManager.default.fileExists(atPath: remoteURL.path) {
-            return remoteURL
+            return await validateMP4(at: remoteURL, expectedAspect: expectedAspect, keyLabel: keyLabel) ? remoteURL : nil
         }
         let key = cacheKey(for: remoteURL)
+        activeProtectedKeys.insert(key)
         let dest = fileURL(for: key)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
-           let size = attrs[.size] as? Int64,
-           size > 10_000 {
-            return dest
+        if FileManager.default.fileExists(atPath: dest.path) {
+            if await validateMP4(at: dest, expectedAspect: expectedAspect, keyLabel: keyLabel) {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: dest.path)
+                return dest
+            } else {
+                // Borra archivo corrupto o con proporción inválida y vuelve a intentar descargar
+                try? FileManager.default.removeItem(at: dest)
+            }
         }
 
         if let existing = inFlight[key] {
-            return await existing.value
+            let url = await existing.value
+            if let url, !(await validateMP4(at: url, expectedAspect: expectedAspect, keyLabel: keyLabel)) {
+                return nil
+            }
+            return url
         }
 
         let task = Task<URL?, Never>(priority: .utility) {
@@ -2274,6 +2844,14 @@ actor LockScreenAnimatedArtworkCache {
         inFlight[key] = task
         let result = await task.value
         finishInFlight(key: key)
+        pruneDiskIfNeeded()
+        if let result {
+            let valid = await validateMP4(at: result, expectedAspect: expectedAspect, keyLabel: keyLabel)
+            if !valid {
+                try? FileManager.default.removeItem(at: result)
+                return nil
+            }
+        }
         return result
     }
 
@@ -2363,26 +2941,57 @@ actor LockScreenAnimatedArtworkCache {
                 }
                 try handle.write(contentsOf: initData)
             }
-            let downloadedSegments: [Data?] = await withTaskGroup(of: (Int, Data?).self) { group in
-                for (index, segURL) in segmentURLs.enumerated() {
+            let maxConcurrent = 4
+            var nextToLaunch = 0
+            var nextToWrite = 0
+            var pendingBuffers: [Int: Data] = [:]
+            var downloadFailed = false
+
+            await withTaskGroup(of: (Int, Data?).self) { group in
+                while nextToLaunch < min(maxConcurrent, segmentURLs.count) {
+                    let idx = nextToLaunch
+                    let segURL = segmentURLs[idx]
+                    nextToLaunch += 1
                     group.addTask {
                         guard let (segData, segResp) = try? await URLSession.shared.data(from: segURL),
                               let sHTTP = segResp as? HTTPURLResponse, (200...299).contains(sHTTP.statusCode) else {
-                            return (index, nil)
+                            return (idx, nil)
                         }
-                        return (index, segData)
+                        return (idx, segData)
                     }
                 }
-                var ordered = Array<Data?>(repeating: nil, count: segmentURLs.count)
-                for await (index, data) in group {
-                    ordered[index] = data
+
+                for await (idx, data) in group {
+                    guard let data else {
+                        downloadFailed = true
+                        group.cancelAll()
+                        break
+                    }
+                    pendingBuffers[idx] = data
+                    while let ready = pendingBuffers.removeValue(forKey: nextToWrite) {
+                        if (try? handle.write(contentsOf: ready)) == nil {
+                            downloadFailed = true
+                            group.cancelAll()
+                            break
+                        }
+                        nextToWrite += 1
+                    }
+                    if downloadFailed { break }
+                    if nextToLaunch < segmentURLs.count {
+                        let nextIdx = nextToLaunch
+                        let segURL = segmentURLs[nextIdx]
+                        nextToLaunch += 1
+                        group.addTask {
+                            guard let (segData, segResp) = try? await URLSession.shared.data(from: segURL),
+                                  let sHTTP = segResp as? HTTPURLResponse, (200...299).contains(sHTTP.statusCode) else {
+                                return (nextIdx, nil)
+                            }
+                            return (nextIdx, segData)
+                        }
+                    }
                 }
-                return ordered
             }
-            for segData in downloadedSegments {
-                guard let segData else { return nil }
-                try handle.write(contentsOf: segData)
-            }
+            guard !downloadFailed, nextToWrite == segmentURLs.count else { return nil }
             try handle.close()
 
             // 4. Remux locally to a clean progressive .mp4 if possible; otherwise keep the valid local fMP4.

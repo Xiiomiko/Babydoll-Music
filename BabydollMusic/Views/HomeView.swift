@@ -32,19 +32,72 @@ struct HomeView: View {
         allNodes.filter { userStore.isFavoriteAlbum($0.id) }
     }
 
-    /// Personalized song suggestions prioritizing favorite albums and lightly played tracks.
-    private var suggestedTracks: [PlayableTrack] {
+    @State private var suggestedTracks: [PlayableTrack] = []
+
+    private struct DailySeededRNG: RandomNumberGenerator {
+        private var state: UInt64
+        init(seed: UInt64) { self.state = seed &+ 0x9E3779B97F4A7C15 }
+        mutating func next() -> UInt64 {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    private func recomputeSuggestedTracks() {
+        let eligible = catalog.allTracks.filter { !userStore.isTrackNotRecommended($0) }
+        guard !eligible.isEmpty else {
+            suggestedTracks = []
+            return
+        }
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        let daySeed = UInt64((comps.year ?? 2027) * 10000 + (comps.month ?? 1) * 100 + (comps.day ?? 1))
+        var rng = DailySeededRNG(seed: daySeed)
+
         let favAlbumTitles = Set(favoriteAlbums.map { $0.displayTitle.lowercased() })
-        let prioritized = catalog.allTracks.sorted { a, b in
-            let aFav = userStore.isFavorite(a.id) || favAlbumTitles.contains(a.collectionTitle.lowercased())
-            let bFav = userStore.isFavorite(b.id) || favAlbumTitles.contains(b.collectionTitle.lowercased())
-            if aFav != bFav { return aFav }
+        let favoritesPool = eligible.filter { userStore.isFavorite($0.id) }.shuffled(using: &rng)
+        let otherPool = eligible.filter { !userStore.isFavorite($0.id) }.sorted { a, b in
+            let aFavAlb = favAlbumTitles.contains(a.collectionTitle.lowercased())
+            let bFavAlb = favAlbumTitles.contains(b.collectionTitle.lowercased())
+            if aFavAlb != bFavAlb { return aFavAlb }
             let aPlays = userStore.playCounts[a.id] ?? 0
             let bPlays = userStore.playCounts[b.id] ?? 0
             if aPlays != bPlays { return aPlays < bPlays }
-            return a.title < b.title
+            return a.id < b.id
         }
-        return Array(prioritized.prefix(12))
+
+        // Baraja dentro de los bloques poco escuchados / álbumes favoritos para variedad diaria
+        let topOther = Array(otherPool.prefix(max(24, otherPool.count / 2))).shuffled(using: &rng)
+        let restOther = Array(otherPool.dropFirst(max(24, otherPool.count / 2))).shuffled(using: &rng)
+
+        var result: [PlayableTrack] = []
+        var albumCounts: [String: Int] = [:]
+        var usedIDs = Set<String>()
+
+        func tryAdd(_ t: PlayableTrack) -> Bool {
+            guard !usedIDs.contains(t.id) else { return false }
+            let alb = t.collectionTitle.lowercased()
+            guard albumCounts[alb, default: 0] < 2 else { return false }
+            result.append(t)
+            usedIDs.insert(t.id)
+            albumCounts[alb, default: 0] += 1
+            return true
+        }
+
+        // Máximo 3 favoritas
+        var favAdded = 0
+        for t in favoritesPool {
+            if favAdded >= 3 || result.count >= 12 { break }
+            if tryAdd(t) { favAdded += 1 }
+        }
+        // Resto: poco escuchadas y de álbumes favoritos (máximo 2 por álbum)
+        for t in topOther + restOther {
+            if result.count >= 12 { break }
+            _ = tryAdd(t)
+        }
+        suggestedTracks = result
     }
 
     var body: some View {
@@ -178,6 +231,15 @@ struct HomeView: View {
                 BabydollArtistDetailView(entry: entry)
             }
             .barHeader(userStore.t("Inicio", "Home", "Início"), hidesOnScroll: true)
+            .onAppear {
+                if suggestedTracks.isEmpty { recomputeSuggestedTracks() }
+            }
+            .onChange(of: catalog.lastUpdated) { _, _ in recomputeSuggestedTracks() }
+            .onChange(of: userStore.favoriteIDs) { _, _ in recomputeSuggestedTracks() }
+            .onChange(of: userStore.favoriteAlbumIDs) { _, _ in recomputeSuggestedTracks() }
+            .onChange(of: userStore.notRecommendedTrackIDs) { _, _ in recomputeSuggestedTracks() }
+            .onChange(of: userStore.notRecommendedAlbumIDs) { _, _ in recomputeSuggestedTracks() }
+            .onChange(of: userStore.notRecommendedArtistNames) { _, _ in recomputeSuggestedTracks() }
             .toolbar {
                 ProfileToolbarItem(
                     image: userStore.profileImage,

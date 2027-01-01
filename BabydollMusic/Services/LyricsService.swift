@@ -299,6 +299,53 @@ final class LyricsService: ObservableObject {
         }
     }
     private let session: URLSession
+
+    private final class TransientErrorFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+        func mark() {
+            lock.lock()
+            flag = true
+            lock.unlock()
+        }
+        var hadError: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return flag
+        }
+    }
+
+    @TaskLocal private static var currentTransientErrorFlag: TransientErrorFlag?
+
+    private func trackedData(from url: URL) async throws -> (Data, URLResponse) {
+        do {
+            let result = try await session.data(from: url)
+            if let http = result.1 as? HTTPURLResponse, (500...599).contains(http.statusCode) {
+                Self.currentTransientErrorFlag?.mark()
+            }
+            return result
+        } catch {
+            if let urlError = error as? URLError, urlError.code != .cancelled {
+                Self.currentTransientErrorFlag?.mark()
+            }
+            throw error
+        }
+    }
+
+    private func trackedData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            let result = try await session.data(for: request)
+            if let http = result.1 as? HTTPURLResponse, (500...599).contains(http.statusCode) {
+                Self.currentTransientErrorFlag?.mark()
+            }
+            return result
+        } catch {
+            if let urlError = error as? URLError, urlError.code != .cancelled {
+                Self.currentTransientErrorFlag?.mark()
+            }
+            throw error
+        }
+    }
     private let syncOffsetsKey = "bm.lyrics.syncOffsets.v1"
     @Published private(set) var syncOffsets: [String: Double] = [:]
 
@@ -431,6 +478,67 @@ final class LyricsService: ObservableObject {
         try? FileManager.default.removeItem(at: url)
     }
 
+    // MARK: - Caches Disk Storage (solo letras encontradas, nunca .notFound)
+
+    private struct CachedLyricsPayload: Codable {
+        let lines: [LyricLine]
+        let isSynced: Bool
+        let isELRC: Bool
+        let isKaraokeForInstrumental: Bool
+        let providerRawValue: String?
+    }
+
+    private var diskLyricsCacheFolderURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches.appendingPathComponent("BabydollLyricsCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func diskLyricsCacheURL(for trackID: String) -> URL {
+        diskLyricsCacheFolderURL.appendingPathComponent(sanitizedLyricsFileName(for: trackID))
+    }
+
+    private func saveDiskCachedLyrics(_ state: LyricsState, provider: LyricsProvider?, for trackID: String) {
+        guard case let .loaded(lines, isSynced, isELRC, isKaraokeForInstrumental) = state, !lines.isEmpty else {
+            return
+        }
+        let payload = CachedLyricsPayload(
+            lines: lines,
+            isSynced: isSynced,
+            isELRC: isELRC,
+            isKaraokeForInstrumental: isKaraokeForInstrumental,
+            providerRawValue: provider?.rawValue
+        )
+        let url = diskLyricsCacheURL(for: trackID)
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func loadDiskCachedLyrics(for trackID: String) -> (state: LyricsState, provider: LyricsProvider?)? {
+        let url = diskLyricsCacheURL(for: trackID)
+        guard let data = try? Data(contentsOf: url),
+              let payload = try? JSONDecoder().decode(CachedLyricsPayload.self, from: data),
+              !payload.lines.isEmpty else {
+            return nil
+        }
+        let state: LyricsState = .loaded(
+            lines: payload.lines,
+            isSynced: payload.isSynced,
+            isELRC: payload.isELRC,
+            isKaraokeForInstrumental: payload.isKaraokeForInstrumental
+        )
+        let provider = payload.providerRawValue.flatMap { LyricsProvider(rawValue: $0) }
+        return (state, provider)
+    }
+
+    private func deleteDiskCachedLyrics(for trackID: String) {
+        try? FileManager.default.removeItem(at: diskLyricsCacheURL(for: trackID))
+    }
+
     func fetchLyrics(for track: PlayableTrack, duration: Double) async -> LyricsState {
         if let existing = cache[track.id] {
             return existing
@@ -441,6 +549,15 @@ final class LyricsService: ObservableObject {
             return offline
         }
 
+        if let disk = loadDiskCachedLyrics(for: track.id) {
+            cache[track.id] = disk.state
+            if let provider = disk.provider {
+                activeProviderByTrack[track.id] = provider
+                recordProviderResult(trackID: track.id, provider: provider, state: disk.state, setActive: true)
+            }
+            return disk.state
+        }
+
         if Self.isLyricsDisabledAlbum(track.collectionTitle) {
             cache[track.id] = .disabledForAlbum
             return .disabledForAlbum
@@ -449,20 +566,14 @@ final class LyricsService: ObservableObject {
         let isInstrumentalTrack = Self.isInstrumentalTitle(track.title)
         let isLiveOrTimingVariant = Self.isLiveOrTimingVariantTitle(track.title)
         let isAlternateTrack = Self.isAlternateVersionTitle(track.title)
-        // Live/acoustic/alternate-timing tracks MUST enforce duration and match their version
-        // so studio lyrics never show up out of sync (e.g. "big feelings (live debut)").
-        // Only instrumentals/karaoke relax duration to borrow studio vocal lyrics intentionally.
         let isYouTubeTrack = (track.code == "yt")
         let hasKnownDuration = duration > 10
         let allowDurationConstraint = !isInstrumentalTrack && (!isAlternateTrack || isLiveOrTimingVariant) && (!isYouTubeTrack || hasKnownDuration)
-        // Allow reasonable duration flexibility for YouTube Music tracks (videos / remasters / extended outros)
-        // while keeping live/timing variants strict at 3.5s and Babydoll untouched at 8.0s.
         let maxDurationDelta: Double = isLiveOrTimingVariant ? 3.5 : (isYouTubeTrack ? 12.0 : 8.0)
 
         let sanitizedTitle = Self.sanitizeForSearch(track.title)
         let cleanTitle = Self.cleanTrackTitle(sanitizedTitle)
         let exactTitle = Self.restoreContractions(cleanTitle)
-        // For live/timing variants, query the full title first so providers match the live release itself.
         let searchPrimaryTitle = isLiveOrTimingVariant ? sanitizedTitle : exactTitle
         let artistCandidates = Self.artistCandidates(Self.sanitizeForSearch(track.artist))
         let primaryArtist = artistCandidates.first ?? ""
@@ -479,317 +590,257 @@ final class LyricsService: ObservableObject {
         }()
 
         guard !exactTitle.isEmpty, !primaryArtist.isEmpty else {
-            // Require both title and artist so unreleased/unnamed files never match random tracks.
             cache[track.id] = .notFound
             return .notFound
         }
 
-        var bestLineCandidate: LyricsState?
-        var bestLineProvider: LyricsProvider?
+        let errorFlag = TransientErrorFlag()
+        let priorityOrder: [LyricsProvider] = [
+            .lyricsPlus, .unison, .betterLyrics, .biniLyrics, .simpMusic, .netease, .lrclib
+        ]
+        let preferredProvider = priorityOrder[0]
 
-        // 1. LyricsPlus V2 (Apple Music / Musixmatch / Spotify syllable-by-syllable JSON)
-        if let lpState = await fetchFromLyricsPlus(
-            title: searchPrimaryTitle,
-            artist: primaryArtist,
-            artistCandidates: artistCandidates,
-            album: allowDurationConstraint ? cleanAlbum : "",
-            duration: allowDurationConstraint ? duration : 0,
-            enforceDuration: allowDurationConstraint,
-            isKaraokeForInstrumental: isInstrumentalTrack,
-            requireLiveMatch: isLiveOrTimingVariant,
-            maxDurationDelta: maxDurationDelta
-        ) {
-            recordProviderResult(trackID: track.id, provider: .lyricsPlus, state: lpState, setActive: false)
-            if case .loaded(_, _, let isELRC, _) = lpState, isELRC {
-                cache[track.id] = lpState
-                activeProviderByTrack[track.id] = .lyricsPlus
-                return lpState
-            }
-            bestLineCandidate = lpState
-            bestLineProvider = .lyricsPlus
-        }
+        var collectedResults: [LyricsProvider: LyricsState] = [:]
 
-        // 1b. Unison (crowdsourced Better Lyrics TTML by YouTube video ID)
-        if let uState = await fetchFromUnison(
-            track: track,
-            duration: duration,
-            isKaraokeForInstrumental: isInstrumentalTrack
-        ) {
-            recordProviderResult(trackID: track.id, provider: .unison, state: uState, setActive: false)
-            if case .loaded(_, _, let isELRC, _) = uState, isELRC {
-                cache[track.id] = uState
-                activeProviderByTrack[track.id] = .unison
-                return uState
-            }
-            if bestLineCandidate == nil || (Self.isSyncedState(uState) && !Self.isSyncedState(bestLineCandidate)) {
-                bestLineCandidate = uState
-                bestLineProvider = .unison
-            }
-        }
-
-        // 2. BetterLyrics (Apple Music-format TTML with word/syllable timing)
-        if let blState = await fetchFromBetterLyrics(
-            title: searchPrimaryTitle,
-            artist: primaryArtist,
-            album: allowDurationConstraint ? cleanAlbum : "",
-            duration: allowDurationConstraint ? duration : 0,
-            isKaraokeForInstrumental: isInstrumentalTrack
-        ) {
-            recordProviderResult(trackID: track.id, provider: .betterLyrics, state: blState, setActive: false)
-            if case .loaded(_, _, let isELRC, _) = blState, isELRC {
-                cache[track.id] = blState
-                activeProviderByTrack[track.id] = .betterLyrics
-                return blState
-            }
-            if bestLineCandidate == nil {
-                bestLineCandidate = blState
-                bestLineProvider = .betterLyrics
-            }
-        }
-
-        // 3. BiniLyrics (Apple Music TTML with exact syllable/word begin & end timestamps)
-        if let ttmlState = await fetchFromBiniLyrics(
-            title: searchPrimaryTitle,
-            artist: primaryArtist,
-            artistCandidates: artistCandidates,
-            album: allowDurationConstraint ? cleanAlbum : "",
-            duration: allowDurationConstraint ? duration : 0,
-            enforceDuration: allowDurationConstraint,
-            isKaraokeForInstrumental: isInstrumentalTrack,
-            requireLiveMatch: isLiveOrTimingVariant,
-            maxDurationDelta: maxDurationDelta
-        ) {
-            recordProviderResult(trackID: track.id, provider: .biniLyrics, state: ttmlState, setActive: false)
-            if case .loaded(_, _, let isELRC, _) = ttmlState, isELRC {
-                cache[track.id] = ttmlState
-                activeProviderByTrack[track.id] = .biniLyrics
-                return ttmlState
-            }
-            if bestLineCandidate == nil {
-                bestLineCandidate = ttmlState
-                bestLineProvider = .biniLyrics
-            }
-        }
-
-        // 4. SimpMusic Lyrics (YouTube video ID + search synced LRC/rich-sync)
-        if let simpState = await fetchFromSimpMusic(
-            track: track,
-            title: searchPrimaryTitle,
-            artist: primaryArtist,
-            duration: duration,
-            isKaraokeForInstrumental: isInstrumentalTrack
-        ) {
-            recordProviderResult(trackID: track.id, provider: .simpMusic, state: simpState, setActive: false)
-            if case .loaded(_, _, let isELRC, _) = simpState, isELRC {
-                cache[track.id] = simpState
-                activeProviderByTrack[track.id] = .simpMusic
-                return simpState
-            }
-            if bestLineCandidate == nil || (Self.isSyncedState(simpState) && !Self.isSyncedState(bestLineCandidate)) {
-                bestLineCandidate = simpState
-                bestLineProvider = .simpMusic
-            }
-        }
-
-        // 5. NetEase Cloud Music (synced LRC fallback with huge international catalog)
-        if let neState = await fetchFromNetEase(
-            title: searchPrimaryTitle,
-            artist: primaryArtist,
-            artistCandidates: artistCandidates,
-            duration: allowDurationConstraint ? duration : 0,
-            isKaraokeForInstrumental: isInstrumentalTrack
-        ) {
-            recordProviderResult(trackID: track.id, provider: .netease, state: neState, setActive: false)
-            if bestLineCandidate == nil || (Self.isSyncedState(neState) && !Self.isSyncedState(bestLineCandidate)) {
-                bestLineCandidate = neState
-                bestLineProvider = .netease
-            }
-        }
-
-        // 6. KuGou Music (synced LRC Base64)
-        if !Self.isSyncedState(bestLineCandidate),
-           let kgState = await fetchFromKuGou(
-               title: searchPrimaryTitle,
-               artist: primaryArtist,
-               duration: duration,
-               isKaraokeForInstrumental: isInstrumentalTrack
-           ) {
-            recordProviderResult(trackID: track.id, provider: .kugou, state: kgState, setActive: false)
-            if bestLineCandidate == nil || (Self.isSyncedState(kgState) && !Self.isSyncedState(bestLineCandidate)) {
-                bestLineCandidate = kgState
-                bestLineProvider = .kugou
-            }
-        }
-
-        // 7. QQ Music (synced LRC)
-        if !Self.isSyncedState(bestLineCandidate),
-           let qqState = await fetchFromQQMusic(
-               title: searchPrimaryTitle,
-               artist: primaryArtist,
-               duration: duration,
-               isKaraokeForInstrumental: isInstrumentalTrack
-           ) {
-            recordProviderResult(trackID: track.id, provider: .qqMusic, state: qqState, setActive: false)
-            if bestLineCandidate == nil || (Self.isSyncedState(qqState) && !Self.isSyncedState(bestLineCandidate)) {
-                bestLineCandidate = qqState
-                bestLineProvider = .qqMusic
-            }
-        }
-
-        // 8. Lyrics.ovh (plain text last resort when no synced lyrics matched yet)
-        if bestLineCandidate == nil,
-           let ovhState = await fetchFromLyricsOvh(
-               title: exactTitle,
-               artist: primaryArtist,
-               isKaraokeForInstrumental: isInstrumentalTrack
-           ) {
-            recordProviderResult(trackID: track.id, provider: .lyricsOvh, state: ovhState, setActive: false)
-            bestLineCandidate = ovhState
-            bestLineProvider = .lyricsOvh
-        }
-
-        // 3. LRCLIB fallback (exact lookup + strict search)
-        if let exact = await fetchExact(
-            artist: primaryArtist,
-            title: searchPrimaryTitle,
-            album: allowDurationConstraint ? cleanAlbum : "",
-            duration: allowDurationConstraint ? duration : 0
-        ),
-           Self.isStrictMatch(recordTitle: exact.trackName, recordArtist: exact.artistName, cleanTitle: exactTitle, artistCandidates: artistCandidates),
-           (!isLiveOrTimingVariant || Self.matchesLiveOrTimingMarker(recordTitle: exact.trackName, targetTitle: track.title)),
-           Self.isDurationAcceptable(recordDuration: exact.duration, targetDuration: duration, enforce: allowDurationConstraint, tolerance: maxDurationDelta),
-           exact.instrumental != true {
-            let state = Self.buildState(from: exact, isKaraokeForInstrumental: isInstrumentalTrack)
-            if case .loaded(_, let isSynced, let isELRC, _) = state {
-                recordProviderResult(trackID: track.id, provider: .lrclib, state: state, setActive: false)
-                if isELRC {
-                    cache[track.id] = state
-                    activeProviderByTrack[track.id] = .lrclib
-                    return state
+        await Self.$currentTransientErrorFlag.withValue(errorFlag) {
+            // Consulta los proveedores principales en paralelo respetando el orden de preferencia
+            await withTaskGroup(of: (LyricsProvider, LyricsState?).self) { group in
+                group.addTask {
+                    let s = await self.fetchFromLyricsPlus(
+                        title: searchPrimaryTitle,
+                        artist: primaryArtist,
+                        artistCandidates: artistCandidates,
+                        album: allowDurationConstraint ? cleanAlbum : "",
+                        duration: allowDurationConstraint ? duration : 0,
+                        enforceDuration: allowDurationConstraint,
+                        isKaraokeForInstrumental: isInstrumentalTrack,
+                        requireLiveMatch: isLiveOrTimingVariant,
+                        maxDurationDelta: maxDurationDelta
+                    )
+                    return (.lyricsPlus, s)
                 }
-                if bestLineCandidate == nil || (isSynced && !Self.isSyncedState(bestLineCandidate)) {
-                    bestLineCandidate = state
-                    bestLineProvider = .lrclib
+                group.addTask {
+                    let s = await self.fetchFromUnison(
+                        track: track,
+                        duration: duration,
+                        isKaraokeForInstrumental: isInstrumentalTrack
+                    )
+                    return (.unison, s)
+                }
+                group.addTask {
+                    let s = await self.fetchFromBetterLyrics(
+                        title: searchPrimaryTitle,
+                        artist: primaryArtist,
+                        album: allowDurationConstraint ? cleanAlbum : "",
+                        duration: allowDurationConstraint ? duration : 0,
+                        isKaraokeForInstrumental: isInstrumentalTrack
+                    )
+                    return (.betterLyrics, s)
+                }
+                group.addTask {
+                    let s = await self.fetchFromBiniLyrics(
+                        title: searchPrimaryTitle,
+                        artist: primaryArtist,
+                        artistCandidates: artistCandidates,
+                        album: allowDurationConstraint ? cleanAlbum : "",
+                        duration: allowDurationConstraint ? duration : 0,
+                        enforceDuration: allowDurationConstraint,
+                        isKaraokeForInstrumental: isInstrumentalTrack,
+                        requireLiveMatch: isLiveOrTimingVariant,
+                        maxDurationDelta: maxDurationDelta
+                    )
+                    return (.biniLyrics, s)
+                }
+                group.addTask {
+                    let s = await self.fetchFromSimpMusic(
+                        track: track,
+                        title: searchPrimaryTitle,
+                        artist: primaryArtist,
+                        duration: duration,
+                        isKaraokeForInstrumental: isInstrumentalTrack
+                    )
+                    return (.simpMusic, s)
+                }
+                group.addTask {
+                    let s = await self.fetchFromNetEase(
+                        title: searchPrimaryTitle,
+                        artist: primaryArtist,
+                        artistCandidates: artistCandidates,
+                        duration: allowDurationConstraint ? duration : 0,
+                        isKaraokeForInstrumental: isInstrumentalTrack
+                    )
+                    return (.netease, s)
+                }
+                group.addTask {
+                    if let exact = await self.fetchExact(
+                        artist: primaryArtist,
+                        title: searchPrimaryTitle,
+                        album: allowDurationConstraint ? cleanAlbum : "",
+                        duration: allowDurationConstraint ? duration : 0
+                    ) {
+                        let state = Self.buildState(from: exact, isKaraokeForInstrumental: isInstrumentalTrack)
+                        if case .loaded = state {
+                            return (.lrclib, state)
+                        }
+                    }
+                    return (.lrclib, nil)
+                }
+
+                for await (provider, maybeState) in group {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        return
+                    }
+                    if let state = maybeState, case .loaded = state {
+                        collectedResults[provider] = state
+                        self.recordProviderResult(trackID: track.id, provider: provider, state: state, setActive: false)
+                        // Si llegó letra por sílabas del proveedor preferido, cancela el resto de inmediato
+                        if provider == preferredProvider,
+                           case .loaded(_, _, let isELRC, _) = state, isELRC {
+                            group.cancelAll()
+                            break
+                        }
+                    }
                 }
             }
-        }
 
-        if !Self.isSyncedState(bestLineCandidate) {
-            var searchQueries: [String] = []
-            if isLiveOrTimingVariant {
-                if !cleanAlbum.isEmpty {
-                    searchQueries.append("\(primaryArtist) \(sanitizedTitle) \(cleanAlbum)")
+            if Task.isCancelled { return }
+
+            // Fallback estrictamente ordenado de búsqueda LRCLib si no hubo resultado aún
+            if collectedResults.isEmpty && !Task.isCancelled {
+                var searchQueries: [String] = []
+                searchQueries.append("\(primaryArtist) \(searchPrimaryTitle)")
+                if searchPrimaryTitle != exactTitle {
+                    searchQueries.append("\(primaryArtist) \(exactTitle)")
                 }
-                searchQueries.append("\(primaryArtist) \(sanitizedTitle)")
-            } else {
-                if !cleanAlbum.isEmpty {
-                    searchQueries.append("\(primaryArtist) \(exactTitle) \(cleanAlbum)")
-                }
-                searchQueries.append("\(primaryArtist) \(exactTitle)")
-                if exactTitle != cleanTitle {
+                if cleanTitle != exactTitle {
                     searchQueries.append("\(primaryArtist) \(cleanTitle)")
                 }
+                var seenQueries = Set<String>()
+                searchQueries = searchQueries.filter { seenQueries.insert($0.lowercased()).inserted }
+
+                for q in searchQueries {
+                    if Task.isCancelled { return }
+                    let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    if let best = await self.searchStrictMatch(
+                        query: trimmed,
+                        cleanTitle: exactTitle,
+                        rawTargetTitle: track.title,
+                        expectedAlbum: cleanAlbum,
+                        artistCandidates: artistCandidates,
+                        targetDuration: duration,
+                        enforceDuration: allowDurationConstraint,
+                        preferVocalForKaraoke: isInstrumentalTrack || (isAlternateTrack && !isLiveOrTimingVariant),
+                        requireLiveMatch: isLiveOrTimingVariant,
+                        maxDurationDelta: maxDurationDelta
+                    ) {
+                        if Task.isCancelled { return }
+                        let state = Self.buildState(from: best, isKaraokeForInstrumental: isInstrumentalTrack)
+                        if case .loaded(_, let isSynced, _, _) = state {
+                            collectedResults[.lrclib] = state
+                            self.recordProviderResult(trackID: track.id, provider: .lrclib, state: state, setActive: false)
+                            if isSynced { break }
+                        }
+                    }
+                }
             }
 
-            var seenQueries = Set<String>()
-            searchQueries = searchQueries.filter { seenQueries.insert($0.lowercased()).inserted }
-
-            for q in searchQueries {
-                let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                if let best = await searchStrictMatch(
-                    query: trimmed,
+            // Reintento sin corte de duración para pistas de YouTube Music
+            if collectedResults.isEmpty && isYouTubeTrack && !Task.isCancelled {
+                if let lpRelaxed = await self.fetchFromLyricsPlus(
+                    title: exactTitle,
+                    artist: primaryArtist,
+                    artistCandidates: artistCandidates,
+                    album: "",
+                    duration: 0,
+                    enforceDuration: false,
+                    isKaraokeForInstrumental: false,
+                    requireLiveMatch: false,
+                    maxDurationDelta: maxDurationDelta
+                ), !Task.isCancelled {
+                    collectedResults[.lyricsPlus] = lpRelaxed
+                    self.recordProviderResult(trackID: track.id, provider: .lyricsPlus, state: lpRelaxed, setActive: false)
+                } else if !Task.isCancelled, let ttmlRelaxed = await self.fetchFromBiniLyrics(
+                    title: exactTitle,
+                    artist: primaryArtist,
+                    artistCandidates: artistCandidates,
+                    album: "",
+                    duration: 0,
+                    enforceDuration: false,
+                    isKaraokeForInstrumental: false,
+                    requireLiveMatch: false,
+                    maxDurationDelta: maxDurationDelta
+                ), !Task.isCancelled {
+                    collectedResults[.biniLyrics] = ttmlRelaxed
+                    self.recordProviderResult(trackID: track.id, provider: .biniLyrics, state: ttmlRelaxed, setActive: false)
+                } else if !Task.isCancelled, let lrclibRelaxed = await self.searchStrictMatch(
+                    query: "\(primaryArtist) \(exactTitle)",
                     cleanTitle: exactTitle,
                     rawTargetTitle: track.title,
-                    expectedAlbum: cleanAlbum,
+                    expectedAlbum: "",
                     artistCandidates: artistCandidates,
-                    targetDuration: duration,
-                    enforceDuration: allowDurationConstraint,
-                    preferVocalForKaraoke: isInstrumentalTrack || (isAlternateTrack && !isLiveOrTimingVariant),
-                    requireLiveMatch: isLiveOrTimingVariant,
+                    targetDuration: 0,
+                    enforceDuration: false,
+                    preferVocalForKaraoke: false,
+                    requireLiveMatch: false,
                     maxDurationDelta: maxDurationDelta
-                ) {
-                    let state = Self.buildState(from: best, isKaraokeForInstrumental: isInstrumentalTrack)
-                    if case .loaded(_, let isSynced, let isELRC, _) = state {
-                        recordProviderResult(trackID: track.id, provider: .lrclib, state: state, setActive: false)
-                        if isELRC {
-                            cache[track.id] = state
-                            activeProviderByTrack[track.id] = .lrclib
-                            return state
-                        }
-                        if bestLineCandidate == nil || (isSynced && !Self.isSyncedState(bestLineCandidate)) {
-                            bestLineCandidate = state
-                            bestLineProvider = .lrclib
-                        }
-                        if isSynced { break }
+                ), !Task.isCancelled {
+                    let state = Self.buildState(from: lrclibRelaxed, isKaraokeForInstrumental: false)
+                    if case .loaded = state {
+                        collectedResults[.lrclib] = state
+                        self.recordProviderResult(trackID: track.id, provider: .lrclib, state: state, setActive: false)
                     }
                 }
             }
         }
 
-        // For YouTube Music tracks only: if strict duration rejected the real studio lyrics
-        // (e.g., music video or extended outro), retry once with strict title+artist match and no duration cutoff.
-        if bestLineCandidate == nil && isYouTubeTrack {
-            if let lpRelaxed = await fetchFromLyricsPlus(
-                title: exactTitle,
-                artist: primaryArtist,
-                artistCandidates: artistCandidates,
-                album: "",
-                duration: 0,
-                enforceDuration: false,
-                isKaraokeForInstrumental: false,
-                requireLiveMatch: false,
-                maxDurationDelta: maxDurationDelta
-            ) {
-                bestLineCandidate = lpRelaxed
-                bestLineProvider = .lyricsPlus
-                recordProviderResult(trackID: track.id, provider: .lyricsPlus, state: lpRelaxed, setActive: false)
-            } else if let ttmlRelaxed = await fetchFromBiniLyrics(
-                title: exactTitle,
-                artist: primaryArtist,
-                artistCandidates: artistCandidates,
-                album: "",
-                duration: 0,
-                enforceDuration: false,
-                isKaraokeForInstrumental: false,
-                requireLiveMatch: false,
-                maxDurationDelta: maxDurationDelta
-            ) {
-                bestLineCandidate = ttmlRelaxed
-                bestLineProvider = .biniLyrics
-                recordProviderResult(trackID: track.id, provider: .biniLyrics, state: ttmlRelaxed, setActive: false)
-            } else if let lrclibRelaxed = await searchStrictMatch(
-                query: "\(primaryArtist) \(exactTitle)",
-                cleanTitle: exactTitle,
-                rawTargetTitle: track.title,
-                expectedAlbum: "",
-                artistCandidates: artistCandidates,
-                targetDuration: 0,
-                enforceDuration: false,
-                preferVocalForKaraoke: false,
-                requireLiveMatch: false,
-                maxDurationDelta: maxDurationDelta
-            ) {
-                let state = Self.buildState(from: lrclibRelaxed, isKaraokeForInstrumental: false)
-                if case .loaded = state {
-                    bestLineCandidate = state
-                    bestLineProvider = .lrclib
-                    recordProviderResult(trackID: track.id, provider: .lrclib, state: state, setActive: false)
-                }
+        // Nunca escribir cache, activeProvider ni disco si la tarea fue cancelada
+        guard !Task.isCancelled else {
+            return .notFound
+        }
+
+        // Selección respetando prioridad: 1) ELRC (sílabas), 2) sincronizada por líneas, 3) texto plano
+        var bestELRC: (LyricsProvider, LyricsState)?
+        var bestSynced: (LyricsProvider, LyricsState)?
+        var bestPlain: (LyricsProvider, LyricsState)?
+
+        for provider in priorityOrder {
+            guard let state = collectedResults[provider],
+                  case .loaded(_, let isSynced, let isELRC, _) = state else { continue }
+            if isELRC && bestELRC == nil {
+                bestELRC = (provider, state)
+            } else if isSynced && bestSynced == nil {
+                bestSynced = (provider, state)
+            } else if bestPlain == nil {
+                bestPlain = (provider, state)
             }
         }
 
-        // If no strict vocal match was found across any provider, never invent or show wrong lyrics.
-        let finalState = bestLineCandidate ?? .notFound
-        if case .loaded = finalState {
-            cache[track.id] = finalState
-            if let bestLineProvider {
-                activeProviderByTrack[track.id] = bestLineProvider
-            }
-        } else if !isYouTubeTrack {
-            cache[track.id] = finalState
+        let hadTransientError = errorFlag.hadError
+
+        if let (provider, state) = bestELRC {
+            cache[track.id] = state
+            activeProviderByTrack[track.id] = provider
+            saveDiskCachedLyrics(state, provider: provider, for: track.id)
+            return state
         }
-        return finalState
+
+        if let (provider, state) = bestSynced ?? bestPlain {
+            // No guardar como definitiva una letra solo por líneas si hubo errores transitorios de proveedores
+            if !hadTransientError {
+                cache[track.id] = state
+                activeProviderByTrack[track.id] = provider
+                saveDiskCachedLyrics(state, provider: provider, for: track.id)
+            }
+            return state
+        }
+
+        // Solo guardar .notFound si ningún proveedor tuvo error de red, timeout o 5xx
+        if !hadTransientError && !isYouTubeTrack {
+            cache[track.id] = .notFound
+        }
+        return .notFound
     }
 
     /// Manually fetches or switches to a specific lyrics provider for the given track.
@@ -799,6 +850,7 @@ final class LyricsService: ObservableObject {
         if let cached = providerResultsByTrack[track.id]?[provider], case .loaded = cached {
             cache[track.id] = cached
             activeProviderByTrack[track.id] = provider
+            saveDiskCachedLyrics(cached, provider: provider, for: track.id)
             revision &+= 1
             return cached
         }
@@ -990,9 +1042,13 @@ final class LyricsService: ObservableObject {
             }
         }
 
+        guard !Task.isCancelled else {
+            return cache[track.id] ?? .notFound
+        }
         if let found, case .loaded = found {
             recordProviderResult(trackID: track.id, provider: provider, state: found, setActive: true)
             cache[track.id] = found
+            saveDiskCachedLyrics(found, provider: provider, for: track.id)
             revision &+= 1
             return found
         } else {
@@ -1005,6 +1061,7 @@ final class LyricsService: ObservableObject {
     func resetToAutoProvider(for track: PlayableTrack, duration: Double) async -> LyricsState {
         cache.removeValue(forKey: track.id)
         activeProviderByTrack.removeValue(forKey: track.id)
+        deleteDiskCachedLyrics(for: track.id)
         let result = await fetchLyrics(for: track, duration: duration)
         revision &+= 1
         return result
@@ -1143,7 +1200,7 @@ final class LyricsService: ObservableObject {
             guard let url = components.url else { continue }
 
             do {
-                let (data, response) = try await session.data(from: url)
+                let (data, response) = try await trackedData(from: url)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { continue }
                 let decoded = try JSONDecoder().decode(LyricsPlusResponse.self, from: data)
                 guard let rawLines = decoded.lyrics, !rawLines.isEmpty else { continue }
@@ -1445,7 +1502,7 @@ final class LyricsService: ObservableObject {
             return nil
         }
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await trackedData(from: url)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             let rawText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !rawText.isEmpty else { return nil }
@@ -1507,7 +1564,7 @@ final class LyricsService: ObservableObject {
         guard let searchURL = components.url else { return nil }
 
         do {
-            let (data, resp) = try await session.data(from: searchURL)
+            let (data, resp) = try await trackedData(from: searchURL)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let candidates = root["candidates"] as? [[String: Any]],
@@ -1526,7 +1583,7 @@ final class LyricsService: ObservableObject {
                 URLQueryItem(name: "charset", value: "utf8")
             ]
             guard let dlURL = dlComp.url else { return nil }
-            let (dlData, dlResp) = try await session.data(from: dlURL)
+            let (dlData, dlResp) = try await trackedData(from: dlURL)
             guard let dlHTTP = dlResp as? HTTPURLResponse, dlHTTP.statusCode == 200,
                   let dlJSON = try? JSONSerialization.jsonObject(with: dlData) as? [String: Any],
                   let b64 = dlJSON["content"] as? String,
@@ -1571,7 +1628,7 @@ final class LyricsService: ObservableObject {
         do {
             var req = URLRequest(url: searchURL)
             req.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await trackedData(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let dataObj = root["data"] as? [String: Any],
@@ -1589,7 +1646,7 @@ final class LyricsService: ObservableObject {
             guard let lrcURL = lrcComp.url else { return nil }
             var lreq = URLRequest(url: lrcURL)
             lreq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
-            let (ldata, lresp) = try await session.data(for: lreq)
+            let (ldata, lresp) = try await trackedData(for: lreq)
             guard let lhttp = lresp as? HTTPURLResponse, lhttp.statusCode == 200,
                   let lroot = try? JSONSerialization.jsonObject(with: ldata) as? [String: Any],
                   let lrc = lroot["lyric"] as? String,
@@ -1622,7 +1679,7 @@ final class LyricsService: ObservableObject {
             return nil
         }
         do {
-            let (data, resp) = try await session.data(from: url)
+            let (data, resp) = try await trackedData(from: url)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let plain = root["lyrics"] as? String,
@@ -1669,7 +1726,7 @@ final class LyricsService: ObservableObject {
             guard let url = components.url else { continue }
 
             do {
-                let (data, response) = try await session.data(from: url)
+                let (data, response) = try await trackedData(from: url)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { continue }
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let ttml = (json["ttml"] as? String) ?? (json["lyrics"] as? String),
@@ -1732,7 +1789,7 @@ final class LyricsService: ObservableObject {
         isKaraokeForInstrumental: Bool
     ) async -> LyricsState? {
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await trackedData(from: url)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
 
@@ -1803,7 +1860,7 @@ final class LyricsService: ObservableObject {
         do {
             var req = URLRequest(url: searchURL)
             req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await trackedData(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let result = root["result"] as? [String: Any],
@@ -1836,7 +1893,7 @@ final class LyricsService: ObservableObject {
             }
             var lreq = URLRequest(url: lyricURL)
             lreq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-            let (ldata, lresp) = try await session.data(for: lreq)
+            let (ldata, lresp) = try await trackedData(for: lreq)
             guard let lhttp = lresp as? HTTPURLResponse, lhttp.statusCode == 200,
                   let lroot = try? JSONSerialization.jsonObject(with: ldata) as? [String: Any],
                   let lrcObj = lroot["lrc"] as? [String: Any],
@@ -1888,7 +1945,7 @@ final class LyricsService: ObservableObject {
         guard let url = components.url else { return nil }
 
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await trackedData(from: url)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             let decoded = try JSONDecoder().decode(BiniLyricsResponse.self, from: data)
             guard let results = decoded.results, !results.isEmpty else { return nil }
@@ -1939,7 +1996,7 @@ final class LyricsService: ObservableObject {
             if let inline = match.ttml, !inline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ttmlXML = inline
             } else if let urlStr = match.lyricsUrl, let ttmlURL = URL(string: urlStr) {
-                let (ttmlData, ttmlResp) = try await session.data(from: ttmlURL)
+                let (ttmlData, ttmlResp) = try await trackedData(from: ttmlURL)
                 guard let ttmlHTTP = ttmlResp as? HTTPURLResponse, ttmlHTTP.statusCode == 200 else { return nil }
                 ttmlXML = String(data: ttmlData, encoding: .utf8)
             } else {
@@ -1985,7 +2042,7 @@ final class LyricsService: ObservableObject {
         guard let url = components.url else { return nil }
 
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await trackedData(from: url)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 return nil
             }
@@ -2012,7 +2069,7 @@ final class LyricsService: ObservableObject {
         guard let url = components.url else { return nil }
 
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await trackedData(from: url)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 return nil
             }

@@ -100,6 +100,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 coordinator.cancelActiveReorder()
             }
             coordinator.applySnapshot(animated: true, forceInitialOffset: false)
+            coordinator.reconfigureVisibleHeaders()
             DispatchQueue.main.async {
                 coordinator.scrollToCurrentAnchor(animated: true)
             }
@@ -112,6 +113,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         }
 
         coordinator.applySnapshot(animated: true, forceInitialOffset: false)
+        coordinator.reconfigureVisibleHeaders()
     }
 
     // MARK: - Container & Managed Collection View
@@ -328,6 +330,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         private var displayLink: CADisplayLink?
         private var historyLookup: [String: PlayableTrack] = [:]
         private var upcomingLookup: [UUID: QueueUpcomingItem] = [:]
+        private var lastVisualSignature: String = ""
 
         // Haptics reutilizados y preparados (con histéresis de 8 pt)
         private let lightGenerator = UIImpactFeedbackGenerator(style: .light)
@@ -637,8 +640,20 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         func applySnapshot(animated: Bool, forceInitialOffset: Bool) {
             guard let dataSource else { return }
 
-            historyLookup = Dictionary(uniqueKeysWithValues: parent.historyItems.map { ($0.id, $0) })
-            upcomingLookup = Dictionary(uniqueKeysWithValues: parent.upcomingItems.map { ($0.uuid, $0) })
+            let oldHistory = historyLookup
+            let oldUpcoming = upcomingLookup
+            let newHistory = Dictionary(uniqueKeysWithValues: parent.historyItems.map { ($0.id, $0) })
+            let newUpcoming = Dictionary(uniqueKeysWithValues: parent.upcomingItems.map { ($0.uuid, $0) })
+            let newVisualSig = "\(parent.currentTrack.id)|\(parent.titleOpacity)|\(parent.artistOpacity)|\(parent.textBlend)|\(parent.iconsBlend)|\(parent.isPlaying)"
+            let visualChanged = (newVisualSig != lastVisualSignature)
+
+            historyLookup = newHistory
+            upcomingLookup = newUpcoming
+            lastVisualSignature = newVisualSig
+
+            let previousSnapshot = dataSource.snapshot()
+            let previousItems = previousSnapshot.itemIdentifiers
+            let existingIDs = Set(previousItems)
 
             var snapshot = NSDiffableDataSourceSnapshot<Section, Item>()
             snapshot.appendSections([.history, .current, .upcoming])
@@ -650,13 +665,41 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             snapshot.appendItems([.current(id: parent.currentTrack.id)], toSection: .current)
             snapshot.appendItems(parent.upcomingItems.map { .upcoming(id: $0.uuid) }, toSection: .upcoming)
 
-            let existingIDs = Set(dataSource.snapshot().itemIdentifiers)
-            let reconfigureItems = snapshot.itemIdentifiers.filter { existingIDs.contains($0) }
-            if !reconfigureItems.isEmpty {
-                snapshot.reconfigureItems(reconfigureItems)
+            let newItems = snapshot.itemIdentifiers
+            let structureChanged = (previousItems != newItems)
+
+            // Reconfigura únicamente los items cuyos datos o estilo visual cambiaron
+            var toReconfigure: [Item] = []
+            for item in newItems where existingIDs.contains(item) {
+                switch item {
+                case .history(let id):
+                    guard let n = newHistory[id] else { continue }
+                    let o = oldHistory[id]
+                    if visualChanged || o?.title != n.title || o?.artist != n.artist || o?.isExplicit != n.isExplicit || o?.thumbURL != n.thumbURL || o?.coverURL != n.coverURL {
+                        toReconfigure.append(item)
+                    }
+                case .current:
+                    if visualChanged {
+                        toReconfigure.append(item)
+                    }
+                case .upcoming(let uuid):
+                    guard let n = newUpcoming[uuid] else { continue }
+                    let o = oldUpcoming[uuid]
+                    if visualChanged || o != n || o?.track.isExplicit != n.track.isExplicit || o?.track.thumbURL != n.track.thumbURL || o?.track.coverURL != n.track.coverURL {
+                        toReconfigure.append(item)
+                    }
+                }
             }
 
-            dataSource.apply(snapshot, animatingDifferences: animated) { [weak self] in
+            if !structureChanged && toReconfigure.isEmpty && !forceInitialOffset {
+                return
+            }
+
+            if !toReconfigure.isEmpty {
+                snapshot.reconfigureItems(toReconfigure)
+            }
+
+            dataSource.apply(snapshot, animatingDifferences: animated && structureChanged) { [weak self] in
                 guard let self else { return }
                 self.updateBottomInset()
                 self.applyHeaderClipMasks()
@@ -785,14 +828,27 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
 
         // MARK: Crisp Clipping Mask Under Pinned Headers
 
+        func reconfigureVisibleHeaders() {
+            guard let cv = collectionView else { return }
+            let kind = UICollectionView.elementKindSectionHeader
+            let indexPaths = cv.indexPathsForVisibleSupplementaryElements(ofKind: kind)
+            for ip in indexPaths {
+                guard let header = cv.supplementaryView(forElementKind: kind, at: ip) as? QueueTransparentHeaderView else {
+                    continue
+                }
+                configureHeader(header, indexPath: ip)
+            }
+        }
+
         private func applyHeaderClipMasks() {
             guard let cv = collectionView else { return }
 
             var headerMaxYBySection: [Int: CGFloat] = [:]
-            let visibleHeaders = cv.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader)
-            for header in visibleHeaders {
-                header.layer.zPosition = 10
-                if let ip = cv.indexPath(for: header) ?? findHeaderSection(for: header, in: cv) {
+            let kind = UICollectionView.elementKindSectionHeader
+            let headerIndexPaths = cv.indexPathsForVisibleSupplementaryElements(ofKind: kind)
+            for ip in headerIndexPaths {
+                if let header = cv.supplementaryView(forElementKind: kind, at: ip) {
+                    header.layer.zPosition = 10
                     headerMaxYBySection[ip.section] = header.frame.maxY
                 }
             }
@@ -842,19 +898,6 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             }
 
             CATransaction.commit()
-        }
-
-        private func findHeaderSection(for view: UICollectionReusableView, in cv: UICollectionView) -> IndexPath? {
-            for section in [Section.history, Section.upcoming] {
-                let ip = IndexPath(item: 0, section: section.rawValue)
-                if let attrs = cv.collectionViewLayout.layoutAttributesForSupplementaryView(
-                    ofKind: UICollectionView.elementKindSectionHeader,
-                    at: ip
-                ), abs(attrs.frame.minY - view.frame.minY) < 2, abs(attrs.frame.height - view.frame.height) < 2 {
-                    return ip
-                }
-            }
-            return nil
         }
 
         // MARK: Selection

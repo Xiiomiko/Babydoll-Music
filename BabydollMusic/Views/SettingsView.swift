@@ -326,13 +326,28 @@ struct SettingsView: View {
                         }
                     }
 
+                    Button {
+                        UIPasteboard.general.string = LockScreenArtworkDiagnostics.shared.report()
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    } label: {
+                        Label {
+                            Text(userStore.t("Copiar diagnóstico de carátula animada", "Copy Animated Artwork Diagnostic", "Copiar diagnóstico da capa animada"))
+                        } icon: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                    }
+
                     Button(role: .destructive) {
                         ImageCache.shared.clearAll()
                         catalog.clearCache()
                         AudioCache.shared.clearAll()
-                        Task { await AnimatedArtworkService.shared.clearCache() }
-                        updateCacheSize()
-                        showCacheCleared = true
+                        Task {
+                            await LockScreenAnimatedArtworkCache.shared.clearCache()
+                            await AnimatedArtworkService.shared.clearCache()
+                            updateCacheSize()
+                            showCacheCleared = true
+                        }
                     } label: {
                         HStack {
                             Label {
@@ -520,7 +535,10 @@ struct SettingsView: View {
     }
 
     private func updateCacheSize() {
-        let total = ImageCache.shared.cacheSizeBytes() + catalog.diskCacheBytes() + AudioCache.shared.sizeBytes()
+        let total = ImageCache.shared.cacheSizeBytes()
+            + catalog.diskCacheBytes()
+            + AudioCache.shared.sizeBytes()
+            + LockScreenAnimatedArtworkCache.diskCacheBytesSync()
         cacheSizeText = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
     }
 }

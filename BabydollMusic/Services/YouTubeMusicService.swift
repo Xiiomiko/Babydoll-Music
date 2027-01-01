@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -4447,17 +4448,23 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         guard !idSet.isEmpty else { return }
         let fm = FileManager.default
         let targets = downloadedTracks.filter { idSet.contains($0.id) }
+        let remaining = downloadedTracks.filter { !idSet.contains($0.id) }
+        let stillUsedFiles = Set(remaining.map { $0.fileName.lowercased() })
+        let stillUsedCovers = Set(remaining.compactMap { $0.coverFileName?.lowercased() })
+
         for rec in targets {
-            let fileURL = appDownloadsFolderURL.appendingPathComponent(rec.fileName)
-            try? fm.removeItem(at: fileURL)
-            removeExternalFileIfPresent(named: rec.fileName)
-            if let coverName = rec.coverFileName {
+            if !stillUsedFiles.contains(rec.fileName.lowercased()) {
+                let fileURL = appDownloadsFolderURL.appendingPathComponent(rec.fileName)
+                try? fm.removeItem(at: fileURL)
+                removeExternalFileIfPresent(named: rec.fileName)
+            }
+            if let coverName = rec.coverFileName, !stillUsedCovers.contains(coverName.lowercased()) {
                 let coverURL = coversFolderURL.appendingPathComponent(coverName)
                 try? fm.removeItem(at: coverURL)
             }
             LyricsService.shared.deleteOfflineLyrics(for: rec.id)
         }
-        downloadedTracks.removeAll { idSet.contains($0.id) }
+        downloadedTracks = remaining
         saveDownloadedIndex()
     }
 
@@ -4514,10 +4521,10 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                     outURL = finalURL
                 }
 
-                await persistCopyAndRecord(track: track, tempURL: outURL, playlistTitle: playlistTitle)
+                let savedFileName = try persistCopyAndRecord(track: track, tempURL: outURL, playlistTitle: playlistTitle)
 
                 if let folderURL = resolveSavedFolderURL() {
-                    if let savedName = try? saveToSecurityScopedFolder(fileURL: outURL, folderURL: folderURL) {
+                    if let savedName = try? saveToSecurityScopedFolder(fileURL: outURL, folderURL: folderURL, preferredFileName: savedFileName) {
                         try? FileManager.default.removeItem(at: outURL)
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         presentInfoAlert(
@@ -4531,7 +4538,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 presentInfoAlert(
                     title: "Descarga completa",
-                    message: "Se guardó \(outURL.lastPathComponent) en Biblioteca › Descargas."
+                    message: "Se guardó \(savedFileName) en Biblioteca › Descargas."
                 )
             } catch {
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
@@ -4578,28 +4585,53 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         }
     }
 
-    private func persistCopyAndRecord(track: PlayableTrack, tempURL: URL, playlistTitle: String? = nil) async {
+    private func shortIDHash(_ id: String) -> String {
+        let digest = SHA256.hash(data: Data(id.utf8))
+        return digest.prefix(3).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func uniqueDownloadFileName(for track: PlayableTrack, proposedFileName: String) -> String {
+        // Si ya existe un registro para el mismo track.id, reutiliza su nombre actual (no renombra descargas existentes)
+        if let existing = downloadedTracks.first(where: { $0.id == track.id }) {
+            return existing.fileName
+        }
+
+        let usedByOthers = Set(
+            downloadedTracks
+                .filter { $0.id != track.id }
+                .map { $0.fileName.lowercased() }
+        )
         let fm = FileManager.default
-        let dest = appDownloadsFolderURL.appendingPathComponent(tempURL.lastPathComponent)
+        let proposedExists = fm.fileExists(atPath: appDownloadsFolderURL.appendingPathComponent(proposedFileName).path)
+        if !usedByOthers.contains(proposedFileName.lowercased()) && !proposedExists {
+            return proposedFileName
+        }
+
+        let ext = (proposedFileName as NSString).pathExtension
+        let stem = (proposedFileName as NSString).deletingPathExtension
+        let suffix = " - \(shortIDHash(track.id))"
+        let maxStemLen = max(1, 80 - suffix.count)
+        let trimmedStem = String(stem.prefix(maxStemLen)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalStem = trimmedStem + suffix
+        return ext.isEmpty ? finalStem : "\(finalStem).\(ext)"
+    }
+
+    @discardableResult
+    private func persistCopyAndRecord(track: PlayableTrack, tempURL: URL, playlistTitle: String? = nil) throws -> String {
+        let fm = FileManager.default
+        let resolvedName = uniqueDownloadFileName(for: track, proposedFileName: tempURL.lastPathComponent)
+        let dest = appDownloadsFolderURL.appendingPathComponent(resolvedName)
         if fm.fileExists(atPath: dest.path) {
-            try? fm.removeItem(at: dest)
+            try fm.removeItem(at: dest)
         }
-        guard (try? fm.copyItem(at: tempURL, to: dest)) != nil else { return }
+        try fm.copyItem(at: tempURL, to: dest)
         let fileSize = ((try? fm.attributesOfItem(atPath: dest.path)[.size]) as? NSNumber)?.int64Value ?? 0
-        let coverName = await cacheCoverLocally(for: track)
-        if downloadLyricsEnabled {
-            let asset = AVURLAsset(url: dest)
-            let durCM = (try? await asset.load(.duration)) ?? .zero
-            let durSec = durCM.seconds
-            let validDur = (durSec.isFinite && durSec > 10) ? durSec : 0
-            let lyricsState = await LyricsService.shared.fetchLyrics(for: track, duration: validDur)
-            LyricsService.shared.saveOfflineLyrics(lyricsState, for: track.id)
-        }
+
         let record = DownloadedTrackRecord(
             id: track.id,
             track: track,
-            fileName: dest.lastPathComponent,
-            coverFileName: coverName,
+            fileName: resolvedName,
+            coverFileName: nil,
             fileSizeBytes: fileSize,
             downloadedAt: Date(),
             playlistTitle: playlistTitle
@@ -4607,6 +4639,38 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         downloadedTracks.removeAll { $0.id == track.id }
         downloadedTracks.insert(record, at: 0)
         saveDownloadedIndex()
+
+        // Busca carátula y letras después en segundo plano y actualiza el registro
+        let shouldFetchLyrics = downloadLyricsEnabled
+        Task { [weak self] in
+            guard let self else { return }
+            if let coverName = await self.cacheCoverLocally(for: track) {
+                if let idx = self.downloadedTracks.firstIndex(where: { $0.id == track.id }) {
+                    let existing = self.downloadedTracks[idx]
+                    let updated = DownloadedTrackRecord(
+                        id: existing.id,
+                        track: existing.track,
+                        fileName: existing.fileName,
+                        coverFileName: coverName,
+                        fileSizeBytes: existing.fileSizeBytes,
+                        downloadedAt: existing.downloadedAt,
+                        playlistTitle: existing.playlistTitle
+                    )
+                    self.downloadedTracks[idx] = updated
+                    self.saveDownloadedIndex()
+                }
+            }
+            if shouldFetchLyrics {
+                let asset = AVURLAsset(url: dest)
+                let durCM = (try? await asset.load(.duration)) ?? .zero
+                let durSec = durCM.seconds
+                let validDur = (durSec.isFinite && durSec > 10) ? durSec : 0
+                let lyricsState = await LyricsService.shared.fetchLyrics(for: track, duration: validDur)
+                LyricsService.shared.saveOfflineLyrics(lyricsState, for: track.id)
+            }
+        }
+
+        return resolvedName
     }
 
     func useAppDownloadsFolder() {
@@ -4762,10 +4826,10 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
             do {
                 let tempURL = try await downloadTrackToTemp(track: track)
                 // Always persist locally for the Apple Music–style Descargas library & offline playback
-                await persistCopyAndRecord(track: track, tempURL: tempURL, playlistTitle: playlistTitle)
+                let savedFileName = try persistCopyAndRecord(track: track, tempURL: tempURL, playlistTitle: playlistTitle)
 
                 if let folderURL = resolveSavedFolderURL() {
-                    if let savedName = try? saveToSecurityScopedFolder(fileURL: tempURL, folderURL: folderURL) {
+                    if let savedName = try? saveToSecurityScopedFolder(fileURL: tempURL, folderURL: folderURL, preferredFileName: savedFileName) {
                         try? FileManager.default.removeItem(at: tempURL)
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         presentInfoAlert(
@@ -4776,7 +4840,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                     }
                 }
                 if UserDefaults.standard.bool(forKey: useAppFolderKey) {
-                    let savedName = tempURL.lastPathComponent
+                    let savedName = savedFileName
                     try? FileManager.default.removeItem(at: tempURL)
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     presentInfoAlert(
@@ -4812,7 +4876,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         Task {
             defer { activeTrackIDs.remove(key); downloadProgress.removeValue(forKey: key) }
             let trimmedAlbum = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            var savedPairs: [(track: PlayableTrack, url: URL)] = []
+            var savedPairs: [(track: PlayableTrack, url: URL, fileName: String)] = []
 
             for (idx, tr) in ytTracks.enumerated() {
                 let effectivePos = tr.rawPos > 0 ? tr.rawPos : (idx + 1)
@@ -4833,9 +4897,9 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                     thumbURL: tr.thumbURL,
                     isExplicit: tr.isExplicit
                 )
-                if let url = try? await downloadTrackToTemp(track: enriched) {
-                    await persistCopyAndRecord(track: enriched, tempURL: url)
-                    savedPairs.append((enriched, url))
+                if let url = try? await downloadTrackToTemp(track: enriched),
+                   let savedName = try? persistCopyAndRecord(track: enriched, tempURL: url) {
+                    savedPairs.append((enriched, url, savedName))
                 }
                 downloadProgress[key] = Double(idx + 1) / Double(max(1, ytTracks.count))
             }
@@ -4849,7 +4913,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
             if let folderURL = resolveSavedFolderURL() {
                 var savedCount = 0
                 for pair in savedPairs {
-                    if (try? saveToSecurityScopedFolder(fileURL: pair.url, folderURL: folderURL)) != nil {
+                    if (try? saveToSecurityScopedFolder(fileURL: pair.url, folderURL: folderURL, preferredFileName: pair.fileName)) != nil {
                         try? FileManager.default.removeItem(at: pair.url)
                         savedCount += 1
                     }
@@ -4881,10 +4945,11 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
         }
     }
 
-    private func saveToSecurityScopedFolder(fileURL: URL, folderURL: URL) throws -> String {
+    private func saveToSecurityScopedFolder(fileURL: URL, folderURL: URL, preferredFileName: String? = nil) throws -> String {
         let accessed = folderURL.startAccessingSecurityScopedResource()
         defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
-        let dest = folderURL.appendingPathComponent(fileURL.lastPathComponent)
+        let targetName = preferredFileName ?? fileURL.lastPathComponent
+        let dest = folderURL.appendingPathComponent(targetName)
         let coordinator = NSFileCoordinator()
         var coordError: NSError?
         var writeError: Error?

@@ -678,13 +678,21 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
         return false
     }
 
-    private func isInsideQueueDragHandle(_ view: UIView?) -> Bool {
-        var current = view
-        while let v = current {
-            if v is QueueDragHandleView { return true }
-            current = v.superview
+    private func isInsideQueueDragHandle(in rootView: UIView?, point: CGPoint) -> Bool {
+        guard let rootView else { return false }
+        let windowPoint = rootView.convert(point, to: nil)
+        func search(_ view: UIView) -> Bool {
+            if view.isHidden || view.alpha < 0.01 { return false }
+            if view is QueueDragHandleView {
+                let localPoint = view.convert(windowPoint, from: nil)
+                return view.bounds.contains(localPoint)
+            }
+            for sub in view.subviews {
+                if search(sub) { return true }
+            }
+            return false
         }
-        return false
+        return search(rootView)
     }
 
     private func enclosingScrollView(for view: UIView?, in rootView: UIView?, point: CGPoint) -> UIScrollView? {
@@ -705,8 +713,10 @@ private final class PopupInteractionGestureCoordinator: NSObject, UIGestureRecog
         if isSliderDragging || isReorderingQueue { return false }
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         let location = pan.location(in: pan.view)
-        if let hit = pan.view?.hitTest(location, with: nil),
-           isInsideScrubber(hit) || isInsideQueueDragHandle(hit) {
+        if let hit = pan.view?.hitTest(location, with: nil), isInsideScrubber(hit) {
+            return false
+        }
+        if isQueueMode && isInsideQueueDragHandle(in: pan.view, point: location) {
             return false
         }
         let velocity = pan.velocity(in: pan.view)
@@ -2441,7 +2451,7 @@ struct NowPlayingView: View {
                         if hTrack.code == "yt" {
                             YouTubeMusicService.shared.recordRecentTrack(hTrack)
                         }
-                        player.play(track: hTrack, in: historyItems)
+                        player.playFromHistory(hTrack)
                     },
                     onClearHistory: {
                         player.clearHistory()

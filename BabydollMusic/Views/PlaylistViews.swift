@@ -163,6 +163,7 @@ struct PlaylistsListView: View {
     @State private var showNewFolder = false
     @State private var folderName = ""
     @State private var editing: UserPlaylist?
+    @State private var playlistPendingDelete: UserPlaylist?
     @State private var moving: UserPlaylist?
     @State private var renaming: PlaylistFolder?
 
@@ -208,6 +209,24 @@ struct PlaylistsListView: View {
             .overlay(alignment: .bottom) { toast }
             .sheet(isPresented: $showNew) { PlaylistEditorSheet(folderID: folderID) }
             .sheet(item: $editing) { PlaylistEditorSheet(existing: $0) }
+        .confirmationDialog(
+            userStore.t("¿Eliminar playlist de la biblioteca?", "Delete playlist from Library?", "Apagar playlist da biblioteca?"),
+            isPresented: Binding(
+                get: { playlistPendingDelete != nil },
+                set: { if !$0 { playlistPendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(userStore.t("Eliminar de la biblioteca", "Delete from Library", "Apagar da biblioteca"), role: .destructive) {
+                if let target = playlistPendingDelete {
+                    userStore.deletePlaylist(id: target.id)
+                }
+                playlistPendingDelete = nil
+            }
+            Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {
+                playlistPendingDelete = nil
+            }
+        }
             .sheet(item: $moving) { MoveToFolderSheet(playlist: $0) }
             .alert(userStore.t("Nueva carpeta", "New Folder", "Nova pasta"), isPresented: $showNewFolder) {
                 TextField(userStore.t("Nombre de carpeta", "Folder name", "Nome da pasta"), text: $folderName)
@@ -405,7 +424,7 @@ struct PlaylistsListView: View {
             Button { editing = playlist } label: { Label(userStore.t("Editar", "Edit", "Editar"), systemImage: "pencil") }
             Button { moving = playlist } label: { Label(userStore.t("Mover a carpeta", "Move to Folder", "Mover para pasta"), systemImage: "folder") }
         }
-        Button(role: .destructive) { userStore.deletePlaylist(id: playlist.id) } label: {
+        Button(role: .destructive) { playlistPendingDelete = playlist } label: {
             Label {
                 Text(userStore.t("Eliminar de la biblioteca", "Delete from Library", "Apagar da biblioteca"))
             } icon: {
@@ -733,6 +752,7 @@ struct PlaylistDetailView: View {
 
     private let playlistID: UUID
     @State private var showEditor = false
+    @State private var confirmDeletePlaylist = false
     @State private var showAddMusic = false
     @State private var tint: Color?
 
@@ -787,8 +807,7 @@ struct PlaylistDetailView: View {
                 Menu {
                     Button { showEditor = true } label: { Label(userStore.t("Editar", "Edit", "Editar"), systemImage: "pencil") }
                     Button(role: .destructive) {
-                        dismiss()
-                        userStore.deletePlaylist(id: playlistID)
+                        confirmDeletePlaylist = true
                     } label: {
                         Label {
                             Text(userStore.t("Eliminar de la biblioteca", "Delete from Library", "Apagar da biblioteca"))
@@ -805,6 +824,17 @@ struct PlaylistDetailView: View {
         .task(id: "\(playlist?.coverFile ?? "")|\(tracks.first?.id ?? "")") { await loadTint() }
         .sheet(isPresented: $showEditor) { PlaylistEditorSheet(existing: playlist) }
         .sheet(isPresented: $showAddMusic) { AddMusicSheet(playlistID: playlistID) }
+        .confirmationDialog(
+            userStore.t("¿Eliminar playlist de la biblioteca?", "Delete playlist from Library?", "Apagar playlist da biblioteca?"),
+            isPresented: $confirmDeletePlaylist,
+            titleVisibility: .visible
+        ) {
+            Button(userStore.t("Eliminar de la biblioteca", "Delete from Library", "Apagar da biblioteca"), role: .destructive) {
+                userStore.deletePlaylist(id: playlistID)
+                dismiss()
+            }
+            Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {}
+        }
     }
 
     @Environment(\.colorScheme) private var systemScheme

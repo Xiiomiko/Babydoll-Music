@@ -114,6 +114,7 @@ struct SearchView: View {
         var id: Self { self }
     }
     @State private var ytIsSearching = false
+    @State private var ytSearchGeneration: Int = 0
     @State private var ytSearchError: String?
     @State private var ytSearchTask: Task<Void, Never>?
 
@@ -132,17 +133,17 @@ struct SearchView: View {
     private var matchingCollections: [CatalogNode] {
         guard !isYouTube, scope == .catalog, !trimmedQuery.isEmpty else { return [] }
         return catalog.allCollections().filter {
-            $0.displayTitle.localizedCaseInsensitiveContains(trimmedQuery)
-                || ($0.year?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
+            $0.displayTitle.localizedStandardContains(trimmedQuery)
+                || ($0.year?.localizedStandardContains(trimmedQuery) ?? false)
         }
     }
 
     private var matchingTracks: [PlayableTrack] {
         guard !isYouTube, !trimmedQuery.isEmpty else { return [] }
-        let source: [PlayableTrack]
+        let candidates: [PlayableTrack]?
         switch scope {
         case .catalog:
-            source = catalog.allTracks
+            candidates = nil
         case .library:
             var seen = Set<String>()
             var lib: [PlayableTrack] = []
@@ -151,25 +152,27 @@ struct SearchView: View {
             }
             for pl in userStore.playlists {
                 for id in pl.trackIDs {
-                    if let t = catalog.allTracks.first(where: { $0.id == id }), seen.insert(t.id).inserted {
+                    if let t = catalog.tracksByID[id], seen.insert(t.id).inserted {
                         lib.append(t)
                     }
                 }
             }
-            source = lib
+            candidates = lib
         }
-        return Array(source.filter {
-            $0.title.localizedCaseInsensitiveContains(trimmedQuery)
-                || $0.artist.localizedCaseInsensitiveContains(trimmedQuery)
-                || $0.collectionTitle.localizedCaseInsensitiveContains(trimmedQuery)
-        }.prefix(80))
+        return catalog.searchTracks(
+            query: trimmedQuery,
+            candidates: candidates,
+            isFavorite: { userStore.isFavorite($0) },
+            playCount: { userStore.playCounts[$0] ?? 0 },
+            limit: 80
+        )
     }
 
     private var ytLibraryArtists: [YouTubeArtistRef] {
         guard isYouTube, scope == .library else { return [] }
         if trimmedQuery.isEmpty { return Array(yt.followedArtists.prefix(30)) }
         return yt.followedArtists.filter {
-            $0.name.localizedCaseInsensitiveContains(trimmedQuery)
+            $0.name.localizedStandardContains(trimmedQuery)
         }
     }
 
@@ -1521,9 +1524,15 @@ struct SearchView: View {
     }
 
     private func performYouTubeSearch(_ text: String) async {
+        ytSearchGeneration &+= 1
+        let gen = ytSearchGeneration
         ytIsSearching = true
         ytSearchError = nil
-        defer { ytIsSearching = false }
+        defer {
+            if gen == ytSearchGeneration {
+                ytIsSearching = false
+            }
+        }
         do {
             async let allTask = yt.searchAll(query: text)
             async let albumsTask = yt.searchAlbums(query: text, limit: 10)
@@ -1533,7 +1542,7 @@ struct SearchView: View {
             let albums = await albumsTask
             let suggestions = await suggTask
             let videos = await videosTask
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, gen == ytSearchGeneration else { return }
             ytArtists = found.artists
             ytAlbums = albums
             ytTracks = found.tracks
@@ -1541,7 +1550,7 @@ struct SearchView: View {
             ytVideos = videos
             ytSongsContinuation = found.songsContinuation
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, gen == ytSearchGeneration else { return }
             ytSearchError = error.localizedDescription
             ytArtists = []
             ytAlbums = []
