@@ -902,6 +902,58 @@ private struct CutoutCircleIcon: View {
     }
 }
 
+/// Un toque cambia de canción; mantener pulsado avanza o retrocede, como en Apple Music.
+private struct HoldToSeekButton<Label: View>: View {
+    let onTap: () -> Void
+    let onHoldStep: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var holdTask: Task<Void, Never>?
+    @State private var didHold = false
+
+    init(onTap: @escaping () -> Void, onHoldStep: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+        self.onTap = onTap
+        self.onHoldStep = onHoldStep
+        self.label = label
+    }
+
+    var body: some View {
+        Button {
+            if !didHold { onTap() }
+            didHold = false
+        } label: {
+            label()
+        }
+        .buttonStyle(PressReportingStyle { pressed in
+            holdTask?.cancel()
+            holdTask = nil
+            guard pressed else { return }
+            didHold = false
+            holdTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled else { return }
+                didHold = true
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                while !Task.isCancelled {
+                    onHoldStep()
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+            }
+        })
+        .onDisappear { holdTask?.cancel() }
+    }
+}
+
+private struct PressReportingStyle: ButtonStyle {
+    let onPressChange: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        TactileScaleButtonStyle(pressedScale: 0.84)
+            .makeBody(configuration: configuration)
+            .onChange(of: configuration.isPressed) { _, pressed in onPressChange(pressed) }
+    }
+}
+
 private struct KeepScreenAwakeModifier: ViewModifier {
     let isActive: Bool
 
@@ -956,6 +1008,8 @@ struct NowPlayingView: View {
     // Relevo portada voladora -> portada de la fila de la cola
     @State private var queueCoverSettled = false
     @State private var queueFlyerHidden = false
+    // La voladora sigue opaca mientras vuelve a la portada expandida
+    @State private var coverReturning = false
     @State private var coverTransitionID = 0
     private static let playerMorph = Animation.spring(response: 0.46, dampingFraction: 0.88)
     @State private var isReorderingQueue = false
@@ -982,6 +1036,9 @@ struct NowPlayingView: View {
     @State private var volHighPopCount = 0
     @State private var animatedPlayerURL: URL?
     @State private var animatedTrackID: String?
+    @State private var isHeroVideoReady = false
+    @State private var showPlaybackErrorAlert = false
+    @State private var activeErrorText = ""
 
     private func trackArtworkKey(for track: PlayableTrack) -> String {
         let cover = (track.coverURL ?? track.thumbURL)?.absoluteString ?? ""
@@ -991,6 +1048,65 @@ struct NowPlayingView: View {
     /// Returns the animated `.m3u8` URL ONLY for the currently playing track+edition,
     /// consulting the synchronous cache on frame 0 so skipping tracks immediately
     /// drops the previous video and avoids flashing a square cover for cached tracks.
+    private func playbackErrorTitle(for raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("bot") || lower.contains("inicia sesión") || lower.contains("sign in") {
+            return userStore.t("YouTube pidió verificación", "YouTube Requested Verification", "O YouTube pediu verificação")
+        }
+        if lower.contains("network") || lower.contains("internet") || lower.contains("offline") || lower.contains("connection") || lower.contains("timed out") {
+            return userStore.t("Problema de conexión", "Connection Issue", "Problema de conexão")
+        }
+        return userStore.t("No se pudo reproducir", "Playback Error", "Não foi possível reproduzir")
+    }
+
+    private func playbackErrorAdvice(for raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("bot") || lower.contains("inicia sesión") || lower.contains("sign in") {
+            return userStore.t(
+                "YouTube bloqueó temporalmente esta red. Cambia entre Wi-Fi y datos móviles, espera unos minutos o vuelve a iniciar sesión.",
+                "YouTube temporarily limited this network. Switch between Wi-Fi and cellular, wait a few minutes, or sign in again.",
+                "O YouTube limitou temporariamente esta rede. Alterne entre Wi-Fi e dados móveis, aguarde alguns minutos ou entre novamente."
+            )
+        }
+        if lower.contains("network") || lower.contains("internet") || lower.contains("offline") || lower.contains("connection") || lower.contains("timed out") {
+            return userStore.t(
+                "Comprueba tu conexión a internet o prueba a cambiar de red e inténtalo de nuevo.",
+                "Check your internet connection or try switching networks and play again.",
+                "Verifique sua conexão com a internet ou tente trocar de rede e reproduzir novamente."
+            )
+        }
+        if lower.contains("operation could not be completed") || lower.contains("avfoundation") || lower.contains("cannot") {
+            return userStore.t(
+                "La fuente de audio no respondió correctamente. Inténtalo de nuevo en unos segundos o cambia de red.",
+                "The audio source didn't respond properly. Try again in a few seconds or switch networks.",
+                "A fonte de áudio não respondeu corretamente. Tente novamente em alguns segundos ou troque de rede."
+            )
+        }
+        return userStore.t(
+            "Inténtalo de nuevo en unos segundos. Si el error continúa, copia el registro para revisarlo.",
+            "Try again in a few seconds. If it keeps happening, copy the log to report it.",
+            "Tente novamente em alguns segundos. Se continuar, copie o registro para analisar."
+        )
+    }
+
+    private func formattedPlaybackErrorLog(_ raw: String) -> String {
+        let title = player.currentTrack?.title ?? "—"
+        let artist = player.currentTrack?.artist ?? "—"
+        let source = (player.currentTrack?.code == "yt") ? "YouTube Music" : "Babydoll"
+        let ios = UIDevice.current.systemVersion
+        let formatter = ISO8601DateFormatter()
+        let date = formatter.string(from: Date())
+        return """
+        Babydoll Music — Registro de reproducción
+        Canción: \(title)
+        Artista: \(artist)
+        Fuente: \(source)
+        Error: \(raw)
+        iOS: \(ios)
+        Fecha: \(date)
+        """
+    }
+
     private var activeAnimatedPlayerURL: URL? {
         guard userStore.animatedArtworkMode != .off,
               let track = player.currentTrack else {
@@ -1049,22 +1165,32 @@ struct NowPlayingView: View {
                     let isHeroShown = !showQueue && !showLyrics
                     ZStack(alignment: .top) {
                         ZStack(alignment: .top) {
+                            // Show static cover only until the video renders its first frame so it never flashes blank
+                            // AND never bleeds through the video's bottom fade mask as a ghost/double image.
                             DirectMirroredStaticArtwork(
                                 url: track.coverURL ?? track.thumbURL,
                                 reflectionHeight: 230
                             )
                             .id((track.coverURL ?? track.thumbURL)?.absoluteString ?? track.id)
                             .frame(width: safeW, height: heroH, alignment: .top)
-                            .opacity(currentVideoURL != nil ? 0.0 : 1.0)
+                            .opacity(currentVideoURL != nil && isHeroVideoReady ? 0.0 : 1.0)
 
                             if let currentVideoURL {
                                 DirectAnimatedArtworkVideo(
                                     url: currentVideoURL,
                                     isVisible: isPresented && isHeroShown,
-                                    reflectionHeight: 230
+                                    reflectionHeight: 230,
+                                    onVideoReady: {
+                                        withAnimation(.easeOut(duration: 0.25)) {
+                                            isHeroVideoReady = true
+                                        }
+                                    }
                                 )
                                 .id(currentVideoURL.absoluteString)
                                 .frame(width: safeW, height: heroH, alignment: .top)
+                                .onDisappear {
+                                    isHeroVideoReady = false
+                                }
                             }
                         }
                         .frame(width: safeW, height: heroH, alignment: .top)
@@ -1074,7 +1200,9 @@ struct NowPlayingView: View {
                     }
                     .frame(width: safeW, height: screenH, alignment: .top)
                     .ignoresSafeArea(edges: .top)
-                    .opacity(isHeroShown ? 1.0 : 0.0)
+                    .animation(isHeroShown ? .easeOut(duration: 0.24).delay(0.2) : .easeOut(duration: 0.16)) {
+                        $0.opacity(isHeroShown ? 1.0 : 0.0)
+                    }
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
@@ -1218,17 +1346,7 @@ struct NowPlayingView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        if let err = player.playbackError {
-                            Text(err)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.red.opacity(0.45), in: Capsule())
-                                .padding(.horizontal, 26)
-                                .padding(.bottom, 8)
-                                .transition(.opacity)
-                        }
+                        // Error de reproducción mostrado como alerta nativa (Liquid Glass).
 
                         let hideChrome = (showLyrics && lyricsControlsHidden) || (showQueue && isReorderingQueue)
                         VStack(spacing: 0) {
@@ -1315,9 +1433,11 @@ struct NowPlayingView: View {
                                 }
                                 Spacer(minLength: 8)
                             }
-                            Button {
+                            HoldToSeekButton {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 player.previousTrack()
+                            } onHoldStep: {
+                                player.seek(to: max(0, player.currentTime - 5))
                             } label: {
                                 Image(systemName: "backward.fill")
                                     .font(.system(size: 32, weight: .semibold))
@@ -1325,35 +1445,32 @@ struct NowPlayingView: View {
                                     .blendMode(cal.iconsBlend.blendMode)
                                     .frame(width: 48, height: 48)
                             }
-                            .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.84))
                             if showVideoExtras { Spacer(minLength: 10) }
 
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 player.togglePlayPause()
                             } label: {
+                                // El icono se queda fijo mientras carga, como en Apple Music
                                 ZStack {
-                                    if player.isBuffering {
-                                        ProgressView()
-                                            .progressViewStyle(.circular)
-                                            .tint(.white)
-                                            .scaleEffect(1.3)
-                                    } else {
-                                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                                            .font(.system(size: 46, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                            .blendMode(cal.iconsBlend.blendMode)
-                                            .contentTransition(.symbolEffect(.replace))
-                                    }
+                                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 46, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .blendMode(cal.iconsBlend.blendMode)
+                                        .contentTransition(.symbolEffect(.replace))
                                 }
                                 .frame(width: 64, height: 64)
                             }
                             .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.82))
                             if showVideoExtras { Spacer(minLength: 10) }
 
-                            Button {
+                            HoldToSeekButton {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 player.nextTrack(userInitiated: true)
+                            } onHoldStep: {
+                                // Se detiene antes del final para no saltar de canción sin querer
+                                guard player.duration > 0 else { return }
+                                player.seek(to: min(player.currentTime + 5, max(0, player.duration - 2)))
                             } label: {
                                 Image(systemName: "forward.fill")
                                     .font(.system(size: 32, weight: .semibold))
@@ -1361,7 +1478,6 @@ struct NowPlayingView: View {
                                     .blendMode(cal.iconsBlend.blendMode)
                                     .frame(width: 48, height: 48)
                             }
-                            .buttonStyle(TactileScaleButtonStyle(pressedScale: 0.84))
 
                             if showVideoExtras {
                                 Spacer(minLength: 8)
@@ -1550,6 +1666,21 @@ struct NowPlayingView: View {
                             } label: {
                                 Group {
                                     if lyricsShowTranslation && !lyricsIsTranslating {
+                                        if #available(iOS 26.0, *) {
+                                            // Vidrio debajo y disco blanco perforado encima (fuera del
+                                            // vidrio, para que no lo recoloree): por el hueco se ve el fondo.
+                                            Color.clear
+                                                .frame(width: translateDiameter, height: translateDiameter)
+                                                .glassEffect(.clear.interactive(), in: Circle())
+                                                .overlay {
+                                                    CutoutCircleIcon(
+                                                        systemName: "translate",
+                                                        pointSize: translatePointSize,
+                                                        diameter: translateDiameter - 2
+                                                    )
+                                                    .foregroundStyle(Color.white.opacity(0.86))
+                                                }
+                                        } else {
                                         // Círculo con el icono perforado: por el hueco se ve el fondo
                                         CutoutCircleIcon(
                                             systemName: "translate",
@@ -1558,6 +1689,7 @@ struct NowPlayingView: View {
                                         )
                                         .foregroundStyle(Color.white.opacity(cal.queueBtnOpacity))
                                         .blendMode(cal.iconsBlend.blendMode)
+                                        }
                                     } else {
                                         if #available(iOS 26.0, *) {
                                             Group {
@@ -1734,7 +1866,9 @@ struct NowPlayingView: View {
                                 x: (showQueue || showLyrics || isVideoHeroOverlay || useExpandedPlayerHero) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
                                 y: (showQueue || showLyrics || isVideoHeroOverlay || useExpandedPlayerHero) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
                             )
-                            .opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? 0.0 : (queueFlyerHidden ? 0.0 : 1.0))
+                            .animation(.easeInOut(duration: 0.14)) {
+                                $0.opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? (coverReturning ? 1.0 : 0.0) : (queueFlyerHidden ? 0.0 : 1.0))
+                            }
                             .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : ((useExpandedPlayerHero && !isVideoHeroOverlay) ? "hero" : "big"), in: artworkNS, isSource: false)
                             .popupTransitionTarget()
                             .animation(.spring(response: 0.42, dampingFraction: 0.86), value: player.isPlaying)
@@ -1796,6 +1930,29 @@ struct NowPlayingView: View {
             }
         }
         .tint(.white)
+        .onChange(of: player.playbackError) { _, newErr in
+            if let err = newErr, !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                activeErrorText = err
+                showPlaybackErrorAlert = true
+            } else {
+                showPlaybackErrorAlert = false
+            }
+        }
+        .alert(
+            playbackErrorTitle(for: activeErrorText),
+            isPresented: $showPlaybackErrorAlert
+        ) {
+            Button(userStore.t("Copiar registro", "Copy Log", "Copiar registro")) {
+                UIPasteboard.general.string = formattedPlaybackErrorLog(activeErrorText)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                player.playbackError = nil
+            }
+            Button(userStore.t("Cerrar", "Close", "Fechar"), role: .cancel) {
+                player.playbackError = nil
+            }
+        } message: {
+            Text(playbackErrorAdvice(for: activeErrorText))
+        }
         .onChange(of: player.currentTrack.map(trackArtworkKey)) { _, newKey in
             guard let newKey,
                   userStore.animatedArtworkMode != .off,
@@ -1877,9 +2034,19 @@ struct NowPlayingView: View {
         }
     }
 
+    private func holdFlyerWhileReturning(_ token: Int) {
+        coverReturning = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 340_000_000)
+            guard token == coverTransitionID else { return }
+            coverReturning = false
+        }
+    }
+
     private func toggleQueue() {
         let next = !showQueue
         let token = resetCoverHandoff()
+        if !next { holdFlyerWhileReturning(token) }
         withAnimation(Self.playerMorph) {
             showQueue = next
             if next {
@@ -1891,6 +2058,7 @@ struct NowPlayingView: View {
             finishCoverHandoff(token)
         }
         if next {
+            player.ensureAutoplayAhead()
             queueStaggerIn = false
             withAnimation(.timingCurve(0.24, 1.02, 0.36, 1.0, duration: 0.38)) {
                 queueStaggerIn = true
@@ -1904,6 +2072,7 @@ struct NowPlayingView: View {
         if !showLyrics && player.isPlayingVideoTrack { return }
         let next = !showLyrics
         let token = resetCoverHandoff()
+        if !next { holdFlyerWhileReturning(token) }
         withAnimation(Self.playerMorph) {
             showLyrics = next
             if next {
@@ -1926,6 +2095,7 @@ struct NowPlayingView: View {
         coverTransitionID += 1
         queueCoverSettled = false
         queueFlyerHidden = false
+        coverReturning = false
         return coverTransitionID
     }
 
@@ -2367,6 +2537,7 @@ struct NowPlayingView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
                     userStore.autoplayEnabled.toggle()
+                    player.autoplaySettingChanged()
                 }
             }
 

@@ -4,7 +4,7 @@ import WidgetKit
 @MainActor
 enum WidgetPublisher {
     private static var lastKey = ""
-    private static var lastTint: [Double] = [0.42, 0.36, 0.48]
+    private static var lastTint: [Double] = WidgetStore.defaultDarkTint
     private static var lastTrackID = ""
     private static var lastArtData: Data?
     private static var queueTask: Task<Void, Never>?
@@ -13,7 +13,7 @@ enum WidgetPublisher {
     static func publish(track: PlayableTrack, playing: Bool, art: UIImage?,
                         queue: [PlayableTrack], index: Int) {
         let start = index + 1
-        let next = start < queue.count ? Array(queue[start..<min(start + 3, queue.count)]) : []
+        let next = start < queue.count ? Array(queue[start..<min(start + 6, queue.count)]) : []
         let isExplicit = track.isExplicit ?? false
         let artSig = art.map { "\(Int($0.size.width))x\(Int($0.size.height))_\($0.hash)" } ?? "nil"
         let key = "\(track.id)|\(playing)|\(isExplicit)|\(artSig)|\(index)|\(next.map(\.id).joined())"
@@ -33,7 +33,7 @@ enum WidgetPublisher {
         } else {
             artData = nil
             lastArtData = nil
-            lastTint = [0.42, 0.36, 0.48]
+            lastTint = WidgetStore.defaultDarkTint
             lastTrackID = track.id
         }
 
@@ -52,6 +52,7 @@ enum WidgetPublisher {
         )
         WidgetStore.saveSnapshot(payload, artData: artData)
         WidgetCenter.shared.reloadTimelines(ofKind: WidgetStore.widgetKind)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetStore.queueWidgetKind)
 
         // Si no llegó la carátula todavía, la buscamos en segundo plano para el widget.
         coverTask?.cancel()
@@ -81,6 +82,7 @@ enum WidgetPublisher {
                 )
                 WidgetStore.saveSnapshot(updated, artData: fetchedData)
                 WidgetCenter.shared.reloadTimelines(ofKind: WidgetStore.widgetKind)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetStore.queueWidgetKind)
             }
         }
 
@@ -121,6 +123,7 @@ enum WidgetPublisher {
                 )
                 WidgetStore.saveSnapshot(updated, artData: latestArtData)
                 WidgetCenter.shared.reloadTimelines(ofKind: WidgetStore.widgetKind)
+        WidgetCenter.shared.reloadTimelines(ofKind: WidgetStore.queueWidgetKind)
             }
         }
     }
@@ -136,7 +139,7 @@ enum WidgetPublisher {
 
     /// Extrae el tono dominante (histograma de 12 bins) y lo suaviza al estilo del widget de Apple Music.
     private static func dominantTint(of image: UIImage) -> [Double] {
-        guard let cg = image.cgImage else { return [0.42, 0.36, 0.48] }
+        guard let cg = image.cgImage else { return WidgetStore.defaultDarkTint }
         let width = 32
         let height = 32
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -148,7 +151,7 @@ enum WidgetPublisher {
             bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return [0.42, 0.36, 0.48] }
+        ) else { return WidgetStore.defaultDarkTint }
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         let binCount = 12
@@ -198,7 +201,7 @@ enum WidgetPublisher {
             gAvg = fallbackG / fallbackCount
             bAvg = fallbackB / fallbackCount
         } else {
-            return [0.42, 0.36, 0.48]
+            return WidgetStore.defaultDarkTint
         }
 
         // Tono luminoso y suave como el fondo translúcido de Apple Music

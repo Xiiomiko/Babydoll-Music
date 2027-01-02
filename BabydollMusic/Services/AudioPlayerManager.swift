@@ -198,6 +198,8 @@ final class AudioPlayerManager: ObservableObject {
     private var lastPlaySampleUptime: TimeInterval?
     private var resumeAfterInterruption = false
     private var mimeRetryIndex = 0
+    private var ytPlaybackRetryCount = 0
+    private let maxYTPlaybackRetries = 2
     private var workingMime: [String: String] =
         (UserDefaults.standard.dictionary(forKey: "bm.workingMime.v1") as? [String: String]) ?? [:] {
         didSet { UserDefaults.standard.set(workingMime, forKey: "bm.workingMime.v1") }
@@ -222,6 +224,8 @@ final class AudioPlayerManager: ObservableObject {
     private let lastPositionDefaultsKey = "bm_last_position"
     var currentArtistOnly: String? { isArtistRadioQueue ? artistRadioArtistName : nil }
     private var isFetchingRadioRecommendations: Bool = false
+    /// La cola se acabó mientras se precargaban canciones: avanzar apenas lleguen
+    private var pendingAutoplayAdvance = false
     private var artistRadioTask: Task<Void, Never>? = nil
     private weak var userStore: UserStore?
     private var remoteConfigured = false
@@ -1066,6 +1070,7 @@ final class AudioPlayerManager: ObservableObject {
             activeSeekTarget = nil
             crossfadeTriggeredForTrackID = nil
             mimeRetryIndex = 0
+            ytPlaybackRetryCount = 0
             playbackError = nil
             currentIndex = nextIdx
             currentTrack = nextTrack
@@ -1086,6 +1091,7 @@ final class AudioPlayerManager: ObservableObject {
             activeSeekTarget = nil
             crossfadeTriggeredForTrackID = nil
             mimeRetryIndex = 0
+            ytPlaybackRetryCount = 0
             playbackError = nil
             currentIndex = nextIdx
             currentTrack = nextTrack
@@ -1239,63 +1245,66 @@ final class AudioPlayerManager: ObservableObject {
         fetchAndAppendArtistRadioIfNeeded(seedTrack: first, playNextImmediately: false)
     }
 
+    /// Mantiene canciones de reproducción automática listas al final de la cola, como Apple Music.
+    func ensureAutoplayAhead() {
+        guard !queue.isEmpty, shouldFetchContinuousRecommendations else { return }
+        let upcoming = queue.dropFirst(currentIndex + 1)
+        let ready = isArtistRadioQueue
+            ? upcoming.count
+            : upcoming.filter { autoplayTrackIDs.contains($0.id) }.count
+        if ready < 5 {
+            fetchAndAppendArtistRadioIfNeeded(seedTrack: queue.last)
+        }
+    }
+
+    /// Al tocar ∞ o repetir: carga las canciones automáticas o quita las que estaban en espera.
+    func autoplaySettingChanged() {
+        if shouldFetchContinuousRecommendations {
+            ensureAutoplayAhead()
+            return
+        }
+        artistRadioTask?.cancel()
+        isFetchingRadioRecommendations = false
+        pendingAutoplayAdvance = false
+        syncCurrentIndex()
+        var removed = Set<String>()
+        for index in queue.indices.reversed() where index > currentIndex && autoplayTrackIDs.contains(queue[index].id) {
+            removed.insert(queue[index].id)
+            queue.remove(at: index)
+            if queueItemIDs.indices.contains(index) { queueItemIDs.remove(at: index) }
+        }
+        guard !removed.isEmpty else { return }
+        originalQueue.removeAll { removed.contains($0.id) }
+        autoplayTrackIDs.subtract(removed)
+        saveLastPlaybackState()
+        refreshPreload()
+    }
+
     private func pickLocalAutoplayTracks(seed: PlayableTrack, excluding: Set<String>, count: Int = 10) -> [PlayableTrack] {
         guard let catalog = catalogService else { return [] }
-        let seedAlbum = seed.collectionTitle.lowercased()
-        let seedYear = seed.year ?? ""
-        let seedArtist = seed.artist.lowercased()
-
         let pool = catalog.allTracks.filter { cand in
             cand.code != "yt" &&
             !excluding.contains(cand.id) &&
             !(userStore?.isTrackNotRecommended(cand) ?? false)
         }
         guard !pool.isEmpty else { return [] }
-
-        // Prioriza: mismo álbum o era, artista/colaboraciones, favoritas y poco escuchadas, con variedad
-        let scored: [(track: PlayableTrack, score: Double)] = pool.map { cand in
-            var s = Double.random(in: 0..<1.2)
-            let candAlbum = cand.collectionTitle.lowercased()
-            let candArtist = cand.artist.lowercased()
-            if !seedAlbum.isEmpty && candAlbum == seedAlbum {
-                s += 5.0
-            } else if !seedYear.isEmpty && cand.year == seedYear {
-                s += 3.0
-            }
-            if !seedArtist.isEmpty && (candArtist.contains(seedArtist) || seedArtist.contains(candArtist)) {
-                s += 2.5
-            }
-            if userStore?.isFavorite(cand.id) == true {
-                s += 1.6
-            }
-            let plays = userStore?.playCounts[cand.id] ?? 0
-            s += max(0, 1.5 - Double(plays) * 0.25)
-            return (cand, s)
-        }.sorted { $0.score > $1.score }
-
-        var chosen: [PlayableTrack] = []
-        var albumCounts: [String: Int] = [:]
-        for item in scored {
-            let alb = item.track.collectionTitle.lowercased()
-            if alb != seedAlbum, albumCounts[alb, default: 0] >= 2 {
-                continue
-            }
-            chosen.append(item.track)
-            albumCounts[alb, default: 0] += 1
-            if chosen.count >= count { break }
-        }
-        if chosen.count < count {
-            let picked = Set(chosen.map(\.id))
-            for item in scored where !picked.contains(item.track.id) {
-                chosen.append(item.track)
-                if chosen.count >= count { break }
-            }
-        }
-        return chosen
+        return RecommendationEngine.shared.rankCandidates(
+            pool,
+            seed: seed,
+            userStore: userStore,
+            limit: count,
+            enforceDiversity: true,
+            maxPerArtistInWindow: 2,
+            windowSize: 6
+        )
     }
 
     private func fetchAndAppendArtistRadioIfNeeded(seedTrack: PlayableTrack? = nil, playNextImmediately: Bool = false) {
-        guard shouldFetchContinuousRecommendations, !isFetchingRadioRecommendations else { return }
+        guard shouldFetchContinuousRecommendations else { return }
+        if isFetchingRadioRecommendations {
+            if playNextImmediately { pendingAutoplayAdvance = true }
+            return
+        }
         let seed = seedTrack ?? currentTrack ?? queue.last
         guard let seed else { return }
 
@@ -1336,13 +1345,15 @@ final class AudioPlayerManager: ObservableObject {
             )
             guard let self else { return }
             self.isFetchingRadioRecommendations = false
+            let playNextImmediately = playNextImmediately || self.pendingAutoplayAdvance
+            self.pendingAutoplayAdvance = false
             guard !Task.isCancelled,
                   self.shouldFetchContinuousRecommendations,
                   self.isArtistRadioQueue == expectedArtistRadio else { return }
 
             let currentIDs = Set(self.queue.map(\.id))
             let normalizedTarget = (artistName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let newTracks = fetched.filter { candidate in
+            let filteredTracks = fetched.filter { candidate in
                 guard !currentIDs.contains(candidate.id) else { return false }
                 guard !(self.userStore?.isTrackNotRecommended(candidate) ?? false) else { return false }
                 if expectedArtistRadio && !normalizedTarget.isEmpty {
@@ -1351,6 +1362,16 @@ final class AudioPlayerManager: ObservableObject {
                 }
                 return true
             }
+            let newTracks: [PlayableTrack] = expectedArtistRadio
+                ? filteredTracks
+                : RecommendationEngine.shared.rankCandidates(
+                    filteredTracks,
+                    seed: seed,
+                    userStore: self.userStore,
+                    enforceDiversity: true,
+                    maxPerArtistInWindow: 2,
+                    windowSize: 6
+                )
             if !newTracks.isEmpty {
                 self.queueItemIDs.append(contentsOf: newTracks.map { _ in UUID() })
                 self.queue.append(contentsOf: newTracks)
@@ -1359,6 +1380,7 @@ final class AudioPlayerManager: ObservableObject {
                     self.originalQueue.append(contentsOf: newTracks)
                 }
                 self.saveLastPlaybackState()
+                self.refreshPreload()
                 if playNextImmediately && self.currentIndex + 1 < self.queue.count {
                     self.currentIndex += 1
                     self.loadAndPlayCurrent()
@@ -1427,8 +1449,11 @@ final class AudioPlayerManager: ObservableObject {
             play(track: track, in: [track])
             return
         }
-        queueItemIDs.append(UUID())
-        queue.append(track)
+        let insertIndex = queue.indices.first {
+            $0 > currentIndex && autoplayTrackIDs.contains(queue[$0].id)
+        } ?? queue.count
+        queueItemIDs.insert(UUID(), at: min(insertIndex, queueItemIDs.count))
+        queue.insert(track, at: insertIndex)
         if !isShuffleEnabled {
             originalQueue = queue
         } else {
@@ -1586,12 +1611,30 @@ final class AudioPlayerManager: ObservableObject {
     func nextTrack(userInitiated: Bool = true) {
         guard !queue.isEmpty else { return }
         syncCurrentIndex()
+        if let departing = currentTrack, !( !userInitiated && repeatMode == .one ) {
+            let safeDur = max(duration, departing.duration)
+            let realListened = max(0, playAccumulatedSeconds)
+            RecommendationEngine.shared.recordTransition(
+                track: departing,
+                listenedSeconds: currentTime,
+                duration: duration,
+                userInitiated: userInitiated
+            )
+            ListeningHistoryStore.shared.recordPlayback(
+                track: departing,
+                msPlayed: Int(realListened * 1000.0),
+                trackDurationMs: Int(max(0, safeDur) * 1000.0),
+                userSkipped: userInitiated && realListened < requiredPlayThreshold(for: safeDur)
+            )
+        }
         if !userInitiated && repeatMode == .one {
             if let track = currentTrack {
                 resetPlayStatsTracker(for: track.id)
             }
             seek(to: 0)
             player.play()
+            player.rate = playbackRate
+            if isVideoModeActive { separateVideoPlayer?.rate = playbackRate }
             isPlaying = true
             return
         }
@@ -1706,7 +1749,8 @@ final class AudioPlayerManager: ObservableObject {
             }
             let upcomingTracks = upcomingPairs.map(\.track)
             let filteredUpcoming = userStore?.filterForShuffle(upcomingTracks) ?? upcomingTracks
-            let shuffledTracks = filteredUpcoming.shuffled()
+            let shuffledTracks = filteredUpcoming.filter { !autoplayTrackIDs.contains($0.id) }.shuffled()
+                + filteredUpcoming.filter { autoplayTrackIDs.contains($0.id) }
             let shuffledIDs: [UUID] = shuffledTracks.map { t in
                 if var bucket = idPool[t.id], !bucket.isEmpty {
                     let reused = bucket.removeFirst()
@@ -1751,6 +1795,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         saveLastPlaybackState()
         refreshPreload()
+        ensureAutoplayAhead()
     }
 
     func cycleRepeatMode() {
@@ -1761,6 +1806,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         saveLastPlaybackState()
         refreshPreload()
+        autoplaySettingChanged()
     }
 
     private func loadAndPlayCurrent(recordPlay: Bool = true) {
@@ -1775,6 +1821,7 @@ final class AudioPlayerManager: ObservableObject {
         activeSeekTarget = nil
         crossfadeTriggeredForTrackID = nil
         mimeRetryIndex = 0
+        ytPlaybackRetryCount = 0
         playbackError = nil
         lastVideoDiagnosticNote = nil
         currentTrack = track
@@ -1790,13 +1837,8 @@ final class AudioPlayerManager: ObservableObject {
         saveLastPlaybackState()
         refreshAudioCache()
 
-        if shouldFetchContinuousRecommendations && track.code == "yt" {
-            let remainingAfterCurrent = queue.count - 1 - currentIndex
-            let threshold = isArtistRadioQueue ? 3 : 0
-            if remainingAfterCurrent <= threshold {
-                fetchAndAppendArtistRadioIfNeeded(seedTrack: track, playNextImmediately: false)
-            }
-        }
+        pendingAutoplayAdvance = false
+        ensureAutoplayAhead()
 
         if track.code == "yt" {
             // Check local Apple Music–style offline download first (supports both .m4a audio and .mp4 video)
@@ -2159,6 +2201,62 @@ final class AudioPlayerManager: ObservableObject {
                         if resumeAt > 0.5 { self.seek(to: resumeAt) }
                         return
                     }
+                    if let track = self.currentTrack,
+                       track.code == "yt",
+                       !track.isMusicVideo,
+                       self.ytPlaybackRetryCount < self.maxYTPlaybackRetries {
+                        let attempt = self.ytPlaybackRetryCount + 1
+                        self.ytPlaybackRetryCount = attempt
+                        let expectedID = track.id
+                        let videoId = track.msgID
+                        let resumeAt = self.currentTime
+                        let wasPlaying = self.isPlaying
+                        self.isBuffering = true
+                        self.playbackError = nil
+                        self.updateNowPlayingInfo()
+                        self.ytResolveTask?.cancel()
+                        self.ytResolveTask = Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            YouTubeMusicService.shared.markStreamFailure(for: videoId)
+                            let delayNs: UInt64 = attempt == 1 ? 300_000_000 : 700_000_000
+                            try? await Task.sleep(nanoseconds: delayNs)
+                            guard !Task.isCancelled, self.currentTrack?.id == expectedID else { return }
+                            do {
+                                let stream = try await YouTubeMusicService.shared.resolveStream(videoId: videoId)
+                                guard !Task.isCancelled, self.currentTrack?.id == expectedID else { return }
+                                if let resolvedDur = stream.duration, resolvedDur.isFinite, resolvedDur > 0 {
+                                    self.authoritativeYTDuration = resolvedDur
+                                    self.duration = resolvedDur
+                                }
+                                self.lastVideoDiagnosticNote = stream.videoResolutionNote
+                                self.teardownSeparateVideoPlayer()
+                                self.startItem(
+                                    url: stream.url,
+                                    mimeOverride: nil,
+                                    recordPlay: false,
+                                    track: track,
+                                    httpHeaders: ["User-Agent": stream.userAgent],
+                                    mimeHint: stream.mimeType,
+                                    isMuxedVideo: false
+                                )
+                                if !wasPlaying {
+                                    self.player.pause()
+                                    self.isPlaying = false
+                                    self.isBuffering = false
+                                    self.updateNowPlayingInfo()
+                                }
+                                if resumeAt > 0.5 { self.seek(to: resumeAt) }
+                            } catch {
+                                guard !Task.isCancelled, self.currentTrack?.id == expectedID else { return }
+                                self.isBuffering = false
+                                self.isPlaying = false
+                                self.needsReload = true
+                                self.playbackError = error.localizedDescription
+                                self.updateNowPlayingInfo()
+                            }
+                        }
+                        return
+                    }
                     self.isBuffering = false
                     self.isPlaying = false
                     self.needsReload = true
@@ -2515,7 +2613,7 @@ final class AudioPlayerManager: ObservableObject {
             MPMediaItemPropertyAlbumTitle: track.collectionTitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPMediaItemPropertyPlaybackDuration: effectiveDuration,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyIsLiveStream: false,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue

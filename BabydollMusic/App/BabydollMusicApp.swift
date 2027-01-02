@@ -50,6 +50,7 @@ struct BabydollMusicApp: App {
         WidgetBridge.handler = { action in
             if action.hasPrefix("jump:"), let index = Int(action.dropFirst(5)) {
                 manager.jumpToQueueIndex(index)
+                manager.publishWidgetNow()
                 return
             }
             switch action {
@@ -57,6 +58,7 @@ struct BabydollMusicApp: App {
             case "previous": manager.previousTrack()
             default: manager.togglePlayPause()
             }
+            manager.publishWidgetNow()
         }
     }
 

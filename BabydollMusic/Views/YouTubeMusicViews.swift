@@ -6,9 +6,21 @@ import UIKit
 
 extension View {
     @ViewBuilder
-    func albumZoomSource(id: some Hashable, in namespace: Namespace.ID) -> some View {
+    func albumZoomSource(
+        id: some Hashable,
+        in namespace: Namespace.ID,
+        cornerRadius: CGFloat? = nil
+    ) -> some View {
         if #available(iOS 18.0, *) {
-            self.matchedTransitionSource(id: id, in: namespace)
+            if let cornerRadius {
+                self.matchedTransitionSource(id: id, in: namespace) { source in
+                    source
+                        .background(.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                }
+            } else {
+                self.matchedTransitionSource(id: id, in: namespace)
+            }
         } else {
             self
         }
@@ -20,6 +32,96 @@ extension View {
             self.navigationTransition(.zoom(sourceID: sourceID, in: namespace))
         } else {
             self
+        }
+    }
+}
+
+// MARK: - Apple Music-style Latest Release Action Button (+ / ↓ / progress / ✓)
+
+private struct LatestReleaseActionButton: View {
+    let downloadKey: String
+    let isInLibrary: Bool
+    let isDownloaded: () -> Bool
+    let onAddToLibrary: () -> Void
+    let onStartDownload: () -> Void
+    let onRemoveDownloadOnly: () -> Void
+    let onRemoveFromLibrary: () -> Void
+
+    @EnvironmentObject private var userStore: UserStore
+    @ObservedObject private var downloader = YouTubeDirectDownloader.shared
+    @State private var showRemoveDialog = false
+
+    private var downloadProgress: Double? {
+        downloader.progress(for: downloadKey)
+    }
+
+    var body: some View {
+        let downloadedNow = isDownloaded()
+        return Button {
+            if downloadProgress != nil {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                downloader.cancelDownload(for: downloadKey)
+            } else if !isInLibrary {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onAddToLibrary()
+            } else if !downloadedNow {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onStartDownload()
+            } else {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showRemoveDialog = true
+            }
+        } label: {
+            ZStack {
+                if let progress = downloadProgress {
+                    Circle()
+                        .stroke(Color.white.opacity(0.24), lineWidth: 2.5)
+                    Circle()
+                        .trim(from: 0, to: max(0.06, min(1, progress)))
+                        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .animation(.linear(duration: 0.2), value: progress)
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                } else {
+                    Circle()
+                        .fill(Color.white.opacity(0.18))
+                    if !isInLibrary {
+                        Image(systemName: "plus")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
+                    } else if !downloadedNow {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
+                    } else {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
+                    }
+                }
+            }
+            .frame(width: 32, height: 32)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .confirmationDialog(
+            userStore.t(
+                "¿Quieres eliminar este álbum de las descargas o de tu biblioteca? Si lo eliminas de la biblioteca, también se borrarán sus canciones de tus favoritas.",
+                "Do you want to remove this album from downloads or from your library? Removing it from your library will also remove its songs from your favorites.",
+                "Deseja remover este álbum dos downloads ou da sua biblioteca? Removê-lo da biblioteca também removerá suas músicas dos favoritos."
+            ),
+            isPresented: $showRemoveDialog,
+            titleVisibility: .visible
+        ) {
+            Button(userStore.t("Sólo eliminar la descarga", "Remove Download Only", "Remover apenas o download")) {
+                onRemoveDownloadOnly()
+            }
+            Button(userStore.t("Eliminar de la biblioteca", "Delete from Library", "Excluir da biblioteca"), role: .destructive) {
+                onRemoveFromLibrary()
+            }
+            Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {}
         }
     }
 }
@@ -1217,6 +1319,7 @@ struct YouTubeArtistView: View {
                                 YouTubeArtistVideosGridView(
                                     title: userStore.t("Videos musicales", "Music Videos", "Videoclipes"),
                                     artistName: page.name,
+                                    artistBrowseId: page.browseId,
                                     videos: artistVideosList
                                 )
                             } label: {
@@ -1533,17 +1636,71 @@ struct YouTubeArtistView: View {
                     }
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white.opacity(0.45))
-                    .vibrantSecondary(.plusLighter)
+                LatestReleaseActionButton(
+                    downloadKey: "yt_latest_dl_\(release.browseId)",
+                    isInLibrary: yt.isFavoriteAlbum(browseId: release.browseId),
+                    isDownloaded: { ytLatestDownloaded(release) },
+                    onAddToLibrary: {
+                        if !yt.isFavoriteAlbum(browseId: release.browseId) {
+                            yt.toggleFavoriteAlbum(release)
+                        }
+                    },
+                    onStartDownload: {
+                        let key = "yt_latest_dl_\(release.browseId)"
+                        Task {
+                            if let tracks = try? await yt.fetchCollectionTracks(
+                                browseId: release.browseId,
+                                fallbackTitle: release.title,
+                                fallbackArtist: resolvedName,
+                                fallbackCover: release.coverURL
+                            ), !tracks.isEmpty {
+                                YouTubeDirectDownloader.shared.downloadAlbumSilently(
+                                    tracks: tracks,
+                                    key: key,
+                                    albumTitle: release.title
+                                )
+                            }
+                        }
+                    },
+                    onRemoveDownloadOnly: {
+                        let ids = ytLatestDownloadedTrackIDs(release)
+                        YouTubeDirectDownloader.shared.deleteDownloads(trackIDs: ids)
+                    },
+                    onRemoveFromLibrary: {
+                        let ids = ytLatestDownloadedTrackIDs(release)
+                        YouTubeDirectDownloader.shared.deleteDownloads(trackIDs: ids)
+                        for id in ids where userStore.isFavorite(id) {
+                            userStore.toggleFavorite(id)
+                        }
+                        if yt.isFavoriteAlbum(browseId: release.browseId) {
+                            yt.toggleFavoriteAlbum(release)
+                        }
+                    }
+                )
             }
             .padding(14)
             .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .background {
+                Color.clear
+                    .albumZoomSource(id: zoomID, in: albumZoomNS, cornerRadius: 22)
+            }
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 0.6))
         }
         .buttonStyle(.plain)
-        .albumZoomSource(id: zoomID, in: albumZoomNS)
+    }
+
+    private func ytLatestDownloadedTrackIDs(_ release: YouTubeCollectionItem) -> [String] {
+        let target = release.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return YouTubeDirectDownloader.shared.downloadedTracks
+            .filter {
+                $0.track.code == "yt" &&
+                $0.track.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target
+            }
+            .map(\.id)
+    }
+
+    private func ytLatestDownloaded(_ release: YouTubeCollectionItem) -> Bool {
+        !ytLatestDownloadedTrackIDs(release).isEmpty
     }
 
     private func artistSectionHeader(_ title: String, showChevron: Bool = true) -> some View {
@@ -1714,9 +1871,10 @@ struct YouTubeArtistView: View {
         if let existing = page {
             if fallbackArtistVideos.isEmpty && !existing.name.isEmpty {
                 let targetName = existing.name
+                let targetID = existing.browseId
                 let seed = existing.videos
                 Task {
-                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
+                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, browseId: targetID, seedVideos: seed, limit: 60)
                     if !fetched.isEmpty {
                         fallbackArtistVideos = fetched
                         await yt.fetchMissingVideoDates(for: fetched)
@@ -1730,9 +1888,10 @@ struct YouTubeArtistView: View {
             isLoading = false
             if fallbackArtistVideos.isEmpty && !cachedPage.name.isEmpty {
                 let targetName = cachedPage.name
+                let targetID = cachedPage.browseId
                 let seed = cachedPage.videos
                 Task {
-                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
+                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, browseId: targetID, seedVideos: seed, limit: 60)
                     if !fetched.isEmpty {
                         fallbackArtistVideos = fetched
                         await yt.fetchMissingVideoDates(for: fetched)
@@ -1769,9 +1928,10 @@ struct YouTubeArtistView: View {
             page = loaded
             if !loaded.name.isEmpty {
                 let targetName = loaded.name
+                let targetID = loaded.browseId
                 let seed = loaded.videos
                 Task {
-                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, seedVideos: seed, limit: 60)
+                    let fetched = await yt.fetchArtistAllVideos(artistName: targetName, browseId: targetID, seedVideos: seed, limit: 60)
                     if !fetched.isEmpty {
                         fallbackArtistVideos = fetched
                         await yt.fetchMissingVideoDates(for: fetched)
@@ -2194,12 +2354,14 @@ struct YouTubeCollectionView: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showAlbumDescriptionSheet = true
                     }
+                    // Padding y no offset: sube también la línea y las canciones
+                    .padding(.top, hasAnimatedHero ? -16 : -8)
                 } else {
                     Divider()
                         .overlay(Color.white.opacity(0.14))
                         .blendMode(.plusLighter)
                         .padding(.horizontal, 20)
-                        .padding(.top, hasAnimatedHero ? 6 : 12)
+                        .padding(.top, hasAnimatedHero ? -6 : 4)
                         .padding(.bottom, -12)
                         .offset(y: hasAnimatedHero ? CGFloat(heroTuning.buttonsOffsetY) + 8 : 0)
                 }
@@ -2564,10 +2726,18 @@ struct YouTubeCollectionView: View {
         // Fetch videos strictly matching this album's artist & track titles (independent of animated artwork or single/EP status)
         if !displayedArtist.isEmpty && albumVideos.isEmpty {
             let titles = tracks.map(\.title)
-            let yr = albumReleaseYear ?? formattedReleaseDateLine.flatMap { line in
-                line.range(of: #"(?:19|20)\d{2}"#, options: .regularExpression).map { String(line[$0]) }
+            // El año filtra videos de otras eras. Los metadatos cargan en otra tarea y pueden
+            // no haber llegado todavía, así que se usa el de YouTube Music o se espera por ellos.
+            var yr = subtitle.range(of: #"(?:19|20)\d{2}"#, options: .regularExpression).map { String(subtitle[$0]) }
+                ?? albumReleaseYear
+            if yr == nil {
+                yr = await AnimatedArtworkService.shared.fetchAlbumMetadata(
+                    artist: artist,
+                    album: title,
+                    languageCode: userStore.t("es", "en", "pt")
+                )?.releaseYear
             }
-            albumVideos = await yt.fetchAlbumVideos(artist: displayedArtist, albumTitle: title, trackTitles: titles, albumYear: yr, limit: 8)
+            albumVideos = await yt.fetchAlbumVideos(artist: displayedArtist, albumTitle: title, trackTitles: titles, albumYear: yr, browseId: browseId, limit: 8)
         }
         // Wait until tracks are known so Single/Bundle releases never steal the studio album's animated cover
         guard userStore.animatedArtworkMode != .off, !artist.isEmpty, !isSingleOrBundle else {
@@ -2597,6 +2767,7 @@ struct YouTubeArtistVideosGridView: View {
 
     let title: String
     let artistName: String
+    var artistBrowseId: String? = nil
     let videos: [PlayableTrack]
 
     @State private var allVideos: [PlayableTrack] = []
@@ -2688,7 +2859,7 @@ struct YouTubeArtistVideosGridView: View {
             guard !artistName.isEmpty, !isLoadingMore else { return }
             isLoadingMore = true
             defer { isLoadingMore = false }
-            let fetched = await yt.fetchArtistAllVideos(artistName: artistName, seedVideos: videos, limit: 60)
+            let fetched = await yt.fetchArtistAllVideos(artistName: artistName, browseId: artistBrowseId, seedVideos: videos, limit: 60)
             if !fetched.isEmpty {
                 allVideos = fetched
                 await yt.fetchMissingVideoDates(for: fetched)
@@ -2834,8 +3005,9 @@ struct AlbumMetadataLineView: View {
             }
         }
         .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(.white.opacity(0.56))
-        .vibrantSecondary(.plusLighter)
+        .foregroundStyle(.white.opacity(0.6))
+        // Una sola capa: vibrantSecondary dibuja una copia detrás y aquí se veía doble.
+        .blendMode(.plusLighter)
         .lineLimit(1)
         .minimumScaleFactor(0.82)
         .padding(.horizontal, 18)
@@ -3806,17 +3978,51 @@ struct BabydollArtistDetailView: View {
                     }
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white.opacity(0.45))
-                    .vibrantSecondary(.plusLighter)
+                LatestReleaseActionButton(
+                    downloadKey: "bd_latest_dl_\(node.id)",
+                    isInLibrary: userStore.isFavoriteAlbum(node.id),
+                    isDownloaded: {
+                        let tracks = node.allTracksRecursive()
+                        return !tracks.isEmpty && tracks.allSatisfy { YouTubeDirectDownloader.shared.isDownloaded($0.id) }
+                    },
+                    onAddToLibrary: {
+                        if !userStore.isFavoriteAlbum(node.id) {
+                            userStore.toggleFavoriteAlbum(node.id)
+                        }
+                    },
+                    onStartDownload: {
+                        let tracks = node.allTracksRecursive()
+                        YouTubeDirectDownloader.shared.downloadAlbumSilently(
+                            tracks: tracks,
+                            key: "bd_latest_dl_\(node.id)",
+                            albumTitle: node.displayTitle
+                        )
+                    },
+                    onRemoveDownloadOnly: {
+                        let ids = node.allTracksRecursive().map(\.id)
+                        YouTubeDirectDownloader.shared.deleteDownloads(trackIDs: ids)
+                    },
+                    onRemoveFromLibrary: {
+                        let ids = node.allTracksRecursive().map(\.id)
+                        YouTubeDirectDownloader.shared.deleteDownloads(trackIDs: ids)
+                        for id in ids where userStore.isFavorite(id) {
+                            userStore.toggleFavorite(id)
+                        }
+                        if userStore.isFavoriteAlbum(node.id) {
+                            userStore.toggleFavoriteAlbum(node.id)
+                        }
+                    }
+                )
             }
             .padding(14)
             .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .background {
+                Color.clear
+                    .albumZoomSource(id: zoomID, in: albumZoomNS, cornerRadius: 22)
+            }
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 0.6))
         }
         .buttonStyle(.plain)
-        .albumZoomSource(id: zoomID, in: albumZoomNS)
     }
 
     private var artistTitle: some View {

@@ -1053,85 +1053,255 @@ struct ListeningStatsView: View {
     @EnvironmentObject private var userStore: UserStore
     @EnvironmentObject private var catalog: CatalogService
     @EnvironmentObject private var player: AudioPlayerManager
+    @StateObject private var historyStore = ListeningHistoryStore.shared
 
+    private enum TopTab: String, CaseIterable, Identifiable {
+        case tracks, artists, albums
+        var id: String { rawValue }
+    }
+
+    @State private var selectedRange: ListeningTimeRange = .allTime
+    @State private var selectedTab: TopTab = .tracks
     @State private var showResetConfirm = false
+    @State private var showImporter = false
+    @State private var importResultMessage: String?
+    @State private var showImportResult = false
+    @State private var exportURL: URL?
+    @State private var showShareSheet = false
 
-    private var topTracks: [(track: PlayableTrack, plays: Int)] {
-        userStore.playCounts
-            .sorted { $0.value > $1.value }
-            .prefix(20)
-            .compactMap { id, plays in
-                guard let track = catalog.tracksByID[id], plays > 0 else { return nil }
-                return (track, plays)
-            }
+    private var stats: ListeningStatsSnapshot {
+        _ = historyStore.revision
+        return historyStore.computeStats(range: selectedRange)
+    }
+
+    private var hasAnyData: Bool {
+        stats.totalPlays > 0 || !stats.topTracks.isEmpty || userStore.totalPlays > 0
+    }
+
+    private var formattedTotalTime: String {
+        if stats.totalMinutes >= 120 {
+            return String(format: "%.1f h", stats.totalHours)
+        }
+        return "\(stats.totalMinutes) min"
+    }
+
+    private var displayedItems: [RankedListeningItem] {
+        switch selectedTab {
+        case .tracks: return stats.topTracks
+        case .artists: return stats.topArtists
+        case .albums: return stats.topAlbums
+        }
     }
 
     var body: some View {
         List {
+            // Selector de periodo (como Spotify / Apple Music Replay)
             Section {
-                HStack(spacing: 12) {
-                    statBox(
-                        value: "\(userStore.totalPlays)",
-                        label: userStore.t("Reproducciones", "Plays", "Reproduções")
-                    )
-                    statBox(
-                        value: "\(userStore.favoriteIDs.count)",
-                        label: userStore.t("Favoritas", "Favorites", "Favoritas")
-                    )
-                    statBox(
-                        value: "\(userStore.playlists.count)",
-                        label: userStore.t("Playlists", "Playlists", "Playlists")
-                    )
+                Picker(userStore.t("Periodo", "Range", "Período"), selection: $selectedRange) {
+                    ForEach(ListeningTimeRange.allCases) { range in
+                        Text(range.shortTitle(t: userStore.t)).tag(range)
+                    }
                 }
-                .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                 .listRowBackground(Color.clear)
             }
 
-            if topTracks.isEmpty {
+            // KPIs principales
+            Section {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    statBox(
+                        value: "\(stats.totalPlays > 0 ? stats.totalPlays : userStore.totalPlays)",
+                        label: userStore.t("Reproducciones", "Plays", "Reproduções")
+                    )
+                    statBox(
+                        value: formattedTotalTime,
+                        label: userStore.t("Tiempo", "Time", "Tempo")
+                    )
+                    statBox(
+                        value: "\(stats.uniqueArtists)",
+                        label: userStore.t("Artistas", "Artists", "Artistas")
+                    )
+                    statBox(
+                        value: "\(stats.currentStreakDays)d",
+                        label: userStore.t("Racha", "Streak", "Sequência")
+                    )
+                    statBox(
+                        value: "\(Int((stats.completionRate * 100).rounded()))%",
+                        label: userStore.t("Completadas", "Completed", "Completas")
+                    )
+                    statBox(
+                        value: stats.peakTimeSlotLabel,
+                        label: userStore.t("Franja top", "Peak Time", "Horário top")
+                    )
+                }
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                .listRowBackground(Color.clear)
+            }
+
+            // Importar / Exportar historial
+            Section {
+                Button {
+                    showImporter = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.blue)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(userStore.t("Importar historial", "Import History", "Importar histórico"))
+                                .foregroundStyle(.primary)
+                            Text(userStore.t(
+                                "Spotify (JSON/ZIP), Apple Music (CSV/ZIP) o Babydoll",
+                                "Spotify (JSON/ZIP), Apple Music (CSV/ZIP) or Babydoll",
+                                "Spotify (JSON/ZIP), Apple Music (CSV/ZIP) ou Babydoll"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if historyStore.isImporting {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(historyStore.isImporting)
+
+                Button {
+                    if let url = historyStore.writeTempExportFile(format: "json") {
+                        exportURL = url
+                        showShareSheet = true
+                    }
+                } label: {
+                    Label(
+                        userStore.t("Exportar historial (JSON portable)", "Export History (Portable JSON)", "Exportar histórico (JSON)"),
+                        systemImage: "square.and.arrow.up"
+                    )
+                }
+                .disabled(historyStore.events.isEmpty)
+
+                Button {
+                    if let url = historyStore.writeTempExportFile(format: "csv") {
+                        exportURL = url
+                        showShareSheet = true
+                    }
+                } label: {
+                    Label(
+                        userStore.t("Exportar historial (CSV)", "Export History (CSV)", "Exportar histórico (CSV)"),
+                        systemImage: "tablecells"
+                    )
+                }
+                .disabled(historyStore.events.isEmpty)
+            } header: {
+                Text(userStore.t("Historial portátil", "Portable History", "Histórico portátil"))
+            } footer: {
+                Text(userStore.t(
+                    "Los datos se guardan en tu iPhone con tiempo real escuchado (regla de 30s / 50%) y sin duplicados al reimportar. Puedes exportar el JSON para respaldarlo o moverlo a otra app en el futuro.",
+                    "Data is stored on your iPhone using real listening time (30s / 50% rule) with deduplication. Export the JSON anytime to back up or move it to another app.",
+                    "Os dados são salvos no iPhone com tempo real ouvido e sem duplicatas ao reimportar."
+                ))
+            }
+
+            // Desglose por origen
+            if !stats.sourceCounts.isEmpty {
+                Section(userStore.t("Por origen", "By Source", "Por origem")) {
+                    ForEach(ListeningSource.allCases, id: \.self) { src in
+                        if let count = stats.sourceCounts[src], count > 0 {
+                            HStack {
+                                Text(src.displayName)
+                                Spacer()
+                                Text("\(count)")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rankings: Canciones / Artistas / Álbumes
+            if !hasAnyData {
                 Section {
                     ContentUnavailableView(
                         userStore.t("Aún no hay estadísticas", "No Stats Yet", "Sem estatísticas ainda"),
                         systemImage: "chart.bar",
                         description: Text(userStore.t(
-                            "Reproduce canciones para ver tu resumen aquí.",
-                            "Play songs to see your recap here.",
-                            "Ouça músicas para ver seu resumo aqui."
+                            "Reproduce canciones o importa tu historial de Spotify / Apple Music para ver tu resumen aquí.",
+                            "Play songs or import your Spotify / Apple Music history to see your recap here.",
+                            "Ouça músicas ou importe seu histórico para ver seu resumo aqui."
                         ))
                     )
                     .listRowBackground(Color.clear)
                 }
             } else {
-                Section(userStore.t("Más escuchadas", "Most Played", "Mais ouvidas")) {
-                    ForEach(Array(topTracks.enumerated()), id: \.element.track.id) { idx, entry in
-                        Button {
-                            let list = topTracks.map { $0.track }
-                            player.play(track: entry.track, in: list)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Text("\(idx + 1)")
-                                    .font(.subheadline.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 22)
-                                CachedCoverImage(url: entry.track.thumbURL ?? entry.track.coverURL, cornerRadius: 6)
+                Section {
+                    Picker("", selection: $selectedTab) {
+                        Text(userStore.t("Canciones", "Songs", "Músicas")).tag(TopTab.tracks)
+                        Text(userStore.t("Artistas", "Artists", "Artistas")).tag(TopTab.artists)
+                        Text(userStore.t("Álbumes", "Albums", "Álbuns")).tag(TopTab.albums)
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowBackground(Color.clear)
+
+                    ForEach(Array(displayedItems.enumerated()), id: \.element.id) { idx, entry in
+                        let rowContent = HStack(spacing: 12) {
+                            Text("\(idx + 1)")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24)
+                            if let raw = entry.coverURLString, let url = URL(string: raw) {
+                                CachedCoverImage(url: url, cornerRadius: selectedTab == .artists ? 22 : 6)
                                     .frame(width: 44, height: 44)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.track.title)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(entry.track.artist)
+                            } else {
+                                RoundedRectangle(cornerRadius: selectedTab == .artists ? 22 : 6, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.16))
+                                    .frame(width: 44, height: 44)
+                                    .overlay {
+                                        Image(systemName: selectedTab == .artists ? "person.fill" : (selectedTab == .albums ? "square.stack.fill" : "music.note"))
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                    }
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.title)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if !entry.subtitle.isEmpty {
+                                    Text(entry.subtitle)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
-                                Spacer()
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 1) {
                                 Text("\(entry.plays)")
                                     .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                Text("\(entry.msPlayed / 60_000) min")
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 2)
+                        }
+                        .padding(.vertical, 2)
+
+                        if selectedTab == .tracks,
+                           let tid = entry.trackID,
+                           let catalogTrack = catalog.tracksByID[tid] {
+                            Button {
+                                player.play(track: catalogTrack, in: [catalogTrack])
+                            } label: {
+                                rowContent
+                            }
+                        } else {
+                            rowContent
                         }
                     }
+                } header: {
+                    Text(userStore.t("Top del periodo", "Top of Period", "Top do período"))
                 }
             }
         }
@@ -1145,15 +1315,71 @@ struct ListeningStatsView: View {
                 } label: {
                     Text(userStore.t("Limpiar", "Clear", "Limpar"))
                 }
-                .disabled(userStore.totalPlays == 0)
+                .disabled(historyStore.events.isEmpty && userStore.totalPlays == 0)
             }
         }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.json, .commaSeparatedText, .zip],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                Task {
+                    let summary = await historyStore.importFiles(urls: urls)
+                    let sources = summary.detectedSources.sorted().joined(separator: ", ")
+                    var lines: [String] = [
+                        userStore.t(
+                            "Importadas: \(summary.importedCount)",
+                            "Imported: \(summary.importedCount)",
+                            "Importadas: \(summary.importedCount)"
+                        )
+                    ]
+                    if summary.duplicateCount > 0 {
+                        lines.append(userStore.t(
+                            "Duplicadas omitidas: \(summary.duplicateCount)",
+                            "Duplicates skipped: \(summary.duplicateCount)",
+                            "Duplicadas ignoradas: \(summary.duplicateCount)"
+                        ))
+                    }
+                    if !sources.isEmpty {
+                        lines.append(userStore.t("Origen: \(sources)", "Source: \(sources)", "Origem: \(sources)"))
+                    }
+                    if let firstErr = summary.errors.first {
+                        lines.append(firstErr)
+                    }
+                    importResultMessage = lines.joined(separator: "\n")
+                    showImportResult = true
+                }
+            case .failure(let error):
+                importResultMessage = error.localizedDescription
+                showImportResult = true
+            }
+        }
+        .sheet(isPresented: $showShareSheet) {
+            if let url = exportURL {
+                ShareLink(item: url) {
+                    Label(userStore.t("Compartir archivo", "Share File", "Compartilhar arquivo"), systemImage: "square.and.arrow.up")
+                }
+                .presentationDetents([.height(140)])
+                .padding()
+            }
+        }
+        .alert(
+            userStore.t("Importación finalizada", "Import Complete", "Importação concluída"),
+            isPresented: $showImportResult
+        ) {
+            Button(userStore.t("Listo", "Done", "Pronto"), role: .cancel) {}
+        } message: {
+            Text(importResultMessage ?? "")
+        }
         .confirmationDialog(
-            userStore.t("¿Borrar estadísticas de escucha?", "Clear listening stats?", "Limpar estatísticas?"),
+            userStore.t("¿Borrar todo el historial y estadísticas?", "Clear all history and stats?", "Limpar histórico e estatísticas?"),
             isPresented: $showResetConfirm,
             titleVisibility: .visible
         ) {
             Button(userStore.t("Borrar", "Clear", "Limpar"), role: .destructive) {
+                historyStore.resetAllHistory()
                 userStore.resetListeningStats()
             }
             Button(userStore.t("Cancelar", "Cancel", "Cancelar"), role: .cancel) {}

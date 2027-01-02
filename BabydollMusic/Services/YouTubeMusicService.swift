@@ -75,6 +75,7 @@ struct ResolvedYouTubeStream: Sendable {
     let videoOnlyURL: URL?
     var bestVideoOnlyURL: URL? = nil
     let videoResolutionNote: String?
+    var clientName: String? = nil
 
     var isValid: Bool {
         Date().addingTimeInterval(300) < expiresAt
@@ -492,6 +493,8 @@ final class YouTubeMusicService: ObservableObject {
     private var videoDescriptions: [String: String] = [:]
     private var videoChannels: [String: String] = [:]
     private var artistVideosCache: [String: [PlayableTrack]] = [:]
+    /// videoId -> páginas de artista a las que YouTube Music acredita el video (incluye feats)
+    private var creditedArtistIDs: [String: Set<String>] = [:]
     @Published private(set) var followedArtists: [YouTubeArtistRef] = []
     @Published private(set) var homeShelves: [YouTubeShelf] = []
     @Published private(set) var isLoadingHome = false
@@ -507,6 +510,10 @@ final class YouTubeMusicService: ObservableObject {
     private let session: URLSession
     private let visitor: YouTubeVisitorIdentity
     private var streamCache: [String: ResolvedYouTubeStream] = [:]
+    private var inFlightStreams: [String: Task<ResolvedYouTubeStream, Error>] = [:]
+    private var streamClientByVideoID: [String: YTFallbackPlayerClient] = [:]
+    private var clientCooldowns: [YTFallbackPlayerClient: Date] = [:]
+    private var lastSuccessfulClient: YTFallbackPlayerClient?
     private var artistBrowseIDByTrack: [String: String] = [:]
     private var artistBrowseIDByName: [String: String] = [:]
     private struct CachedArtistPageEntry: Codable {
@@ -531,7 +538,7 @@ final class YouTubeMusicService: ObservableObject {
             var mutableDir = dir
             try? mutableDir.setResourceValues(values)
         }
-        return dir.appendingPathComponent("BMArtistPagesCache_v1.json")
+        return dir.appendingPathComponent("BMArtistPagesCache_v2.json")
     }
 
     private func loadArtistPageDiskCacheIfNeeded() {
@@ -1548,11 +1555,13 @@ final class YouTubeMusicService: ObservableObject {
                 albumByTrack: &albumToTrack
             )
             if nextRaw.isEmpty { break }
+            recordCredits(in: nextJSON)
             raw.append(contentsOf: nextRaw)
             continuation = Self.extractContinuationToken(from: nextJSON)
             pagesFetched += 1
         }
         recordArtistLinks(trackToArtist, byName: nameToBrowse, albumByTrack: albumToTrack)
+        recordCredits(in: json)
 
         let qLow = Self.normalizeFilterText(trimmed)
         let allowNoise = qLow.contains("reaction") || qLow.contains("unboxing") || qLow.contains("tutorial")
@@ -1588,6 +1597,55 @@ final class YouTubeMusicService: ObservableObject {
             s = s.replacingOccurrences(of: pat, with: "", options: .regularExpression)
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Trozos comparables de un título: sin artista, sin "feat." y sin etiquetas de video.
+    nonisolated private static func songSegments(_ raw: String, artist: String) -> [String] {
+        func clean(_ text: String) -> String {
+            text.replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let artistKey = clean(normalizeFilterText(artist))
+        let stripped = normalizeFilterText(raw)
+            .replacingOccurrences(of: #"[\(\[][^\)\]]*\b(official|oficial|video|audio|lyrics?|visuali[sz]er|feat|ft|with|live|performance|4k|hd|explicit|clean|remaster(ed)?)\b[^\)\]]*[\)\]]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s[-–—|]\s|\s*\|\s*|:\s"#, with: "\n", options: .regularExpression)
+        // Títulos tipo: BTS 'Dynamite' Official MV
+        let quoted = stripped
+            .components(separatedBy: "\n")
+            .flatMap { line -> [String] in
+                guard let r = line.range(of: #"(?<![\p{L}\p{N}])['"‘“][^"‘’“”]{2,80}?['"’”](?![\p{L}\p{N}])"#, options: .regularExpression) else { return [line] }
+                return [line, String(line[r].dropFirst().dropLast())]
+            }
+        return quoted.compactMap { part in
+            let key = clean(part
+                .replacingOccurrences(of: #"\s(feat\.?|ft\.?)\s.*$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\b(official\s+(music\s+)?video|official\s+audio|official\s+mv|lyric\s+video|music\s+video|video\s+oficial|visuali[sz]er)\b"#, with: " ", options: .regularExpression))
+            guard !key.isEmpty else { return nil }
+            if !artistKey.isEmpty && " \(key) ".contains(" \(artistKey) ") { return nil }
+            return key
+        }
+    }
+
+    /// Cómo se relaciona un video con el álbum. Solo cuentan palabras completas, nunca pedazos.
+    nonisolated private static func albumLink(videoTitle: String, artist: String, trackKeys: Set<String>, albumKey: String, subtitles: [String], coreTokens: [String]) -> (track: Bool, album: Bool) {
+        let segments = songSegments(videoTitle, artist: artist)
+        let words = normalizeFilterText(videoTitle)
+            .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let padded = " \(words) "
+        func hasPhrase(_ phrase: String) -> Bool {
+            let key = phrase
+                .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Un nombre corto ("red", "her") aparece en demasiados títulos para servir de prueba.
+            return (key.count >= 6 || key.contains(" ")) && padded.contains(" \(key) ")
+        }
+        let track = segments.contains { trackKeys.contains($0) }
+        let album = (!albumKey.isEmpty && segments.contains(albumKey))
+            || hasPhrase(albumKey)
+            || subtitles.contains(where: hasPhrase)
+            || (coreTokens.count >= 2 && coreTokens.allSatisfy { padded.contains(" \($0) ") })
+        return (track, album)
     }
 
     /// Strictly verifies that a video's artist/channel belongs to the official artist (blocking fan accounts, lyrics channels, etc.).
@@ -1632,7 +1690,7 @@ final class YouTubeMusicService: ObservableObject {
 
     /// Fetches official music videos strictly belonging to a specific album.
     /// Separates LIVE/TOUR albums from STUDIO albums and filters out unrelated TV appearances (e.g. SNL).
-    func fetchAlbumVideos(artist: String, albumTitle: String, trackTitles: [String] = [], albumYear: String? = nil, limit: Int = 8) async -> [PlayableTrack] {
+    func fetchAlbumVideos(artist: String, albumTitle: String, trackTitles: [String] = [], albumYear: String? = nil, browseId: String? = nil, limit: Int = 8) async -> [PlayableTrack] {
         let a = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         let t = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !a.isEmpty else { return [] }
@@ -1653,9 +1711,10 @@ final class YouTubeMusicService: ObservableObject {
                 !["deluxe", "deluxe edition", "expanded edition", "standard edition", "live album", "tour live", "slightly deluxe", "bonus track version", "anniversary edition"].contains(part)
             }
         let targetYearInt = albumYear.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        let trackNorms = trackTitles
-            .map { Self.normalizeVideoBaseTitle($0) }
-            .filter { $0.count >= 2 }
+        let trackKeys = Set(trackTitles.flatMap { Self.songSegments($0, artist: a) })
+        let albumKey = Self.songSegments(t, artist: "").joined(separator: " ")
+        let official = browseId.flatMap { albumOfficialVideos[$0] } ?? []
+        let officialIDs = Set(official.map(\.msgID))
 
         var queries: [String] = []
         if isLiveAlbum {
@@ -1681,7 +1740,7 @@ final class YouTubeMusicService: ObservableObject {
                 }
             }
         }
-        guard !queries.isEmpty else { return [] }
+        guard !queries.isEmpty else { return official }
 
         var gathered: [PlayableTrack] = []
         await withTaskGroup(of: [PlayableTrack].self) { group in
@@ -1710,7 +1769,7 @@ final class YouTubeMusicService: ObservableObject {
         let rawTrackLows = trackTitles.map { Self.normalizeFilterText($0) }
 
         var seen = Set<String>()
-        let unique = gathered.filter { seen.insert($0.id).inserted }
+        let unique = gathered.filter { !officialIDs.contains($0.msgID) && seen.insert($0.id).inserted }
         let coreAlbumTokens = albumNorm
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { $0.count >= 4 && !["the", "live", "album", "tour", "deluxe", "edition", "expanded", "with", "from"].contains($0) }
@@ -1731,19 +1790,12 @@ final class YouTubeMusicService: ObservableObject {
                     if !rawTrackLows.contains(where: { $0.contains(qWord) }) { return false }
                 }
             }
-            let vBase = Self.normalizeVideoBaseTitle(v.title)
-            guard !vBase.isEmpty else { return false }
-            let matchesTrack = !trackNorms.isEmpty && trackNorms.contains { tn in
-                vBase == tn || (tn.count >= 4 && vBase.contains(tn))
-            }
-            let matchesSubtitle = !subtitleParts.isEmpty && subtitleParts.contains(where: { vBase == $0 || vBase.contains($0) })
-            let matchesAlbumTitle = albumNorm.count >= 3 && (vBase == albumNorm || vLow.contains(albumNorm))
-            let matchesCoreTokens = !coreAlbumTokens.isEmpty && coreAlbumTokens.allSatisfy { vLow.contains($0) }
-            return matchesTrack || matchesSubtitle || matchesAlbumTitle || matchesCoreTokens
+            let link = Self.albumLink(videoTitle: v.title, artist: a, trackKeys: trackKeys, albumKey: albumKey, subtitles: subtitleParts, coreTokens: coreAlbumTokens)
+            return link.track || link.album
         }
 
         // Fetch real publish dates, descriptions, and owner channel names so era/album checks are reliable
-        await fetchMissingVideoDates(for: candidates, requireDescription: true)
+        await fetchMissingVideoDates(for: candidates + official, requireDescription: true)
 
         let scored: [(video: PlayableTrack, score: Int, sortKey: String)] = candidates.compactMap { v in
             let channelName = videoChannels[v.msgID] ?? ""
@@ -1752,14 +1804,9 @@ final class YouTubeMusicService: ObservableObject {
             guard artistOK else { return nil }
 
             let vLow = Self.normalizeFilterText(v.title)
-            let vBase = Self.normalizeVideoBaseTitle(v.title)
             let descLow = Self.normalizeFilterText(videoDescriptions[v.msgID] ?? "")
 
-            let matchesExactTrack = !trackNorms.isEmpty && trackNorms.contains { vBase == $0 }
-            let matchesPartialTrack = !trackNorms.isEmpty && trackNorms.contains { $0.count >= 4 && vBase.contains($0) }
-            let matchesSubtitle = !subtitleParts.isEmpty && subtitleParts.contains(where: { vBase == $0 || vLow.contains($0) })
-            let matchesAlbumTitle = albumNorm.count >= 3 && (vBase == albumNorm || vLow.contains(albumNorm))
-            let matchesCoreTokens = !coreAlbumTokens.isEmpty && coreAlbumTokens.allSatisfy { vLow.contains($0) }
+            let link = Self.albumLink(videoTitle: v.title, artist: a, trackKeys: trackKeys, albumKey: albumKey, subtitles: subtitleParts, coreTokens: coreAlbumTokens)
             let descMentionsAlbum = (albumNorm.count >= 4 && descLow.contains(albumNorm))
                 || subtitleParts.contains(where: { $0.count >= 5 && descLow.contains($0) })
             let isCompanion = companionKeywords.contains { vLow.contains($0) }
@@ -1777,7 +1824,7 @@ final class YouTubeMusicService: ObservableObject {
                     if vy == ay - 1 {
                         // Only allow late-year pre-release singles (July–Dec of ay-1) that directly tie to this album
                         let isLatePreRelease = (pubMonth ?? 0) >= 7
-                        if !(descMentionsAlbum || (isLatePreRelease && (matchesExactTrack || matchesSubtitle || matchesAlbumTitle))) {
+                        if !(descMentionsAlbum || (isLatePreRelease && (link.track || link.album))) {
                             return nil
                         }
                     }
@@ -1786,7 +1833,7 @@ final class YouTubeMusicService: ObservableObject {
                     }
                 } else {
                     // Undated videos require strong explicit album/subtitle/description proof
-                    if !(descMentionsAlbum || matchesAlbumTitle || matchesSubtitle || matchesCoreTokens) {
+                    if !(descMentionsAlbum || link.album) {
                         return nil
                     }
                 }
@@ -1795,8 +1842,7 @@ final class YouTubeMusicService: ObservableObject {
             // Multi-signal confidence score
             var score = 0
             if descMentionsAlbum { score += 4 }
-            if matchesExactTrack || matchesAlbumTitle || matchesSubtitle { score += 3 }
-            else if matchesPartialTrack || matchesCoreTokens { score += 2 }
+            if link.track || link.album { score += 3 }
             if let ay = targetYearInt, let vy = pubYear {
                 if vy == ay { score += 2 }
                 else if vy == ay + 1 { score += 1 }
@@ -1815,7 +1861,8 @@ final class YouTubeMusicService: ObservableObject {
             let rTour = Self.normalizeFilterText(rhs.video.title).contains("tour") ? 1 : 0
             return lTour > rTour
         }
-        return Array(sorted.prefix(limit).map(\.video))
+        let found = sorted.prefix(max(0, limit - official.count)).map(\.video)
+        return sortVideosByDate(official + found)
     }
 
 
@@ -1948,7 +1995,30 @@ final class YouTubeMusicService: ObservableObject {
     }
 
     /// Fetches all available official music videos for an artist, merged with their page carousel and sorted newest-first by release year.
-    func fetchArtistAllVideos(artistName: String, seedVideos: [PlayableTrack], limit: Int = 60) async -> [PlayableTrack] {
+    private func recordCredits(in node: Any) {
+        if let dict = node as? [String: Any] {
+            if let item = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
+                let videoId = (item["playlistItemData"] as? [String: Any])?["videoId"] as? String
+                let columns = item["flexColumns"] as? [[String: Any]] ?? []
+                if let videoId, columns.indices.contains(1),
+                   let renderer = columns[1]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
+                   let runs = (renderer["text"] as? [String: Any])?["runs"] as? [[String: Any]] {
+                    let ids = runs.compactMap { run -> String? in
+                        let nav = run["navigationEndpoint"] as? [String: Any]
+                        let id = (nav?["browseEndpoint"] as? [String: Any])?["browseId"] as? String
+                        return id?.hasPrefix("UC") == true ? id : nil
+                    }
+                    creditedArtistIDs[videoId, default: []].formUnion(ids)
+                }
+                return
+            }
+            dict.values.forEach { recordCredits(in: $0) }
+        } else if let array = node as? [Any] {
+            array.forEach { recordCredits(in: $0) }
+        }
+    }
+
+    func fetchArtistAllVideos(artistName: String, browseId: String? = nil, seedVideos: [PlayableTrack], limit: Int = 60) async -> [PlayableTrack] {
         let a = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !a.isEmpty else { return seedVideos }
 
@@ -1968,7 +2038,13 @@ final class YouTubeMusicService: ObservableObject {
             "edit audio", "sped up", "slowed", "nightcore", "8d audio", "fan made"
         ]
         let officialOnly = (r1 + r2 + r3 + r4 + r5 + r6 + r7).filter { v in
-            guard Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: a) else { return false }
+            // Con la página del artista identificada, el nombre no basta: el video debe
+            // estar acreditado a esa misma página (sola o como feat).
+            if let browseId, browseId.hasPrefix("UC") {
+                guard creditedArtistIDs[v.msgID]?.contains(browseId) == true else { return false }
+            } else {
+                guard Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: a) else { return false }
+            }
             let tLow = Self.normalizeFilterText(v.title)
             if noiseWords.contains(where: { tLow.contains($0) }) { return false }
             return true
@@ -2421,7 +2497,7 @@ final class YouTubeMusicService: ObservableObject {
                 // Expand carousel previews into the artist's full discography via moreContentButton endpoints
                 async let fullAlbumsTask = fetchArtistFullCollection(endpoint: parsed.albumsMore)
                 async let fullSinglesTask = fetchArtistFullCollection(endpoint: parsed.singlesMore)
-                async let fullVideosTask = fetchArtistFullVideos(endpoint: parsed.videosMore, artistName: page.name)
+                async let fullVideosTask = fetchArtistFullVideos(endpoint: parsed.videosMore, artistName: page.name, artistID: bid)
                 let (fullAlbums, fullSingles, fullVideos) = await (fullAlbumsTask, fullSinglesTask, fullVideosTask)
                 let priorCached = cachedArtistPage(name: name, browseId: bid)
                 var mergedAlbums = Self.sortAndDedupeCollections(page.albums + fullAlbums)
@@ -2479,6 +2555,7 @@ final class YouTubeMusicService: ObservableObject {
     // MARK: - Album / Single / EP Tracklist
 
     private var audioOnlyIdCache: [String: String] = [:]
+    private var albumOfficialVideos: [String: [PlayableTrack]] = [:]
 
 
     // MARK: - Collection / Album Tracks Cache (instant reopen + offline resilience)
@@ -2564,6 +2641,17 @@ final class YouTubeMusicService: ObservableObject {
             }
             return baseTracks
         }
+
+        albumOfficialVideos[browseId] = baseTracks
+            .filter { videoTypes[$0.msgID] == "MUSIC_VIDEO_TYPE_OMV" }
+            .map { t in
+                let thumb = URL(string: "https://i.ytimg.com/vi/\(t.msgID)/hqdefault.jpg")
+                return PlayableTrack(
+                    id: t.id, code: t.code, rawPos: 0, msgID: t.msgID, title: t.title,
+                    artist: t.artist, collectionTitle: "Video musical", year: nil,
+                    duration: t.duration, coverURL: thumb, thumbURL: thumb, isExplicit: t.isExplicit
+                )
+            }
 
         var indexed = baseTracks
         let toResolve: [(Int, PlayableTrack, String)] = baseTracks.enumerated().compactMap { idx, t in
@@ -2909,8 +2997,78 @@ final class YouTubeMusicService: ObservableObject {
         return nil
     }
 
+    private enum YTFallbackPlayerClient: String, CaseIterable, Hashable, Sendable {
+        case visionOS = "VISIONOS"
+        case ios = "IOS"
+        case androidVR = "ANDROID_VR"
+        case android = "ANDROID"
+        case mweb = "MWEB"
+    }
+
+    private func isBotCheckMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let markers = [
+            "bot",
+            "login_required",
+            "sign in",
+            "inicia sesión",
+            "inicia sesion",
+            "not a bot",
+            "no eres un bot",
+            "confirm you",
+            "confirma que"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    private func isClientHealthy(_ client: YTFallbackPlayerClient, now: Date = Date()) -> Bool {
+        if let until = clientCooldowns[client] {
+            if now < until {
+                return false
+            }
+            clientCooldowns.removeValue(forKey: client)
+        }
+        return true
+    }
+
+    private func markClientCooldown(_ client: YTFallbackPlayerClient, seconds: TimeInterval) {
+        clientCooldowns[client] = Date().addingTimeInterval(seconds)
+        if lastSuccessfulClient == client {
+            lastSuccessfulClient = nil
+        }
+    }
+
+    private func orderedPlayerClients() -> [YTFallbackPlayerClient] {
+        let now = Date()
+        let baseOrder: [YTFallbackPlayerClient] = [.visionOS, .ios, .androidVR, .android, .mweb]
+        var healthy: [YTFallbackPlayerClient] = []
+        var cooled: [YTFallbackPlayerClient] = []
+        for client in baseOrder {
+            if isClientHealthy(client, now: now) {
+                healthy.append(client)
+            } else {
+                cooled.append(client)
+            }
+        }
+        // Prefer the most recently working healthy client so consecutive songs skip blocked clients.
+        if let preferred = lastSuccessfulClient,
+           let idx = healthy.firstIndex(of: preferred), idx > 0 {
+            healthy.remove(at: idx)
+            healthy.insert(preferred, at: 0)
+        }
+        return healthy + cooled
+    }
+
     func invalidateStreamCache(for videoId: String) {
         streamCache.removeValue(forKey: videoId)
+    }
+
+    /// Marks the client that served the last stream for `videoId` as unhealthy so retries rotate immediately.
+    func markStreamFailure(for videoId: String) {
+        streamCache.removeValue(forKey: videoId)
+        if let failedClient = streamClientByVideoID.removeValue(forKey: videoId) {
+            markClientCooldown(failedClient, seconds: 120)
+        }
     }
 
     func resolveStream(videoId: String) async throws -> ResolvedYouTubeStream {
@@ -2921,36 +3079,326 @@ final class YouTubeMusicService: ObservableObject {
             return cached
         }
 
-        var token = await visitor.current()
-        let liveKey = await YouTubeConfigStore.shared.apiKey
-        for attempt in 0..<2 {
-            let resolved: ResolvedYouTubeStream
-            do {
-                resolved = try await requestVisionOSStream(videoId: videoId, visitorData: token)
-            } catch YouTubeMusicError.unplayable, YouTubeMusicError.noAudioStream {
-                // Proven v521 fallback: if VISIONOS returns LOGIN_REQUIRED / empty streamingData,
-                // use the full IOS client for audio + avc1 video.
-                let iosResolved = try await requestIOSStream(videoId: videoId, apiKey: liveKey, visitorData: token)
-                streamCache[videoId] = iosResolved
-                return iosResolved
-            }
-            if let length = resolved.contentLength, length > 1,
-               let tok = token, !(await visitor.isVetted(tok)) {
-                let status = await probeLastByte(url: resolved.url, length: length, userAgent: resolved.userAgent)
-                if status == 206 {
-                    await visitor.markVetted(tok)
-                    streamCache[videoId] = resolved
-                    return resolved
-                } else if status == 403 && attempt == 0 {
-                    await YouTubeConfigStore.shared.refreshIfNeeded(session: session, force: true)
-                    token = await visitor.replace(tok)
-                    continue
-                }
-            }
-            streamCache[videoId] = resolved
-            return resolved
+        // Coalesce concurrent requests for the same videoId to avoid triggering rate limits / bot checks.
+        if let existingTask = inFlightStreams[videoId] {
+            return try await existingTask.value
         }
-        throw YouTubeMusicError.noAudioStream
+
+        let task = Task<ResolvedYouTubeStream, Error> { @MainActor [weak self] in
+            guard let self else { throw YouTubeMusicError.noAudioStream }
+            return try await self.resolveStreamWithFallback(videoId: videoId)
+        }
+        inFlightStreams[videoId] = task
+        defer { inFlightStreams.removeValue(forKey: videoId) }
+        return try await task.value
+    }
+
+    private func resolveStreamWithFallback(videoId: String) async throws -> ResolvedYouTubeStream {
+        var token = await visitor.current()
+        var liveKey = await YouTubeConfigStore.shared.apiKey
+        let clients = orderedPlayerClients()
+        var didRefreshIdentity = false
+        var lastError: Error = YouTubeMusicError.noAudioStream
+
+        for (index, client) in clients.enumerated() {
+            if Task.isCancelled { throw CancellationError() }
+            if index > 0 {
+                // Short jittered backoff between fallback hops to avoid hammering InnerTube.
+                let baseNs: UInt64 = index == 1 ? 180_000_000 : 300_000_000
+                let jitterNs = UInt64.random(in: 0...140_000_000)
+                try? await Task.sleep(nanoseconds: baseNs + jitterNs)
+                if Task.isCancelled { throw CancellationError() }
+            }
+
+            do {
+                var resolved = try await requestStream(
+                    for: client,
+                    videoId: videoId,
+                    apiKey: liveKey,
+                    visitorData: token
+                )
+                resolved.clientName = client.rawValue
+
+                if let length = resolved.contentLength, length > 1,
+                   let tok = token, !(await visitor.isVetted(tok)) {
+                    let status = await probeLastByte(url: resolved.url, length: length, userAgent: resolved.userAgent)
+                    if status == 206 {
+                        await visitor.markVetted(tok)
+                    } else if status == 403 {
+                        markClientCooldown(client, seconds: 120)
+                        if !didRefreshIdentity {
+                            didRefreshIdentity = true
+                            await YouTubeConfigStore.shared.refreshIfNeeded(session: session, force: true)
+                            liveKey = await YouTubeConfigStore.shared.apiKey
+                            token = await visitor.replace(tok)
+                        }
+                        lastError = YouTubeMusicError.badResponse(403)
+                        continue
+                    }
+                }
+
+                clientCooldowns.removeValue(forKey: client)
+                lastSuccessfulClient = client
+                streamClientByVideoID[videoId] = client
+                streamCache[videoId] = resolved
+                return resolved
+            } catch YouTubeMusicError.unplayable(let reason) {
+                lastError = YouTubeMusicError.unplayable(reason)
+                let botCheck = isBotCheckMessage(reason)
+                if botCheck {
+                    markClientCooldown(client, seconds: 300)
+                    if !didRefreshIdentity {
+                        didRefreshIdentity = true
+                        await YouTubeConfigStore.shared.refreshIfNeeded(session: session, force: true)
+                        liveKey = await YouTubeConfigStore.shared.apiKey
+                        if let tok = token {
+                            token = await visitor.replace(tok)
+                        } else {
+                            token = await visitor.current()
+                        }
+                    }
+                } else {
+                    markClientCooldown(client, seconds: 60)
+                }
+                continue
+            } catch YouTubeMusicError.badResponse(let code) {
+                lastError = YouTubeMusicError.badResponse(code)
+                if code == 429 {
+                    markClientCooldown(client, seconds: 300)
+                } else if code == 403 {
+                    markClientCooldown(client, seconds: 120)
+                    if !didRefreshIdentity {
+                        didRefreshIdentity = true
+                        await YouTubeConfigStore.shared.refreshIfNeeded(session: session, force: true)
+                        liveKey = await YouTubeConfigStore.shared.apiKey
+                        if let tok = token {
+                            token = await visitor.replace(tok)
+                        }
+                    }
+                }
+                continue
+            } catch YouTubeMusicError.noAudioStream {
+                lastError = YouTubeMusicError.noAudioStream
+                continue
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .timedOut || urlErr.code == .networkConnectionLost || urlErr.code == .cannotConnectToHost {
+                lastError = urlErr
+                continue
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+
+        throw lastError
+    }
+
+    private func requestStream(
+        for client: YTFallbackPlayerClient,
+        videoId: String,
+        apiKey: String,
+        visitorData: String?
+    ) async throws -> ResolvedYouTubeStream {
+        switch client {
+        case .visionOS:
+            return try await requestVisionOSStream(videoId: videoId, visitorData: visitorData)
+        case .ios:
+            return try await requestIOSStream(videoId: videoId, apiKey: apiKey, visitorData: visitorData)
+        case .androidVR:
+            return try await requestFallbackClientStream(
+                videoId: videoId,
+                apiKey: apiKey,
+                visitorData: visitorData,
+                clientName: "ANDROID_VR",
+                clientId: "28",
+                clientVersion: "1.60.19",
+                userAgent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                extraClientFields: [
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "androidSdkVersion": 32,
+                    "osName": "Android",
+                    "osVersion": "12L"
+                ],
+                origin: "https://www.youtube.com"
+            )
+        case .android:
+            return try await requestFallbackClientStream(
+                videoId: videoId,
+                apiKey: apiKey,
+                visitorData: visitorData,
+                clientName: "ANDROID",
+                clientId: "3",
+                clientVersion: "20.10.38",
+                userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+                extraClientFields: [
+                    "androidSdkVersion": 34,
+                    "osName": "Android",
+                    "osVersion": "14"
+                ],
+                origin: "https://www.youtube.com"
+            )
+        case .mweb:
+            return try await requestFallbackClientStream(
+                videoId: videoId,
+                apiKey: apiKey,
+                visitorData: visitorData,
+                clientName: "MWEB",
+                clientId: "2",
+                clientVersion: "2.20250312.01.00",
+                userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+                extraClientFields: [:],
+                origin: "https://m.youtube.com"
+            )
+        }
+    }
+
+    private func requestFallbackClientStream(
+        videoId: String,
+        apiKey: String,
+        visitorData: String?,
+        clientName: String,
+        clientId: String,
+        clientVersion: String,
+        userAgent: String,
+        extraClientFields: [String: Any],
+        origin: String
+    ) async throws -> ResolvedYouTubeStream {
+        guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false") else {
+            throw YouTubeMusicError.invalidURL
+        }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
+        req.setValue(clientId, forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        if let visitorData, !visitorData.isEmpty {
+            req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+
+        var client: [String: Any] = [
+            "clientName": clientName,
+            "clientVersion": clientVersion,
+            "hl": "es",
+            "gl": "US"
+        ]
+        for (k, v) in extraClientFields { client[k] = v }
+        if let visitorData, !visitorData.isEmpty {
+            client["visitorData"] = visitorData
+        }
+
+        let body: [String: Any] = [
+            "context": ["client": client],
+            "videoId": videoId,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw YouTubeMusicError.badResponse(http.statusCode)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw YouTubeMusicError.noAudioStream
+        }
+        if let playability = json["playabilityStatus"] as? [String: Any],
+           let status = playability["status"] as? String,
+           status != "OK" {
+            let reason = (playability["reason"] as? String) ?? "Canción no disponible en YouTube."
+            throw YouTubeMusicError.unplayable(reason)
+        }
+        guard let streamingData = json["streamingData"] as? [String: Any],
+              let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] else {
+            throw YouTubeMusicError.noAudioStream
+        }
+
+        let aacCandidates = adaptive.filter { fmt in
+            guard let mime = fmt["mimeType"] as? String,
+                  let rawURL = fmt["url"] as? String,
+                  !rawURL.isEmpty else { return false }
+            let lower = mime.lowercased()
+            return lower.hasPrefix("audio/mp4") || lower.contains("mp4a")
+        }
+        let chosen = aacCandidates.sorted { a, b in
+            let ia = (a["itag"] as? Int) ?? 0
+            let ib = (b["itag"] as? Int) ?? 0
+            if ia == 140 && ib != 140 { return true }
+            if ib == 140 && ia != 140 { return false }
+            return ((a["bitrate"] as? Int) ?? 0) > ((b["bitrate"] as? Int) ?? 0)
+        }.first
+        guard let chosen,
+              let rawURL = chosen["url"] as? String,
+              let streamURL = URL(string: rawURL) else {
+            throw YouTubeMusicError.noAudioStream
+        }
+
+        let contentLength: Int64?
+        if let str = chosen["contentLength"] as? String {
+            contentLength = Int64(str)
+        } else if let num = chosen["contentLength"] as? Int64 {
+            contentLength = num
+        } else if let num = chosen["contentLength"] as? Int {
+            contentLength = Int64(num)
+        } else {
+            contentLength = nil
+        }
+
+        let resolvedDuration: Double? = {
+            let approxSecs = Self.parsePositiveDouble(chosen["approxDurationMs"]).map { $0 / 1000.0 }
+            let detailSecs = (json["videoDetails"] as? [String: Any]).flatMap { Self.parsePositiveDouble($0["lengthSeconds"]) }
+            if let detailSecs, let approxSecs {
+                if approxSecs > detailSecs * 1.15 || approxSecs < detailSecs * 0.85 {
+                    return detailSecs
+                }
+                return min(detailSecs, approxSecs)
+            }
+            return detailSecs ?? approxSecs
+        }()
+        if let resolvedDuration {
+            recordResolvedDuration(resolvedDuration, for: videoId)
+        }
+
+        let expiresIn = Double((streamingData["expiresInSeconds"] as? String) ?? "") ?? 18000
+        var muxedVideoURL: URL? = Self.pickMuxedVideoURL(from: streamingData)
+        let bestVideoOnlyURL: URL? = Self.pickVideoOnlyURL(from: streamingData, quality: .p1080)
+        var videoOnlyURL: URL? = nil
+        var videoResolutionNote = "\(clientName)-fallback: "
+        if muxedVideoURL != nil {
+            videoResolutionNote += "muxedMP4"
+        } else if let hlsRaw = streamingData["hlsManifestUrl"] as? String,
+                  let hlsURL = URL(string: hlsRaw) {
+            muxedVideoURL = hlsURL
+            videoResolutionNote += "hlsManifest"
+        } else {
+            videoOnlyURL = Self.pickVideoOnlyURL(from: streamingData)
+            if videoOnlyURL != nil {
+                videoResolutionNote += "videoOnlyAVC1"
+            } else {
+                videoResolutionNote += "noCompatibleVideo (adaptive=\(adaptive.count))"
+            }
+        }
+
+        return ResolvedYouTubeStream(
+            videoId: videoId,
+            url: streamURL,
+            userAgent: userAgent,
+            mimeType: (chosen["mimeType"] as? String) ?? "audio/mp4",
+            itag: (chosen["itag"] as? Int) ?? 140,
+            contentLength: contentLength,
+            duration: resolvedDuration,
+            expiresAt: Date().addingTimeInterval(max(600, expiresIn)),
+            muxedVideoURL: muxedVideoURL,
+            muxedVideoUserAgent: (muxedVideoURL != nil || videoOnlyURL != nil || bestVideoOnlyURL != nil) ? userAgent : nil,
+            videoOnlyURL: videoOnlyURL,
+            bestVideoOnlyURL: bestVideoOnlyURL,
+            videoResolutionNote: videoResolutionNote,
+            clientName: clientName
+        )
     }
 
     private func postWebRemix(endpoint: String, body extra: [String: Any]) async throws -> [String: Any] {
@@ -3640,10 +4088,22 @@ final class YouTubeMusicService: ObservableObject {
         }
         var items: [YouTubeCollectionItem] = []
         Self.collectCollectionTwoRowItems(in: json, into: &items)
+        // La cuadrícula viene por páginas: sin seguirlas faltan álbumes en discografías largas.
+        var continuation = Self.extractContinuationToken(from: json)
+        var seenTokens = Set<String>()
+        var pages = 1
+        while pages < 6, let token = continuation, seenTokens.insert(token).inserted {
+            guard let next = try? await postWebRemix(endpoint: "browse", body: ["continuation": token]) else { break }
+            let before = items.count
+            Self.collectCollectionTwoRowItems(in: next, into: &items)
+            if items.count == before { break }
+            continuation = Self.extractContinuationToken(from: next)
+            pages += 1
+        }
         return items
     }
 
-    private func fetchArtistFullVideos(endpoint: CollectionBrowseEndpoint?, artistName: String) async -> [PlayableTrack] {
+    private func fetchArtistFullVideos(endpoint: CollectionBrowseEndpoint?, artistName: String, artistID: String) async -> [PlayableTrack] {
         guard let endpoint, !endpoint.browseId.isEmpty else { return [] }
         var body: [String: Any] = ["browseId": endpoint.browseId]
         if let params = endpoint.params, !params.isEmpty {
@@ -3661,6 +4121,7 @@ final class YouTubeMusicService: ObservableObject {
             artistByName: &nameToBrowse,
             albumByTrack: &albumToTrack
         )
+        recordCredits(in: json)
         var continuation = Self.extractContinuationToken(from: json)
         var seenTokens = Set<String>()
         var pagesFetched = 1
@@ -3676,6 +4137,7 @@ final class YouTubeMusicService: ObservableObject {
                 albumByTrack: &albumToTrack
             )
             if nextRaw.isEmpty { break }
+            recordCredits(in: nextJSON)
             raw.append(contentsOf: nextRaw)
             continuation = Self.extractContinuationToken(from: nextJSON)
             pagesFetched += 1
@@ -3684,6 +4146,10 @@ final class YouTubeMusicService: ObservableObject {
         var seen = Set<String>()
         return raw.compactMap { v in
             guard seen.insert(v.id).inserted else { return nil }
+            // Las páginas siguientes pueden traer "sugerencias" de otros canales.
+            let credits = creditedArtistIDs[v.msgID] ?? []
+            guard credits.contains(artistID)
+                || (credits.isEmpty && Self.isOfficialArtistMatch(videoArtist: v.artist, targetArtist: artistName)) else { return nil }
             let resolvedArtist = (v.artist == "YouTube Music" || v.artist.isEmpty) ? artistName : v.artist
             return PlayableTrack(
                 id: v.id, code: v.code, rawPos: v.rawPos, msgID: v.msgID,
@@ -3718,23 +4184,31 @@ final class YouTubeMusicService: ObservableObject {
     }
 
     private static func normalizedCollectionKey(_ item: YouTubeCollectionItem) -> String {
-        let cleanTitle = item.title
-            .lowercased()
+        let folded = item.title
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: " ", options: .regularExpression)
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // \p{L} conserva cualquier alfabeto; si el título es solo símbolos ("+", "÷") se usa tal cual.
+        let clean = folded
+            .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let year = extractCollectionYear(item.subtitle) ?? 0
-        return "\(cleanTitle)::\(year)"
+        return "\(clean.isEmpty ? folded : clean)::\(year)"
     }
 
     private static func sortAndDedupeCollections(_ items: [YouTubeCollectionItem]) -> [YouTubeCollectionItem] {
         var seenBrowseIDs = Set<String>()
-        var seenTitleYears = Set<String>()
+        var indexByKey: [String: Int] = [:]
         var unique: [YouTubeCollectionItem] = []
         for item in items {
             guard seenBrowseIDs.insert(item.browseId).inserted else { continue }
             let key = normalizedCollectionKey(item)
-            guard seenTitleYears.insert(key).inserted else { continue }
+            if let i = indexByKey[key] {
+                // Entre la versión limpia y la explícita se queda la explícita.
+                if item.isExplicit == true && unique[i].isExplicit != true { unique[i] = item }
+                continue
+            }
+            indexByKey[key] = unique.count
             unique.append(item)
         }
         // Stable sort newest-first by extracted year while preserving YouTube's order within the same year
@@ -4361,6 +4835,7 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
     }
 
     private var onFolderPicked: ((URL?) -> Void)?
+    private var albumDownloadTasks: [String: Task<Void, Never>] = [:]
 
     var appDownloadsFolderURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -4856,6 +5331,94 @@ final class YouTubeDirectDownloader: NSObject, ObservableObject, UIDocumentPicke
                 presentErrorAlert(message: error.localizedDescription)
             }
         }
+    }
+
+    func cancelDownload(for key: String) {
+        albumDownloadTasks[key]?.cancel()
+        albumDownloadTasks.removeValue(forKey: key)
+        activeTrackIDs.remove(key)
+        downloadProgress.removeValue(forKey: key)
+    }
+
+    func downloadAlbumSilently(tracks: [PlayableTrack], key: String, albumTitle: String) {
+        guard !tracks.isEmpty else { return }
+        guard !activeTrackIDs.contains(key) else { return }
+        activeTrackIDs.insert(key)
+        downloadProgress[key] = 0.03
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.albumDownloadTasks.removeValue(forKey: key)
+                self.activeTrackIDs.remove(key)
+                self.downloadProgress.removeValue(forKey: key)
+            }
+            let trimmedAlbum = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            var savedCount = 0
+
+            for (idx, tr) in tracks.enumerated() {
+                if Task.isCancelled { return }
+                let effectivePos = tr.rawPos > 0 ? tr.rawPos : (idx + 1)
+                let effectiveCollection = tr.collectionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? trimmedAlbum
+                    : tr.collectionTitle
+
+                if tr.code == "yt", !tr.msgID.isEmpty {
+                    let enriched = PlayableTrack(
+                        id: tr.id,
+                        code: tr.code,
+                        rawPos: effectivePos,
+                        msgID: tr.msgID,
+                        title: tr.title,
+                        artist: tr.artist,
+                        collectionTitle: effectiveCollection,
+                        year: tr.year,
+                        duration: tr.duration,
+                        coverURL: tr.coverURL,
+                        thumbURL: tr.thumbURL,
+                        isExplicit: tr.isExplicit
+                    )
+                    if !self.isDownloaded(enriched.id),
+                       let url = try? await self.downloadTrackToTemp(track: enriched),
+                       !Task.isCancelled,
+                       (try? self.persistCopyAndRecord(track: enriched, tempURL: url)) != nil {
+                        savedCount += 1
+                    } else if self.isDownloaded(enriched.id) {
+                        savedCount += 1
+                    }
+                } else if tr.code != "yt", let remoteURL = tr.downloadURL ?? tr.streamURL {
+                    if !self.isDownloaded(tr.id) {
+                        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BabydollDownloads", isDirectory: true)
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let ext = remoteURL.pathExtension.isEmpty ? "m4a" : remoteURL.pathExtension.lowercased()
+                        let rawTemp = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+                        defer { try? FileManager.default.removeItem(at: rawTemp) }
+                        if let downloaded = try? await self.downloadRemoteFile(
+                            url: remoteURL,
+                            userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+                            destination: rawTemp,
+                            progressKey: nil
+                        ), !Task.isCancelled,
+                           (try? self.persistCopyAndRecord(track: tr, tempURL: downloaded, playlistTitle: effectiveCollection)) != nil {
+                            savedCount += 1
+                        }
+                    } else {
+                        savedCount += 1
+                    }
+                }
+
+                if Task.isCancelled { return }
+                self.downloadProgress[key] = Double(idx + 1) / Double(max(1, tracks.count))
+            }
+
+            if savedCount > 0 {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } else if !Task.isCancelled {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
+        }
+        albumDownloadTasks[key] = task
     }
 
     func downloadAndShareAlbum(tracks: [PlayableTrack], albumTitle: String) {

@@ -180,6 +180,8 @@ private struct QueueUpcomingHeader<Pills: View, Title: View, Autoplay: View>: Vi
         }
         .padding(.top, 2)
         .padding(.bottom, 8)
+        // Si por un instante le dan menos alto, el contenido no debe subirse
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -502,6 +504,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 if #available(iOS 16.0, *) {
                     hc.sizingOptions = .intrinsicContentSize
                 }
+                if #available(iOS 16.4, *) {
+                    hc.safeAreaRegions = []
+                }
                 addSubview(hc.view)
                 NSLayoutConstraint.activate([
                     hc.view.topAnchor.constraint(equalTo: topAnchor),
@@ -649,7 +654,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                     let layoutSection = NSCollectionLayoutSection.list(using: list, layoutEnvironment: environment)
                     let headerSize = NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1.0),
-                        heightDimension: .estimated(98)
+                        heightDimension: .absolute(100)
                     )
                     let header = NSCollectionLayoutBoundarySupplementaryItem(
                         layoutSize: headerSize,
@@ -1260,6 +1265,12 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                         ? ramp(topEdge)
                         : ramp(offsetY - pillsPinOffsetY())
                 }
+                // "Seguir reproduciendo": siempre hay una franja suave bajo el título,
+                // que crece con el scroll en vez de aparecer de golpe.
+                if section == Section.upcoming.rawValue {
+                    edge -= 8
+                    topFade = 18 + topFade * (Self.fadeHeight - 18) / Self.fadeHeight
+                }
                 var clipTop = edge - cell.frame.minY
                 if cell.isAutoplayHeader {
                     // Entra sobre la zona del título; ya fijo, lo dibuja el header
@@ -1272,7 +1283,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 let dragged = draggingCell?.frame
 
                 cell.fade.update(QueueRowFadeState(
-                    clipTop: clipTop > 0.5 ? clipTop : nil,
+                    clipTop: clipTop + topFade > 0.5 ? clipTop : nil,
                     topFade: topFade,
                     bottomEdge: bottomEdge - cell.frame.minY,
                     bottomFade: Self.fadeHeight,
