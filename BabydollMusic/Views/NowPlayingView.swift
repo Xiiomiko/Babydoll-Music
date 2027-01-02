@@ -1335,11 +1335,13 @@ struct NowPlayingView: View {
                             }
                             .contentShape(Rectangle())
                             .opacity((showQueue || showLyrics) ? 0 : 1)
+                            .animation((showQueue || showLyrics) ? .easeOut(duration: 0.12) : .easeOut(duration: 0.22).delay(0.08), value: showQueue || showLyrics)
                             .allowsHitTesting(!showQueue && !showLyrics)
 
                             // Queue & shared mini-header (header stays visible for BOTH Queue AND Lyrics!)
                             queueSection(track: track)
                                 .opacity((showQueue || showLyrics) ? 1 : 0)
+                                .animation((showQueue || showLyrics) ? .easeOut(duration: 0.20).delay(0.05) : .easeOut(duration: 0.12), value: showQueue || showLyrics)
                                 .allowsHitTesting(showQueue || showLyrics)
 
 
@@ -1509,6 +1511,7 @@ struct NowPlayingView: View {
                                         ZStack {
                                             Circle()
                                                 .fill(Color.white.opacity(cal.queueBtnOpacity))
+                                                .frame(width: 36, height: 36)
                                             Image(systemName: "quote.bubble.fill")
                                                 .font(.system(size: 20, weight: .semibold))
                                                 .blendMode(.destinationOut)
@@ -1559,6 +1562,7 @@ struct NowPlayingView: View {
                                         ZStack {
                                             Circle()
                                                 .fill(Color.white.opacity(cal.queueBtnOpacity))
+                                                .frame(width: 36, height: 36)
                                             Image(systemName: "list.bullet")
                                                 .font(.system(size: 21, weight: .semibold))
                                                 .blendMode(.destinationOut)
@@ -2479,8 +2483,7 @@ struct NowPlayingView: View {
                 trackID: track.id,
                 // Atenuada para igualar el peso visual del título y los "..."
                 opacity: cal.starOpacity * 0.72,
-                blend: cal.iconsBlend.blendMode,
-                haloOpacity: 0.20
+                blend: cal.iconsBlend.blendMode
             )
 
             NowPlayingMoreMenu(
@@ -2695,14 +2698,11 @@ struct NowPlayingView: View {
                 )
                 // Al reordenar, la lista ocupa el hueco de los controles ocultos
                 .padding(.bottom, isReorderingQueue ? -bottomControlsHeight : 12)
-                .transition(.asymmetric(
-                    insertion: .offset(y: 28).combined(with: .opacity),
-                    removal: .opacity
-                ))
+                .transition(.opacity)
             } else {
                 // Shared mini-header used by Lyrics (stays pinned at top while lyrics scroll)
                 VStack(spacing: 14) {
-                    queueMiniHeaderRow(track: track, showInlineCover: false)
+                    queueMiniHeaderRow(track: track, showInlineCover: useExpandedPlayerHero)
                     Spacer()
                 }
                 .padding(.bottom, 12)

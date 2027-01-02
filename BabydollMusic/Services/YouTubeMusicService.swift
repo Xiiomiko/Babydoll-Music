@@ -2833,7 +2833,8 @@ final class YouTubeMusicService: ObservableObject {
         seedTrack: PlayableTrack,
         excludingIDs: Set<String>,
         artistName: String? = nil,
-        limit: Int = 20
+        limit: Int = 20,
+        allowVideos: Bool = false
     ) async -> [PlayableTrack] {
         var collected: [PlayableTrack] = []
         var seenIDs = excludingIDs
@@ -2845,7 +2846,7 @@ final class YouTubeMusicService: ObservableObject {
             let body: [String: Any] = [
                 "videoId": seedVideoId,
                 "playlistId": "RDAMVM\(seedVideoId)",
-                "isAudioOnly": true,
+                "isAudioOnly": !allowVideos,
                 "enablePersistentPlaylistPanel": true,
                 "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"
             ]
@@ -2853,7 +2854,8 @@ final class YouTubeMusicService: ObservableObject {
                 let parsed = Self.extractPlaylistPanelTracks(
                     from: root,
                     artistByTrack: &artistByTrack,
-                    artistByName: &artistByName
+                    artistByName: &artistByName,
+                    allowVideos: allowVideos
                 )
                 for track in parsed where !seenIDs.contains(track.id) {
                     seenIDs.insert(track.id)
@@ -2866,6 +2868,7 @@ final class YouTubeMusicService: ObservableObject {
         if collected.count < 5, let artistName, !artistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let fallback = try? await search(query: artistName) {
                 for track in fallback where !seenIDs.contains(track.id) {
+                    if !allowVideos && track.isMusicVideo { continue }
                     seenIDs.insert(track.id)
                     collected.append(track)
                 }
@@ -2889,7 +2892,8 @@ final class YouTubeMusicService: ObservableObject {
     private static func extractPlaylistPanelTracks(
         from root: [String: Any],
         artistByTrack: inout [String: String],
-        artistByName: inout [String: String]
+        artistByName: inout [String: String],
+        allowVideos: Bool = false
     ) -> [PlayableTrack] {
         var tracks: [PlayableTrack] = []
         var seen = Set<String>()
@@ -2953,6 +2957,19 @@ final class YouTubeMusicService: ObservableObject {
             )
         }
 
+        func isVideoPanelRenderer(_ ppv: [String: Any]) -> Bool {
+            let nav = ppv["navigationEndpoint"] as? [String: Any]
+            let watch = nav?["watchEndpoint"] as? [String: Any]
+            let supported = watch?["watchEndpointMusicSupportedConfigs"] as? [String: Any]
+            let cfg = supported?["watchEndpointMusicConfig"] as? [String: Any]
+            if let mType = cfg?["musicVideoType"] as? String {
+                if mType == "MUSIC_VIDEO_TYPE_OMV" || mType == "MUSIC_VIDEO_TYPE_UGC" {
+                    return true
+                }
+            }
+            return false
+        }
+
         func walk(_ node: Any) {
             if let dict = node as? [String: Any] {
                 if let wrapper = dict["playlistPanelVideoWrapperRenderer"] as? [String: Any] {
@@ -2975,16 +2992,24 @@ final class YouTubeMusicService: ObservableObject {
                     if chosen == nil,
                        let primary = wrapper["primaryRenderer"] as? [String: Any],
                        let ppv = primary["playlistPanelVideoRenderer"] as? [String: Any] {
-                        chosen = ppv
+                        if allowVideos || !isVideoPanelRenderer(ppv) {
+                            chosen = ppv
+                        }
                     }
                     if let chosen, let track = parsePanelRenderer(chosen), seen.insert(track.id).inserted {
-                        tracks.append(track)
+                        if allowVideos || !track.isMusicVideo {
+                            tracks.append(track)
+                        }
                     }
                     return
                 }
                 if let ppv = dict["playlistPanelVideoRenderer"] as? [String: Any] {
-                    if let track = parsePanelRenderer(ppv), seen.insert(track.id).inserted {
-                        tracks.append(track)
+                    if allowVideos || !isVideoPanelRenderer(ppv) {
+                        if let track = parsePanelRenderer(ppv), seen.insert(track.id).inserted {
+                            if allowVideos || !track.isMusicVideo {
+                                tracks.append(track)
+                            }
+                        }
                     }
                     return
                 }

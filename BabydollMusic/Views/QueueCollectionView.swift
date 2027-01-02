@@ -385,8 +385,8 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         var isAutoplayHeader = false
         // Barra de arrastre: velo claro sobre el fondo, sin blur (se ve gris) ni líneas
         private let highlightView = UIView()
+        private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterialDark))
         private let shadowView = UIView()
-        private let shadowCutout = CAShapeLayer()
         private var configuredAsUpcoming = false
         private var isDragHighlighted = false
 
@@ -399,16 +399,20 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             highlightView.isHidden = true
             highlightView.alpha = 0
             highlightView.isUserInteractionEnabled = false
-            highlightView.backgroundColor = UIColor.white.withAlphaComponent(0.065)
+            highlightView.backgroundColor = .clear
 
+            blurView.isUserInteractionEnabled = false
+            blurView.layer.cornerRadius = 0
+            blurView.clipsToBounds = true
+            blurView.contentView.backgroundColor = UIColor.white.withAlphaComponent(0.05)
+
+            shadowView.isUserInteractionEnabled = false
             shadowView.layer.shadowColor = UIColor.black.cgColor
-            shadowView.layer.shadowOffset = CGSize(width: 0, height: 4)
-            shadowView.layer.shadowRadius = 12
-            shadowView.layer.shadowOpacity = 0.28
-            // La sombra no debe oscurecer el interior transparente de la barra
-            shadowCutout.fillRule = .evenOdd
-            shadowView.layer.mask = shadowCutout
+            shadowView.layer.shadowOffset = CGSize(width: 0, height: 6)
+            shadowView.layer.shadowRadius = 14
+            shadowView.layer.shadowOpacity = 0.34
             highlightView.addSubview(shadowView)
+            highlightView.addSubview(blurView)
 
             // Van en la celda y no en contentView: UIKit reemplaza contentView
             // al asignar contentConfiguration.
@@ -460,11 +464,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
         override func layoutSubviews() {
             super.layoutSubviews()
             highlightView.frame = bounds
+            blurView.frame = bounds
             shadowView.frame = bounds
             shadowView.layer.shadowPath = UIBezierPath(rect: bounds).cgPath
-            let cutout = UIBezierPath(rect: bounds.insetBy(dx: 0, dy: -32))
-            cutout.append(UIBezierPath(rect: bounds))
-            shadowCutout.path = cutout.cgPath
             sendSubviewToBack(highlightView)
             if configuredAsUpcoming {
                 // Zona exacta 44×56 pt al borde derecho (con margen derecho 18 pt)
@@ -858,12 +860,16 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(isDragged ? 0.94 : artistOpacity))
-                            .queueFade()
-                            .vibrantSecondary(iconsBlend)
-                            .frame(width: 44, height: 56)
+                        VStack(spacing: 4) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Capsule(style: .continuous)
+                                    .frame(width: 20, height: 1.6)
+                            }
+                        }
+                        .foregroundStyle(Color.white.opacity(isDragged ? 0.94 : artistOpacity))
+                        .queueFade()
+                        .vibrantSecondary(iconsBlend)
+                        .frame(width: 44, height: 56)
                     }
                     .padding(.leading, 26)
                     .padding(.trailing, 18)
@@ -1612,9 +1618,9 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 let fav = parentRef.isFavorite(qTrack.id)
                 actions.append(UIAction(
                     title: fav
-                        ? parentRef.localize("Quitar de favoritas", "Remove Favorite", "Remover favorita")
+                        ? parentRef.localize("Deshacer", "Undo", "Desfazer")
                         : parentRef.localize("Agregar a favoritas", "Add to Favorites", "Adicionar às favoritas"),
-                    image: UIImage(systemName: fav ? "star.fill" : "star")
+                    image: UIImage(systemName: fav ? "star.slash.fill" : "star")
                 ) { _ in
                     parentRef.onToggleFavorite(qTrack)
                 })

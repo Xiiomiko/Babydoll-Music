@@ -7,6 +7,7 @@ enum WidgetPublisher {
     private static var lastTint: [Double] = WidgetStore.defaultDarkTint
     private static var lastTrackID = ""
     private static var lastArtData: Data?
+    private static var lastQueueArtByTrackID: [String: Data] = [:]
     private static var queueTask: Task<Void, Never>?
     private static var coverTask: Task<Void, Never>?
 
@@ -38,7 +39,12 @@ enum WidgetPublisher {
         }
 
         let baseRows: [WidgetQueueItemPayload] = next.enumerated().map {
-            WidgetQueueItemPayload(i: start + $0.offset, title: $0.element.title, artist: $0.element.artist, artData: nil)
+            WidgetQueueItemPayload(
+                i: start + $0.offset,
+                title: $0.element.title,
+                artist: $0.element.artist,
+                artData: lastQueueArtByTrackID[$0.element.id]
+            )
         }
 
         let payload = WidgetSnapshotPayload(
@@ -98,17 +104,23 @@ enum WidgetPublisher {
                 var full = baseRows
                 var changed = false
                 for (n, item) in next.enumerated() {
+                    if full[n].artData != nil { continue }
                     guard let url = item.thumbURL ?? item.coverURL,
                           let image = await ImageCache.shared.load(url: url) else { continue }
                     if Task.isCancelled || lastTrackID != targetTrackID { return }
-                    let thumbData = resize(image, 132).jpegData(compressionQuality: 0.8)
-                    full[n] = WidgetQueueItemPayload(
-                        i: full[n].i,
-                        title: full[n].title,
-                        artist: full[n].artist,
-                        artData: thumbData
-                    )
-                    changed = true
+                    if let thumbData = resize(image, 132).jpegData(compressionQuality: 0.8) {
+                        if lastQueueArtByTrackID.count > 24 {
+                            lastQueueArtByTrackID.removeAll(keepingCapacity: true)
+                        }
+                        lastQueueArtByTrackID[item.id] = thumbData
+                        full[n] = WidgetQueueItemPayload(
+                            i: full[n].i,
+                            title: full[n].title,
+                            artist: full[n].artist,
+                            artData: thumbData
+                        )
+                        changed = true
+                    }
                 }
                 guard changed, !Task.isCancelled, lastTrackID == targetTrackID else { return }
                 let latestArtData = WidgetStore.loadSnapshot()?.artData

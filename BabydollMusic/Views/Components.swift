@@ -1902,9 +1902,9 @@ struct TrackMenuContent: View {
             } label: {
                 Label(
                     userStore.isFavorite(track.id)
-                        ? userStore.t("Favorita", "Favorited", "Favorita")
+                        ? userStore.t("Deshacer", "Undo", "Desfazer")
                         : userStore.t("Favorito", "Favorite", "Favorito"),
-                    systemImage: userStore.isFavorite(track.id) ? "star.fill" : "star"
+                    systemImage: userStore.isFavorite(track.id) ? "star.slash.fill" : "star"
                 )
             }
 
@@ -2038,6 +2038,295 @@ struct ExplicitBadge: View {
             .queueFade()
             .vibrantSecondary(useVibrancy ? .plusLighter : .normal)
             .accessibilityLabel("Explícito")
+    }
+}
+
+
+// MARK: - Native UIKit Context Menu Overlay (eliminates SwiftUI double-text lift ghosting)
+
+private struct TrackContextPreviewCard: View {
+    let track: PlayableTrack
+    let useVibrancy: Bool
+
+    var body: some View {
+        let albumSubtitle = YouTubeMusicService.displayAlbumName(for: track.collectionTitle)
+        HStack(alignment: .center, spacing: 14) {
+            CachedCoverImage(url: track.coverURL ?? track.thumbURL, cornerRadius: 11)
+                .frame(width: 82, height: 82)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: 4) {
+                    Text(track.title)
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundStyle(useVibrancy ? Color.white : Color.primary)
+                        .lineLimit(1)
+                    if track.isExplicit == true {
+                        ExplicitBadge(useVibrancy: false, size: 11)
+                    }
+                }
+                Text(track.artist)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(useVibrancy ? Color.white.opacity(0.76) : Color.secondary)
+                    .lineLimit(1)
+                if !albumSubtitle.isEmpty {
+                    Text(albumSubtitle)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(useVibrancy ? Color.white.opacity(0.56) : Color.secondary.opacity(0.85))
+                        .lineLimit(2)
+                        .padding(.top, 1)
+                }
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 16)
+        .frame(width: 340, alignment: .leading)
+        .background(
+            useVibrancy
+                ? Color(red: 0.13, green: 0.13, blue: 0.14)
+                : Color(.secondarySystemGroupedBackground)
+        )
+    }
+}
+
+private struct NativeTrackContextMenuOverlay: UIViewRepresentable {
+    let track: PlayableTrack
+    let player: AudioPlayerManager
+    let userStore: UserStore
+    let useVibrancy: Bool
+    let onTap: () -> Void
+    let onAddToPlaylist: (() -> Void)?
+    let onRemoveFromPlaylist: (() -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> PassTrailingMenuView {
+        let view = PassTrailingMenuView()
+        view.backgroundColor = .clear
+        let interaction = UIContextMenuInteraction(delegate: context.coordinator)
+        view.addInteraction(interaction)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: PassTrailingMenuView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class PassTrailingMenuView: UIView {
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            // Let the trailing "..." SwiftUI Menu button receive taps directly
+            if point.x >= bounds.width - 44 {
+                return nil
+            }
+            return super.hitTest(point, with: event)
+        }
+    }
+
+    final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+        var parent: NativeTrackContextMenuOverlay
+
+        init(parent: NativeTrackContextMenuOverlay) {
+            self.parent = parent
+        }
+
+        @objc func handleTap() {
+            parent.onTap()
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            configurationForMenuAtLocation location: CGPoint
+        ) -> UIContextMenuConfiguration? {
+            let p = parent
+            let track = p.track
+            let player = p.player
+            let userStore = p.userStore
+            let useVibrancy = p.useVibrancy
+
+            return UIContextMenuConfiguration(
+                identifier: nil,
+                previewProvider: {
+                    let previewView = TrackContextPreviewCard(track: track, useVibrancy: useVibrancy)
+                    let host = UIHostingController(rootView: previewView)
+                    host.view.backgroundColor = .clear
+                    let targetWidth: CGFloat = 340
+                    let targetSize = host.view.systemLayoutSizeFitting(
+                        CGSize(width: targetWidth, height: UIView.layoutFittingCompressedSize.height),
+                        withHorizontalFittingPriority: .required,
+                        verticalFittingPriority: .fittingSizeLevel
+                    )
+                    host.preferredContentSize = CGSize(width: targetWidth, height: max(114, targetSize.height))
+                    return host
+                },
+                actionProvider: { _ in
+                    var children: [UIMenuElement] = []
+
+                    // 1. Top compact icon row (Favorite/Undo, Share, Download)
+                    let isFav = userStore.isFavorite(track.id)
+                    var quickActions: [UIAction] = [
+                        UIAction(
+                            title: isFav
+                                ? userStore.t("Deshacer", "Undo", "Desfazer")
+                                : userStore.t("Favorito", "Favorite", "Favorito"),
+                            image: UIImage(systemName: isFav ? "star.slash.fill" : "star.fill")
+                        ) { _ in
+                            userStore.toggleFavorite(track.id)
+                        }
+                    ]
+
+                    if let shareURL = track.shareableURL {
+                        quickActions.append(
+                            UIAction(
+                                title: userStore.t("Compartir", "Share", "Compartilhar"),
+                                image: UIImage(systemName: "square.and.arrow.up")
+                            ) { _ in
+                                let items: [Any] = ["\(track.title) — \(track.artist)", shareURL]
+                                let activity = UIActivityViewController(activityItems: items, applicationActivities: nil)
+                                if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+                                   let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
+                                    var top = root
+                                    while let presented = top.presentedViewController { top = presented }
+                                    activity.popoverPresentationController?.sourceView = top.view
+                                    top.present(activity, animated: true)
+                                }
+                            }
+                        )
+                    }
+
+                    if track.code != "yt", (track.downloadURL ?? track.streamURL) != nil {
+                        quickActions.append(
+                            UIAction(
+                                title: userStore.t("Descargar", "Download", "Baixar"),
+                                image: UIImage(systemName: "arrow.down.circle.fill")
+                            ) { _ in
+                                YouTubeDirectDownloader.shared.downloadBabydollTrack(track)
+                            }
+                        )
+                    } else if track.code == "yt" {
+                        quickActions.append(
+                            UIAction(
+                                title: userStore.t("Descargar", "Download", "Baixar"),
+                                image: UIImage(systemName: "arrow.down.circle.fill")
+                            ) { _ in
+                                YouTubeDirectDownloader.shared.downloadAndShare(track: track)
+                            }
+                        )
+                    }
+
+                    let quickMenu = UIMenu(title: "", options: .displayInline, children: quickActions)
+                    quickMenu.preferredElementSize = .small
+                    children.append(quickMenu)
+
+                    // 2. Playback actions
+                    let playbackActions: [UIAction] = [
+                        UIAction(
+                            title: userStore.t("Reproducir", "Play", "Tocar"),
+                            image: UIImage(systemName: "play.fill")
+                        ) { _ in
+                            p.onTap()
+                        },
+                        UIAction(
+                            title: userStore.t("Aleatorio", "Shuffle", "Aleatório"),
+                            image: UIImage(systemName: "shuffle")
+                        ) { _ in
+                            player.playShuffled(
+                                list: [track] + player.queue.filter { $0.id != track.id },
+                                source: player.queueSourceName,
+                                artistOnly: player.currentArtistOnly
+                            )
+                        },
+                        UIAction(
+                            title: userStore.t("Reproducir siguiente", "Play Next", "Tocar a seguir"),
+                            image: UIImage(systemName: "text.line.first.and.arrowtriangle.forward")
+                        ) { _ in
+                            player.playNextInQueue(track)
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        },
+                        UIAction(
+                            title: userStore.t("Añadir a la cola", "Add to Queue", "Adicionar à fila"),
+                            image: UIImage(systemName: "text.append")
+                        ) { _ in
+                            player.appendToQueue(track)
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        }
+                    ]
+                    children.append(UIMenu(title: "", options: .displayInline, children: playbackActions))
+
+                    // 3. Playlist & Crossfade
+                    var libraryActions: [UIAction] = []
+                    if let onAddToPlaylist = p.onAddToPlaylist {
+                        libraryActions.append(
+                            UIAction(
+                                title: userStore.t("Añadir a playlist", "Add to Playlist", "Adicionar à Playlist"),
+                                image: UIImage(systemName: "text.badge.plus")
+                            ) { _ in
+                                onAddToPlaylist()
+                            }
+                        )
+                    }
+                    if !track.isMusicVideo && !(player.currentTrack?.id == track.id && player.isNextTrackVideo) {
+                        libraryActions.append(
+                            UIAction(
+                                title: userStore.crossfadeEnabled
+                                    ? "Crossfade: \(Int(userStore.crossfadeDuration)) s"
+                                    : userStore.t("Crossfade: Apagado", "Crossfade: Off", "Crossfade: Desligado"),
+                                image: CrossfadeMenuIcon.image
+                            ) { _ in
+                                userStore.crossfadeEnabled.toggle()
+                            }
+                        )
+                    }
+                    if !libraryActions.isEmpty {
+                        children.append(UIMenu(title: "", options: .displayInline, children: libraryActions))
+                    }
+
+                    // 4. Suggest less / Recommend again
+                    let isHidden = userStore.isTrackIDNotRecommended(track.id)
+                    let feedbackAction = UIAction(
+                        title: isHidden
+                            ? userStore.t("Volver a recomendar", "Recommend Again", "Recomendar novamente")
+                            : (track.isMusicVideo
+                                ? userStore.t("No recomendar este video", "Suggest Less Like This Video", "Sugerir menos este vídeo")
+                                : userStore.t("No recomendar esta canción", "Suggest Less Like This", "Sugerir menos esta música")),
+                        image: UIImage(systemName: isHidden ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                    ) { _ in
+                        userStore.toggleNotRecommendedTrack(track)
+                    }
+                    children.append(UIMenu(title: "", options: .displayInline, children: [feedbackAction]))
+
+                    // 5. Optional destructive remove from playlist
+                    if let onRemoveFromPlaylist = p.onRemoveFromPlaylist {
+                        let removeAction = UIAction(
+                            title: userStore.t("Quitar de la playlist", "Remove from Playlist", "Remover da playlist"),
+                            image: UIImage(systemName: "trash"),
+                            attributes: .destructive
+                        ) { _ in
+                            onRemoveFromPlaylist()
+                        }
+                        children.append(UIMenu(title: "", options: .displayInline, children: [removeAction]))
+                    }
+
+                    return UIMenu(title: "", children: children)
+                }
+            )
+        }
+
+        func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction,
+            previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+        ) -> UITargetedPreview? {
+            guard let view = interaction.view else { return nil }
+            let params = UIPreviewParameters()
+            params.backgroundColor = .clear
+            params.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: 12)
+            return UITargetedPreview(view: view, parameters: params)
+        }
     }
 }
 
@@ -2189,45 +2478,15 @@ struct TrackRowView: View {
                 }
         }
         .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
-        .contextMenu {
-            TrackMenuContent(
+        .overlay {
+            NativeTrackContextMenuOverlay(
                 track: track,
                 player: player,
-                onPlay: onTap,
+                userStore: userStore,
+                useVibrancy: useVibrancy,
+                onTap: onTap,
                 onAddToPlaylist: onAddToPlaylist,
                 onRemoveFromPlaylist: onRemoveFromPlaylist
-            )
-        } preview: {
-            HStack(spacing: 12) {
-                CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
-                    .frame(width: 44, height: 44)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(track.title)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(useVibrancy ? Color.white : Color.primary)
-                            .lineLimit(1)
-                        if track.isExplicit == true {
-                            ExplicitBadge(useVibrancy: false)
-                        }
-                    }
-                    Text(track.artist)
-                        .font(.system(size: 13))
-                        .foregroundStyle(useVibrancy ? Color.white.opacity(0.72) : Color.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(minWidth: 280, maxWidth: 340, alignment: .leading)
-            .background(
-                useVibrancy
-                    ? Color(red: 0.16, green: 0.16, blue: 0.18)
-                    : Color(.secondarySystemGroupedBackground)
             )
         }
         .padding(.vertical, 5)
@@ -3021,7 +3280,7 @@ struct FavoriteStarButton: View {
     let trackID: String
     let opacity: Double
     let blend: BlendMode
-    var haloOpacity: Double = 0.55
+    var haloOpacity: Double = 0.35
 
     @State private var popCount = 0
     @State private var unpopCount = 0

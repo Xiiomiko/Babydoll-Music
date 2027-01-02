@@ -1338,6 +1338,7 @@ final class AudioPlayerManager: ObservableObject {
         let artistName = isArtistRadioQueue ? artistRadioArtistName : seed.artist
         let excluded = Set(queue.map(\.id))
         let expectedArtistRadio = isArtistRadioQueue
+        let allowVideos = seed.isMusicVideo || (currentTrack?.isMusicVideo == true)
 
         isFetchingRadioRecommendations = true
         artistRadioTask?.cancel()
@@ -1345,7 +1346,8 @@ final class AudioPlayerManager: ObservableObject {
             let fetched = await YouTubeMusicService.shared.fetchRadioTracks(
                 seedTrack: seed,
                 excludingIDs: excluded,
-                artistName: artistName
+                artistName: artistName,
+                allowVideos: allowVideos
             )
             guard let self else { return }
             self.isFetchingRadioRecommendations = false
@@ -1359,6 +1361,7 @@ final class AudioPlayerManager: ObservableObject {
             let normalizedTarget = (artistName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let filteredTracks = fetched.filter { candidate in
                 guard !currentIDs.contains(candidate.id) else { return false }
+                guard allowVideos || !candidate.isMusicVideo else { return false }
                 guard !(self.userStore?.isTrackNotRecommended(candidate) ?? false) else { return false }
                 if expectedArtistRadio && !normalizedTarget.isEmpty {
                     let candArtist = candidate.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
