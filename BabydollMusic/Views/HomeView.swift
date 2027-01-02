@@ -348,7 +348,7 @@ struct HomeView: View {
                                             CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                                                 .frame(width: 52, height: 52)
                                                 .overlay(
-                                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: 6, style: .circular)
                                                         .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
                                                 )
 

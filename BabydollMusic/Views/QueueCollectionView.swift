@@ -160,6 +160,7 @@ private struct QueueUpcomingHeader<Pills: View, Title: View, Autoplay: View>: Vi
     let pills: Pills
     let title: Title
     let autoplay: Autoplay
+    let hasSubtitle: Bool
     @ObservedObject var sticky: QueueStickyState
 
     var body: some View {
@@ -174,12 +175,12 @@ private struct QueueUpcomingHeader<Pills: View, Title: View, Autoplay: View>: Vi
                     .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 38, alignment: .top)
+            .frame(height: hasSubtitle ? 38 : 22, alignment: .top)
             .coordinateSpace(name: "queueRow")
             .environment(\.queueRowFade, sticky.titleFade)
         }
         .padding(.top, 2)
-        .padding(.bottom, 8)
+        .padding(.bottom, hasSubtitle ? 8 : 4)
         // Si por un instante le dan menos alto, el contenido no debe subirse
         .frame(maxHeight: .infinity, alignment: .top)
     }
@@ -196,12 +197,12 @@ private struct QueueAutoplayTitle: View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Image(systemName: "infinity")
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(titleOpacity))
                     .queueFade()
                     .blendMode(textBlend)
                 Text(title)
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(titleOpacity))
                     .queueFade()
                     .blendMode(textBlend)
@@ -226,6 +227,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
     let upcomingItems: [QueueUpcomingItem]
     let currentIndex: Int
     let coverSettled: Bool
+    var hasPlayingNextSubtitle: Bool = false
     /// Fila de `upcomingItems` donde empieza la reproducción automática
     let autoplayStartRow: Int?
     let totalQueueCount: Int
@@ -652,9 +654,11 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                         self?.removeSwipeActions(at: indexPath)
                     }
                     let layoutSection = NSCollectionLayoutSection.list(using: list, layoutEnvironment: environment)
+                    let titleH: CGFloat = (self?.parent.hasPlayingNextSubtitle == true) ? 38 : 22
+                    let bottomPad: CGFloat = (self?.parent.hasPlayingNextSubtitle == true) ? 8 : 4
                     let headerSize = NSCollectionLayoutSize(
                         widthDimension: .fractionalWidth(1.0),
-                        heightDimension: .absolute(100)
+                        heightDimension: .absolute(2 + 40 + 12 + titleH + bottomPad)
                     )
                     let header = NSCollectionLayoutBoundarySupplementaryItem(
                         layoutSize: headerSize,
@@ -664,7 +668,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                     header.pinToVisibleBounds = true
                     header.zIndex = 10
                     layoutSection.boundarySupplementaryItems = [header]
-                    layoutSection.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 0, bottom: 24, trailing: 0)
+                    layoutSection.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 24, trailing: 0)
                     return layoutSection
                 }
             }
@@ -922,7 +926,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                 let pills = parent.pillsRowContent()
                 let playingNext = parent.playingNextHeaderContent()
                 headerView.configure(with:
-                    QueueUpcomingHeader(pills: pills, title: playingNext, autoplay: autoplayTitle(), sticky: sticky)
+                    QueueUpcomingHeader(pills: pills, title: playingNext, autoplay: autoplayTitle(), hasSubtitle: parent.hasPlayingNextSubtitle, sticky: sticky)
                 )
             }
         }
@@ -936,7 +940,7 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
             let oldUpcoming = upcomingLookup
             let newHistory = Dictionary(uniqueKeysWithValues: parent.historyItems.map { ($0.id, $0) })
             let newUpcoming = Dictionary(uniqueKeysWithValues: parent.upcomingItems.map { ($0.uuid, $0) })
-            let newVisualSig = "\(parent.currentTrack.id)|\(parent.titleOpacity)|\(parent.artistOpacity)|\(parent.textBlend)|\(parent.iconsBlend)|\(parent.isPlaying)|\(parent.coverSettled)"
+            let newVisualSig = "\(parent.currentTrack.id)|\(parent.titleOpacity)|\(parent.artistOpacity)|\(parent.textBlend)|\(parent.iconsBlend)|\(parent.isPlaying)|\(parent.coverSettled)|\(parent.hasPlayingNextSubtitle)"
             let visualChanged = (newVisualSig != lastVisualSignature)
 
             historyLookup = newHistory
@@ -1233,11 +1237,12 @@ struct QueueCollectionView<MiniHeader: View, PillsRow: View, PlayingNextHeader: 
                let header = cv.supplementaryView(forElementKind: kind, at: headerIP),
                let ip = dataSource?.indexPath(for: .autoplayHeader),
                let attrs = cv.layoutAttributesForItem(at: ip) {
-                // 54 = 2 + pills 40 + 12; 14 = aire sobre el texto en su fila; 38 = alto del título
+                // 54 = 2 + pills 40 + 12; 14 = aire sobre el texto en su fila
+                let titleH: CGFloat = parent.hasPlayingNextSubtitle ? 38 : 22
                 let titleTop = header.frame.minY + 54
                 let textTop = attrs.frame.minY + 14
                 autoplayStuck = textTop <= titleTop
-                push = min(38, max(0, titleTop + 38 - textTop))
+                push = min(titleH, max(0, titleTop + titleH - textTop))
             }
             sticky.update(push: push, stuck: autoplayStuck)
 

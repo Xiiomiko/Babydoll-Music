@@ -790,7 +790,7 @@ struct VideosListView: View {
                                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                                     .clipped()
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 14, style: .circular)
                                             .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
                                     )
                                     .shadow(color: .black.opacity(0.22), radius: 7, x: 0, y: 4)

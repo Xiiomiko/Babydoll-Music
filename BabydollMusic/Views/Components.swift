@@ -1785,7 +1785,7 @@ struct HeroAlbumCardView: View {
         .frame(width: width, height: width)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .circular)
                 .strokeBorder(.white.opacity(0.08), lineWidth: 0.6)
         )
         .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 8)
@@ -1807,7 +1807,7 @@ struct CollectionCardView: View {
             CachedCoverImage(url: node.cardCoverURL, fallbackURLs: node.candidateCoverURLs(preferLarge: false), cornerRadius: 8)
                 .frame(width: width, height: width)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .circular)
                         .strokeBorder(.white.opacity(0.07), lineWidth: 0.5)
                 )
                 .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
@@ -1855,7 +1855,7 @@ struct VideoCardView: View {
                 CachedCoverImage(url: video.bestCoverURL, cornerRadius: 8, placeholderIcon: "film")
                     .frame(width: width, height: width * 0.5625)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .circular)
                             .strokeBorder(.white.opacity(0.07), lineWidth: 0.5)
                     )
                     .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
@@ -2029,10 +2029,12 @@ struct TrackMenuContent: View {
 /// Native Apple Music-style explicit content badge (`e.square.fill`).
 struct ExplicitBadge: View {
     var useVibrancy: Bool = false
+    var size: CGFloat = 10.5
     var body: some View {
         Image(systemName: "e.square.fill")
-            .font(.system(size: 12, weight: .semibold))
+            .font(.system(size: size, weight: .regular))
             .foregroundStyle(useVibrancy ? Color.white.opacity(0.62) : Color.secondary)
+            .offset(y: 0.6)
             .queueFade()
             .vibrantSecondary(useVibrancy ? .plusLighter : .normal)
             .accessibilityLabel("Explícito")
@@ -2195,6 +2197,37 @@ struct TrackRowView: View {
                 onPlay: onTap,
                 onAddToPlaylist: onAddToPlaylist,
                 onRemoveFromPlaylist: onRemoveFromPlaylist
+            )
+        } preview: {
+            HStack(spacing: 12) {
+                CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
+                    .frame(width: 44, height: 44)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(track.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(useVibrancy ? Color.white : Color.primary)
+                            .lineLimit(1)
+                        if track.isExplicit == true {
+                            ExplicitBadge(useVibrancy: false)
+                        }
+                    }
+                    Text(track.artist)
+                        .font(.system(size: 13))
+                        .foregroundStyle(useVibrancy ? Color.white.opacity(0.72) : Color.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(minWidth: 280, maxWidth: 340, alignment: .leading)
+            .background(
+                useVibrancy
+                    ? Color(red: 0.16, green: 0.16, blue: 0.18)
+                    : Color(.secondarySystemGroupedBackground)
             )
         }
         .padding(.vertical, 5)

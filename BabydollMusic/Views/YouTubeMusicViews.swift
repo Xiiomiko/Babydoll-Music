@@ -319,6 +319,7 @@ struct YouTubeHomeView: View {
                     browseId: album.browseId,
                     coverURL: album.coverURL
                 )
+                .id(album.browseId)
             }
             .barHeader(userStore.t("Inicio", "Home", "Início"), hidesOnScroll: true)
             .toolbar {
@@ -421,7 +422,7 @@ struct YouTubeHomeView: View {
                                 CachedCoverImage(url: item.coverURL, cornerRadius: 8)
                                     .frame(width: 158, height: 158)
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 8, style: .circular)
                                             .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
                                     )
                                     .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
@@ -497,7 +498,7 @@ struct YouTubeHomeView: View {
         .frame(width: width, height: width)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .circular)
                 .strokeBorder(.white.opacity(0.09), lineWidth: 0.6)
         )
         .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 7)
@@ -530,7 +531,7 @@ struct YouTubeHomeView: View {
                                             CachedCoverImage(url: track.thumbURL ?? track.coverURL, cornerRadius: 6)
                                                 .frame(width: 52, height: 52)
                                                 .overlay(
-                                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    RoundedRectangle(cornerRadius: 6, style: .circular)
                                                         .strokeBorder(.white.opacity(0.08), lineWidth: 0.5)
                                                 )
 
@@ -633,7 +634,7 @@ struct YouTubeHomeView: View {
                 .frame(width: cardWidth, height: width)
                 .clipped()
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .circular)
                         .strokeBorder(.white.opacity(0.07), lineWidth: 0.5)
                 )
                 .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
@@ -2241,7 +2242,7 @@ struct YouTubeCollectionView: View {
                         .frame(width: 248, height: 248)
                         .shadow(color: .black.opacity(0.36), radius: 24, x: 0, y: 12)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            RoundedRectangle(cornerRadius: 10, style: .circular)
                                 .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
                         )
 

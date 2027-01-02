@@ -994,13 +994,19 @@ final class YouTubeMusicService: ObservableObject {
         }
     }
 
-    private static let genericArtistLabels: Set<String> = [
+    nonisolated private static let genericArtistLabels: Set<String> = [
         "youtube music", "canción", "cancion", "song", "video", "vídeo",
+        "video musical", "music video", "videoclip", "official video", "video oficial",
         "álbum", "album", "sencillo", "single", "ep", "playlist",
         "lista de reproducción", "lista", "podcast", "episodio", "episode",
         "artista", "artist", "perfil", "profile", "canal", "channel",
         "música", "musica", "music", "desconocido", "unknown"
     ]
+
+    /// Returns an empty string when `raw` is a placeholder label like "Video musical" or "YouTube Music".
+    nonisolated static func displayAlbumName(for raw: String) -> String {
+        isGenericLabel(raw) ? "" : raw
+    }
 
     nonisolated private static func normalizeArtistKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1008,7 +1014,7 @@ final class YouTubeMusicService: ObservableObject {
             .lowercased()
     }
 
-    private static func isGenericLabel(_ raw: String) -> Bool {
+    nonisolated private static func isGenericLabel(_ raw: String) -> Bool {
         let key = normalizeArtistKey(raw)
         if key.isEmpty || genericArtistLabels.contains(key) { return true }
         if key.contains("oyentes mensuales") || key.contains("monthly listener") ||
@@ -1113,27 +1119,72 @@ final class YouTubeMusicService: ObservableObject {
     }
 
     func resolveAlbum(for track: PlayableTrack) async -> YouTubeCollectionItem? {
+        let hasRealCollectionTitle = !Self.isGenericLabel(track.collectionTitle)
+
         // 1. Cached direct album browseId from when the song was parsed
-        if let bid = albumBrowseIDByTrack[track.id], !bid.isEmpty {
+        if let bid = albumBrowseIDByTrack[track.id], !bid.isEmpty, hasRealCollectionTitle {
             return YouTubeCollectionItem(
                 id: bid,
-                title: Self.isGenericLabel(track.collectionTitle) ? track.title : track.collectionTitle,
+                title: track.collectionTitle,
                 subtitle: track.artist,
                 browseId: bid,
                 coverURL: track.coverURL
             )
         }
 
-        // 2. Search YouTube Music official Albums filter using album title (if real) or track title + artist
         let artistPart = Self.isGenericLabel(track.artist) ? "" : track.artist
-        let titlePart = Self.isGenericLabel(track.collectionTitle) ? track.title : track.collectionTitle
-        let query = "\(titlePart) \(artistPart)".trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return nil }
+        let targetArtist = Self.normalizeArtistKey(artistPart)
 
-        guard let json = try? await postWebRemix(
-            endpoint: "search",
-            body: ["query": query, "params": Self.albumsSearchParams]
-        ) else { return nil }
+        // 2. If this track came from a music video or generic label, resolve its real official song first
+        // so we read the exact album instead of searching "Video musical <artist>".
+        if !hasRealCollectionTitle {
+            let songQuery = "\(track.title) \(artistPart)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !songQuery.isEmpty,
+               let songs = try? await search(query: songQuery) {
+                let targetTitle = Self.normalizeArtistKey(track.title)
+                if let matchedSong = songs.first(where: { s in
+                    let st = Self.normalizeArtistKey(s.title)
+                    let sa = Self.normalizeArtistKey(s.artist)
+                    let titleMatch = st == targetTitle || st.contains(targetTitle) || targetTitle.contains(st)
+                    let artistMatch = targetArtist.isEmpty || sa.contains(targetArtist) || targetArtist.contains(sa)
+                    return titleMatch && artistMatch && !Self.isGenericLabel(s.collectionTitle)
+                }) {
+                    if let realBid = albumBrowseIDByTrack[matchedSong.id], !realBid.isEmpty {
+                        albumBrowseIDByTrack[track.id] = realBid
+                        return YouTubeCollectionItem(
+                            id: realBid,
+                            title: matchedSong.collectionTitle,
+                            subtitle: matchedSong.artist,
+                            browseId: realBid,
+                            coverURL: matchedSong.coverURL ?? track.coverURL
+                        )
+                    }
+                    // Fall through to search the real album name discovered on the official song
+                    let foundAlbum = matchedSong.collectionTitle
+                    if let found = await strictSearchAlbum(title: foundAlbum, artist: matchedSong.artist) {
+                        albumBrowseIDByTrack[track.id] = found.browseId
+                        return found
+                    }
+                }
+            }
+        }
+
+        // 3. Strict album search using the real collection title (or track title as last resort)
+        let titlePart = hasRealCollectionTitle ? track.collectionTitle : track.title
+        if let best = await strictSearchAlbum(title: titlePart, artist: artistPart) {
+            albumBrowseIDByTrack[track.id] = best.browseId
+            return best
+        }
+        return nil
+    }
+
+    private func strictSearchAlbum(title titlePart: String, artist artistPart: String) async -> YouTubeCollectionItem? {
+        let query = "\(titlePart) \(artistPart)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty,
+              let json = try? await postWebRemix(
+                endpoint: "search",
+                body: ["query": query, "params": Self.albumsSearchParams]
+              ) else { return nil }
 
         var candidates: [YouTubeCollectionItem] = []
         Self.collectAlbumItems(in: json, into: &candidates)
@@ -1142,19 +1193,22 @@ final class YouTubeMusicService: ObservableObject {
         let targetAlbum = Self.normalizeArtistKey(titlePart)
         let targetArtist = Self.normalizeArtistKey(artistPart)
 
-        let best = candidates.first(where: { item in
+        // Exact title + artist match first
+        if let exact = candidates.first(where: { item in
             let it = Self.normalizeArtistKey(item.title)
             let isub = Self.normalizeArtistKey(item.subtitle)
             return it == targetAlbum && (targetArtist.isEmpty || isub.contains(targetArtist))
-        }) ?? candidates.first(where: { item in
-            let isub = Self.normalizeArtistKey(item.subtitle)
-            return !targetArtist.isEmpty && isub.contains(targetArtist)
-        }) ?? candidates.first
-
-        if let best {
-            albumBrowseIDByTrack[track.id] = best.browseId
+        }) {
+            return exact
         }
-        return best
+        // Fuzzy title containment + matching artist (never return an unrelated album by the same artist)
+        return candidates.first(where: { item in
+            let it = Self.normalizeArtistKey(item.title)
+            let isub = Self.normalizeArtistKey(item.subtitle)
+            let titleOk = !targetAlbum.isEmpty && (it.contains(targetAlbum) || targetAlbum.contains(it))
+            let artistOk = targetArtist.isEmpty || isub.contains(targetArtist)
+            return titleOk && artistOk
+        })
     }
 
     /// Queries Apple's public iTunes Search API for popularity-ranked artist names
@@ -4520,6 +4574,9 @@ final class YouTubeMusicService: ObservableObject {
                         capturedArtist = true
                     } else if bid.hasPrefix("MPREb_") || bid.hasPrefix("OLAK5uy_") {
                         albumByTrack["yt_\(vid)"] = bid
+                        if let rText = run["text"] as? String, !rText.isEmpty, !isGenericLabel(rText) {
+                            album = rText
+                        }
                     }
                 }
             }
@@ -4543,7 +4600,27 @@ final class YouTubeMusicService: ObservableObject {
                     parts.removeLast()
                 }
                 if let first = parts.first, !first.isEmpty { artist = first }
-                if parts.count >= 2, !parts[1].isEmpty { album = parts[1] }
+                if parts.count >= 2, !parts[1].isEmpty, isGenericLabel(album) { album = parts[1] }
+            }
+        }
+
+        // Some YouTube Music list layouts place the album link in cols[2] or later flex columns
+        if cols.count > 2 {
+            for col in cols.dropFirst(2) {
+                let renderer = col["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any]
+                let textDict = renderer?["text"] as? [String: Any]
+                let runs = textDict?["runs"] as? [[String: Any]] ?? []
+                for run in runs {
+                    if let nav = run["navigationEndpoint"] as? [String: Any],
+                       let browse = nav["browseEndpoint"] as? [String: Any],
+                       let bid = browse["browseId"] as? String,
+                       bid.hasPrefix("MPREb_") || bid.hasPrefix("OLAK5uy_") {
+                        albumByTrack["yt_\(vid)"] = bid
+                        if let rText = run["text"] as? String, !rText.isEmpty, !isGenericLabel(rText) {
+                            album = rText
+                        }
+                    }
+                }
             }
         }
 

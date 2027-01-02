@@ -453,7 +453,7 @@ private struct NowPlayingArtistMenu: View, Equatable {
                     .overlay {
                         ArtistAnchorMenu(
                             albumTitle: goToAlbumLabel,
-                            albumName: collectionTitle,
+                            albumName: YouTubeMusicService.displayAlbumName(for: collectionTitle),
                             artistTitle: goToArtistLabel,
                             artistName: artist,
                             nameHeight: ceil(artistFontSize * 1.28),
@@ -1200,9 +1200,9 @@ struct NowPlayingView: View {
                     }
                     .frame(width: safeW, height: screenH, alignment: .top)
                     .ignoresSafeArea(edges: .top)
-                    .animation(isHeroShown ? .easeOut(duration: 0.24).delay(0.2) : .easeOut(duration: 0.16)) {
-                        $0.opacity(isHeroShown ? 1.0 : 0.0)
-                    }
+                    .scaleEffect(isHeroShown ? 1.0 : 0.96, anchor: .top)
+                    .opacity(isHeroShown ? 1.0 : 0.0)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.90), value: isHeroShown)
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
@@ -1617,18 +1617,18 @@ struct NowPlayingView: View {
                                 Group {
                                     if lyricsShowTranslation && !lyricsIsTranslating {
                                         if #available(iOS 26.0, *) {
-                                            // Vidrio debajo y disco blanco perforado encima (fuera del
-                                            // vidrio, para que no lo recoloree): por el hueco se ve el fondo.
+                                            // Liquid Glass blanco teñido enmascarado con el icono perforado:
+                                            // un solo círculo de vidrio real sin doble borde, y el fondo se ve
+                                            // directamente a través del símbolo.
                                             Color.clear
                                                 .frame(width: translateDiameter, height: translateDiameter)
-                                                .glassEffect(.clear.interactive(), in: Circle())
-                                                .overlay {
+                                                .glassEffect(.regular.tint(.white.opacity(0.88)).interactive(), in: Circle())
+                                                .mask {
                                                     CutoutCircleIcon(
                                                         systemName: "translate",
                                                         pointSize: translatePointSize,
-                                                        diameter: translateDiameter - 2
+                                                        diameter: translateDiameter
                                                     )
-                                                    .foregroundStyle(Color.white.opacity(0.86))
                                                 }
                                         } else {
                                         // Círculo con el icono perforado: por el hueco se ve el fondo
@@ -1816,8 +1816,8 @@ struct NowPlayingView: View {
                                 x: (showQueue || showLyrics || isVideoHeroOverlay || useExpandedPlayerHero) ? 0 : CGFloat(SavedLayout.adjustment(for: "np.artwork").dx),
                                 y: (showQueue || showLyrics || isVideoHeroOverlay || useExpandedPlayerHero) ? 0 : (cal.artworkOffsetY - 5.5 + CGFloat(SavedLayout.adjustment(for: "np.artwork").dy))
                             )
-                            .animation(.easeInOut(duration: 0.14)) {
-                                $0.opacity((useExpandedPlayerHero && !(showQueue || showLyrics)) ? (coverReturning ? 1.0 : 0.0) : (queueFlyerHidden ? 0.0 : 1.0))
+                            .animation(.easeInOut(duration: 0.16)) {
+                                $0.opacity((useExpandedPlayerHero && !isVideoHeroOverlay) ? 0.0 : (queueFlyerHidden ? 0.0 : 1.0))
                             }
                             .matchedGeometryEffect(id: (showQueue || showLyrics) ? "thumb" : ((useExpandedPlayerHero && !isVideoHeroOverlay) ? "hero" : "big"), in: artworkNS, isSource: false)
                             .popupTransitionTarget()
@@ -1996,7 +1996,7 @@ struct NowPlayingView: View {
     private func toggleQueue() {
         let next = !showQueue
         let token = resetCoverHandoff()
-        if !next { holdFlyerWhileReturning(token) }
+        if !next && !useExpandedPlayerHero { holdFlyerWhileReturning(token) }
         withAnimation(Self.playerMorph) {
             showQueue = next
             if next {
@@ -2022,7 +2022,7 @@ struct NowPlayingView: View {
         if !showLyrics && player.isPlayingVideoTrack { return }
         let next = !showLyrics
         let token = resetCoverHandoff()
-        if !next { holdFlyerWhileReturning(token) }
+        if !next && !useExpandedPlayerHero { holdFlyerWhileReturning(token) }
         withAnimation(Self.playerMorph) {
             showLyrics = next
             if next {
@@ -2421,7 +2421,7 @@ struct NowPlayingView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .queueFade()
                         .shadow(color: .black.opacity(0.24), radius: 6, x: 0, y: 3)
-                        .opacity(queueCoverSettled ? 1 : 0)
+                        .opacity((useExpandedPlayerHero || queueCoverSettled) ? 1 : 0)
                 } else {
                     Color.clear
                         .frame(width: 56, height: 56)
@@ -2464,7 +2464,7 @@ struct NowPlayingView: View {
             .overlay(alignment: .leading) {
                 ArtistAnchorMenu(
                     albumTitle: userStore.t("Ir al álbum", "Go to Album", "Ir para o álbum"),
-                    albumName: track.collectionTitle,
+                    albumName: YouTubeMusicService.displayAlbumName(for: track.collectionTitle),
                     artistTitle: userStore.t("Ir al artista", "Go to Artist", "Ir para o artista"),
                     artistName: track.artist,
                     nameHeight: ceil(miniArtistSize * 1.28),
@@ -2564,7 +2564,7 @@ struct NowPlayingView: View {
         HStack {
             VStack(alignment: .leading, spacing: 1) {
                 Text(userStore.t("Seguir reproduciendo", "Playing Next", "A seguir"))
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(cal.titleOpacity))
                     .queueFade()
                     .blendMode(cal.textBlend.blendMode)
@@ -2619,12 +2619,14 @@ struct NowPlayingView: View {
                 .allowsHitTesting(false)
 
             if showQueue {
+                let hasPlayingNextSubtitle = player.autoplayTrackIDs.contains(track.id) || (player.queueSourceName?.isEmpty == false)
                 QueueCollectionView(
                     currentTrack: track,
                     historyItems: historyItems,
                     upcomingItems: upcomingItems,
                     currentIndex: player.currentIndex,
-                    coverSettled: queueCoverSettled,
+                    coverSettled: useExpandedPlayerHero || queueCoverSettled,
+                    hasPlayingNextSubtitle: hasPlayingNextSubtitle,
                     autoplayStartRow: autoplayStartRow,
                     totalQueueCount: player.queue.count,
                     isPlaying: player.isPlaying,

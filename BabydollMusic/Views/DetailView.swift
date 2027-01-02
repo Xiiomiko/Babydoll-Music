@@ -125,7 +125,7 @@ struct DetailView: View {
                         )
                         .frame(width: 248, height: 248)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            RoundedRectangle(cornerRadius: 18, style: .circular)
                                 .strokeBorder(.white.opacity(0.10), lineWidth: 0.6)
                         )
                         .shadow(color: .black.opacity(0.40), radius: 22, x: 0, y: 12)
