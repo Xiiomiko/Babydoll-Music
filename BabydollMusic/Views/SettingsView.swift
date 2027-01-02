@@ -338,6 +338,18 @@ struct SettingsView: View {
                         }
                     }
 
+                    Button {
+                        UIPasteboard.general.string = WidgetStore.diagnosticsReport()
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    } label: {
+                        Label {
+                            Text(userStore.t("Copiar diagnóstico del widget", "Copy Widget Diagnostic", "Copiar diagnóstico do widget"))
+                        } icon: {
+                            Image(systemName: "rectangle.3.group")
+                                .font(.system(size: 15, weight: .medium))
+                        }
+                    }
+
                     Button(role: .destructive) {
                         ImageCache.shared.clearAll()
                         catalog.clearCache()
@@ -367,8 +379,8 @@ struct SettingsView: View {
                     .tint(.red)
                 }
 
-                // 6. Comunidad y descargas
-                Section(userStore.t("Comunidad y descargas", "Community & Downloads", "Comunidade e downloads")) {
+                // 6. Descargas (separado de Comunidad)
+                Section {
                     Button {
                         showFolderPicker = true
                     } label: {
@@ -395,6 +407,7 @@ struct SettingsView: View {
                             systemImage: "quote.bubble"
                         )
                     }
+                    .tint(.green)
 
                     Button {
                         ytDownloader.useAppDownloadsFolder()
@@ -413,14 +426,23 @@ struct SettingsView: View {
                         Button(role: .destructive) {
                             ytDownloader.clearFolder()
                         } label: {
-                            Label(
-                                userStore.t("Restablecer carpeta de descargas", "Reset Downloads Folder", "Redefinir pasta de downloads"),
-                                systemImage: "folder.badge.minus"
-                            )
+                            Label {
+                                Text(userStore.t("Restablecer carpeta de descargas", "Reset Downloads Folder", "Redefinir pasta de downloads"))
+                                    .foregroundStyle(.red)
+                            } icon: {
+                                Image(systemName: "folder.badge.minus")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.red)
+                            }
                         }
                         .tint(.red)
                     }
+                } header: {
+                    Text(userStore.t("Descargas", "Downloads", "Downloads"))
+                }
 
+                // 7. Comunidad
+                Section {
                     Button {
                         openURL(AppConfig.channelURL)
                     } label: {
@@ -432,8 +454,11 @@ struct SettingsView: View {
                     } label: {
                         Label(userStore.t("Soporte en Telegram", "Telegram Support", "Suporte no Telegram"), systemImage: "questionmark.circle")
                     }
+                } header: {
+                    Text(userStore.t("Comunidad", "Community", "Comunidade"))
                 }
 
+                // 8. Acerca de
                 Section {
                     HStack {
                         Text(userStore.t("Versión", "Version", "Versão"))
@@ -441,6 +466,8 @@ struct SettingsView: View {
                         Text(AppConfig.appVersion)
                             .foregroundStyle(.secondary)
                     }
+                } header: {
+                    Text(userStore.t("Acerca de", "About", "Sobre"))
                 }
             }
             .trackDockScroll()
@@ -1391,9 +1418,13 @@ struct ListeningStatsView: View {
             Text(value)
                 .font(.system(size: 24, weight: .bold).monospacedDigit())
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.62)
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)

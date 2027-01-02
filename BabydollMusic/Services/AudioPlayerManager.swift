@@ -140,6 +140,10 @@ final class AudioPlayerManager: ObservableObject {
     }
     @Published private(set) var isBuffering = false
     @Published private(set) var playbackError: String?
+
+    func clearPlaybackError() {
+        playbackError = nil
+    }
     @Published private(set) var isCrossfading = false
     var currentTime: Double {
         get { clock.currentTime }

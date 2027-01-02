@@ -1481,57 +1481,7 @@ struct NowPlayingView: View {
 
                             if showVideoExtras {
                                 Spacer(minLength: 8)
-                                // El icono visible va fuera del Menu para evitar el destello/cuadro de vibrancy (igual que ellipsis)
-                                Image(systemName: player.sleepTimerMinutes != 0 ? "moon.zzz.fill" : "moon.zzz")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(Color.white.opacity(player.sleepTimerMinutes != 0 ? 1.0 : 0.82))
-                                    .blendMode(cal.iconsBlend.blendMode)
-                                    .frame(width: 44, height: 40)
-                                    .overlay {
-                                        Menu {
-                                            Button {
-                                                player.setSleepTimer(minutes: -1)
-                                            } label: {
-                                                if player.sleepTimerMinutes == -1 {
-                                                    Label(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"), systemImage: "checkmark")
-                                                } else {
-                                                    Text(userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"))
-                                                }
-                                            }
-                                            ForEach([60, 45, 30, 15, 10, 5], id: \.self) { mins in
-                                                let label = mins == 60
-                                                    ? userStore.t("1 hora", "1 hour", "1 hora")
-                                                    : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos")
-                                                Button {
-                                                    player.setSleepTimer(minutes: mins)
-                                                } label: {
-                                                    if player.sleepTimerMinutes == mins {
-                                                        Label(label, systemImage: "checkmark")
-                                                    } else {
-                                                        Text(label)
-                                                    }
-                                                }
-                                            }
-                                            Divider()
-                                            Button {
-                                                player.setSleepTimer(minutes: 0)
-                                            } label: {
-                                                if player.sleepTimerMinutes == 0 {
-                                                    Label(userStore.t("Desactivado", "Off", "Desativado"), systemImage: "checkmark")
-                                                } else {
-                                                    Text(userStore.t("Desactivado", "Off", "Desativado"))
-                                                }
-                                            }
-                                        } label: {
-                                            Color.clear
-                                                .frame(width: 40, height: 40)
-                                                .clipShape(Circle())
-                                                .contentShape(Circle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .menuIndicator(.hidden)
-                                    }
-                                    .accessibilityLabel(userStore.t("Temporizador de sueño", "Sleep timer", "Temporizador de sono"))
+                                videoSleepTimerButton
                             }
                         }
                         .padding(.horizontal, showVideoExtras ? 24 : 0)
@@ -1945,10 +1895,10 @@ struct NowPlayingView: View {
             Button(userStore.t("Copiar registro", "Copy Log", "Copiar registro")) {
                 UIPasteboard.general.string = formattedPlaybackErrorLog(activeErrorText)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                player.playbackError = nil
+                player.clearPlaybackError()
             }
             Button(userStore.t("Cerrar", "Close", "Fechar"), role: .cancel) {
-                player.playbackError = nil
+                player.clearPlaybackError()
             }
         } message: {
             Text(playbackErrorAdvice(for: activeErrorText))
@@ -2194,6 +2144,58 @@ struct NowPlayingView: View {
                 onSelectVideoQuality: { player.setVideoQuality($0) }
             )
             .equatable()
+        }
+    }
+
+    @ViewBuilder
+    private var videoSleepTimerButton: some View {
+        // El icono visible va fuera del Menu para evitar el destello/cuadro de vibrancy (igual que ellipsis)
+        Image(systemName: player.sleepTimerMinutes != 0 ? "moon.zzz.fill" : "moon.zzz")
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(player.sleepTimerMinutes != 0 ? 1.0 : 0.82))
+            .blendMode(cal.iconsBlend.blendMode)
+            .frame(width: 44, height: 40)
+            .overlay {
+                Menu {
+                    sleepTimerOptionButton(
+                        title: userStore.t("Al finalizar el video", "When video ends", "Ao finalizar o vídeo"),
+                        minutes: -1
+                    )
+                    ForEach([60, 45, 30, 15, 10, 5], id: \.self) { mins in
+                        sleepTimerOptionButton(
+                            title: mins == 60
+                                ? userStore.t("1 hora", "1 hour", "1 hora")
+                                : userStore.t("\(mins) minutos", "\(mins) minutes", "\(mins) minutos"),
+                            minutes: mins
+                        )
+                    }
+                    Divider()
+                    sleepTimerOptionButton(
+                        title: userStore.t("Desactivado", "Off", "Desativado"),
+                        minutes: 0
+                    )
+                } label: {
+                    Color.clear
+                        .frame(width: 40, height: 40)
+                        .clipShape(Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+            }
+            .accessibilityLabel(userStore.t("Temporizador de sueño", "Sleep timer", "Temporizador de sono"))
+    }
+
+    @ViewBuilder
+    private func sleepTimerOptionButton(title: String, minutes: Int) -> some View {
+        Button {
+            player.setSleepTimer(minutes: minutes)
+        } label: {
+            if player.sleepTimerMinutes == minutes {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
     }
 

@@ -314,7 +314,17 @@ struct DirectMirroredStaticArtwork: View {
                                     .clipped()
                                     .scaleEffect(x: 1, y: -1)
                                     .frame(width: w, height: effectiveReflection, alignment: .top)
+                                    // Direct blur guarantees the reflected copy never shows sharp double faces
+                                    // even when CABackdropLayer drops inside NowPlaying opacity/sheet transitions.
+                                    .blur(radius: max(18, CGFloat(tuning.maxBlurRadius) * 1.15))
                                     .clipped()
+                                    .mask(
+                                        LinearGradient(
+                                            colors: [.white.opacity(0.85), .white.opacity(0.45), .clear],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    )
                                     .offset(y: -1)
                             }
                         }
